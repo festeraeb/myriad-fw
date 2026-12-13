@@ -1,0 +1,20 @@
+[package]
+name = "myriad-fw"
+version = "0.1.0"
+edition = "2021"
+authors = ["Thom Hadfield <100659456+festeraeb@users.noreply.github.com>"]
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
