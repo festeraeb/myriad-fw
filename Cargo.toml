@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/shave-ctl", "crates/shave-asm", "host"]
+exclude = ["fw"]
+resolver = "2"
+
+[profile.release]
+debug = false

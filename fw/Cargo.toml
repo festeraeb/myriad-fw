@@ -9,6 +9,9 @@ publish = false
 crate-type = ["staticlib"]
 path = "src/lib.rs"
 
+[dependencies]
+shave-ctl = { path = "../crates/shave-ctl" }
+
 [profile.release]
 opt-level = "s"
 lto = "fat"

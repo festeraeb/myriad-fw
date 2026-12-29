@@ -1,0 +1,11 @@
+[package]
+name = "shave12"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Boots our firmware on the Movidius stick over USB and brings up its 12 SHAVEs step by step"
+
+[dependencies]
+shave-asm = { path = "../crates/shave-asm" }
+shave-ctl = { path = "../crates/shave-ctl" }

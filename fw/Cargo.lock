@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "myriad-fw"
 version = "0.1.0"
+dependencies = [
+ "shave-ctl",
+]
+
+[[package]]
+name = "shave-ctl"
+version = "0.1.0"
