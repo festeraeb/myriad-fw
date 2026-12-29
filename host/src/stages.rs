@@ -1,7 +1,7 @@
 //! The five stages of the SHAVE bring-up. Each step answers yes or no; the first no ends the run.
 //!
 //! a  power, clock and reset of SHAVE 0, its registers hold what we write
-//! b  SHAVE 0 runs code: first only instructions known on this chip, then one instruction at a time, then a store
+//! b  SHAVE 0 runs code: first a row of waits, then every instruction form we use, then a store
 //! c  the same on SHAVE 1 to 11, one after the other
 //! d  all 12 together, each writing its own index and a sum
 //! e  adding two blocks of numbers on 12 SHAVEs, checked word for word, with the time for 1 and for 12
@@ -31,15 +31,6 @@ const TURNS: u32 = 0x1_4000;
 const ORDERS: u32 = 0x1_5400;
 const MARKS: u32 = 0x1_5800;
 pub const WORDS: u32 = 4096;
-
-/// Store and load forms published for the older of the two newer chips (npunlock-work, FINDINGS.md). Only tried, one
-/// by one, when our own form did nothing; the result says what they do on this chip.
-const OTHER_FORMS: [(&str, &[u8]); 4] = [
-    ("LSU1.ST.32 (NPU 3720)", &[0x89, 0x69, 0x06, 0x01]),
-    ("LSU0.LDO.32 (NPU 3720)", &[0xC2, 0x52, 0x64, 0x01, 0x00]),
-    ("LSU0.LD.32 (NPU 3720)", &[0x82, 0x5D, 0x24, 0x01]),
-    ("LSU0.ST.16.F32.F16 (NPU 3720)", &[0x42, 0x64, 0x0A, 0x00]),
-];
 
 fn step(ok: bool, what: &str, seen: &str) -> R<()> {
     println!("  {} {what}{}{seen}", if ok { "yes" } else { "NO " }, if seen.is_empty() { "" } else { ": " });
@@ -193,74 +184,95 @@ fn store<L: Link>(m: &mut Monitor<L>, n: u32) -> R<(bool, String)> {
     Ok((seen.in_time && seen.regs.is_empty() && seen.memory == [(target, KNOWN_WORD)], seen.text()))
 }
 
-fn stage_b<L: Link>(m: &mut Monitor<L>, o: &Options) -> R<()> {
+/// One instruction and all it may change.
+struct Check {
+    insn: Insn,
+    /// Registers that do not point to their usual place in the sink.
+    special: Vec<(usize, u32)>,
+    regs: Vec<(usize, u32)>,
+    memory: Vec<(u32, u32)>,
+    jumps: bool,
+}
+
+/// What the instructions of our programs do to registers and memory: first one plain example of each kind, then every
+/// register and offset field with every one of its bits.
+fn groups() -> Vec<(&'static str, Vec<Check>)> {
+    const REGS: [u8; 8] = [0, 1, 2, 4, 8, 16, 21, 31];
+    const OFFSETS: [u16; 11] = [0, 4, 8, 16, 32, 64, 128, 256, 512, 1024, shave_asm::MAX_OFFSET];
+    let reg = |k: u8| CMX + SINK + 16 * k as u32;
+    let plain = |insn, regs| Check { insn, special: vec![], regs, memory: vec![], jumps: false };
+    let add = |d: u8, a: u8, b: u8| plain(Add(I(d), I(a), I(b)), vec![(d as usize, reg(a).wrapping_add(reg(b)))]);
+    let add_imm = |d: u8, a: u8, v: u8| plain(AddImm(I(d), I(a), v), vec![(d as usize, reg(a) + v as u32)]);
+    let jump = |r: u8| Check { special: vec![(r as usize, CMX + prog::STUB2)], jumps: true, ..plain(Jmp(I(r), 1), vec![]) };
+    // the base is set back by the offset, so the address is always the place of register b in the sink
+    let load = |u, d: u8, b: u8, o: u16| Check {
+        special: vec![(b as usize, reg(b) - o as u32)],
+        ..plain(Ldo32(u, I(d), I(b), o), vec![(d as usize, sink_word(4 * b as u32))])
+    };
+    let store = |u, s: u8, b: u8, o: u16| Check {
+        special: vec![(b as usize, reg(b) - o as u32)],
+        memory: vec![(reg(b), if s == b { reg(b) - o as u32 } else { reg(s) })],
+        ..plain(Sto32(u, I(s), I(b), o), vec![])
+    };
+    let memory = |one: &dyn Fn(u8, u8, u16) -> Check| -> Vec<Check> {
+        let regs = REGS.into_iter().flat_map(|r| [(r, 6, 4), (5, r, 4)]);
+        regs.chain(OFFSETS.map(|o| (5, 6, o))).map(|(v, b, o)| one(v, b, o)).collect()
+    };
+    let add_fields = REGS.into_iter().flat_map(|r| [add(r, 6, 7), add(5, r, 7), add(5, 6, r)]);
+    let imm_fields = REGS.into_iter().flat_map(|r| [add_imm(r, 6, 100), add_imm(5, r, 100)]);
+    vec![
+        ("IAU.ADD i5 i6 i7", vec![add(5, 6, 7)]),
+        ("IAU.ADD i5 i6 100", vec![add_imm(5, 6, 100)]),
+        ("LSU0.LDO.32 i5 i6 4", vec![plain(Ldo32(L0, I(5), I(6), 4), vec![(5, sink_word(6 * 4 + 1))])]),
+        ("BRU.JMP i9", vec![jump(9)]),
+        ("NOP 1 to 8", (1..=8).map(|n| plain(Nop(n), vec![])).collect()),
+        ("IAU.ADD, every field", add_fields.collect()),
+        (
+            "IAU.ADD with a number, every field",
+            imm_fields.chain([1, 2, 4, 8, 16, 32, 64, 127].map(|v| add_imm(5, 6, v))).collect(),
+        ),
+        ("BRU.JMP, register field", REGS.map(jump).into()),
+        ("LSU0.LDO.32, every field", memory(&|d, b, o| load(L0, d, b, o))),
+        ("LSU1.LDO.32, every field", memory(&|d, b, o| load(L1, d, b, o))),
+        ("LSU0.STO.32, every field", memory(&|s, b, o| store(L0, s, b, o))),
+        ("LSU1.STO.32, every field", memory(&|s, b, o| store(L1, s, b, o))),
+    ]
+}
+
+fn stage_b<L: Link>(m: &mut Monitor<L>, _: &Options) -> R<()> {
     let job = sled(m, 0)?;
     let r = m.run(&[job], false)?;
     step(r.code == OK, "it runs a row of waits and stops at their end (machine code known on this chip)", &stop_text(&r.jobs[0]))?;
 
-    let reg = |k: u32| SINK + 16 * k;
-    let home = prog::CODE;
-    // instruction, what it should do to registers, what it should do to the program counter
-    type Check = (&'static str, Insn, Vec<(usize, u32)>, bool);
-    let checks: [Check; 4] = [
-        ("IAU.ADD i5 i6 i7", Add(I(5), I(6), I(7)), vec![(5, reg(6) + reg(7) + 2 * CMX)], false),
-        ("IAU.ADD i5 i6 100", AddImm(I(5), I(6), 100), vec![(5, CMX + reg(6) + 100)], false),
-        ("LSU0.LDO.32 i5 i6 4", Ldo32(L0, I(5), I(6), 4), vec![(5, sink_word(6 * 4 + 1))], false),
-        ("BRU.JMP i9", Jmp(I(9), 1), vec![], true),
-    ];
     let mut wrong = Vec::new();
-    for (text, insn, want, jumps) in checks {
-        let (code, at) = prog::probe(insn);
-        let (special, stub) = if jumps { (vec![(9, CMX + prog::STUB2)], prog::STUB2) } else { (vec![], home + at) };
-        let seen = probe(m, 0, &code, home, &special, CMX + stub)?;
-        let got: Vec<(usize, u32)> = seen.regs.iter().map(|&(k, _, v)| (k, v)).collect();
-        let ok = seen.in_time && got == want && seen.memory.is_empty();
-        if step(ok, &format!("{text} does what we think"), &seen.text()).is_err() {
+    for (text, checks) in groups() {
+        let many = checks.len();
+        let (mut right, mut shown) = (0, String::new());
+        for c in checks {
+            let (code, at) = prog::probe(c.insn);
+            let stub = if c.jumps { prog::STUB2 } else { prog::CODE + at };
+            let seen = probe(m, 0, &code, prog::CODE, &c.special, CMX + stub)?;
+            let got: Vec<(usize, u32)> = seen.regs.iter().map(|&(k, _, v)| (k, v)).collect();
+            let ok = seen.in_time && got == c.regs && seen.memory == c.memory;
+            right += ok as usize;
+            if many == 1 {
+                shown = seen.text();
+            } else if !ok && shown.is_empty() {
+                shown = format!(", first wrong {:?} [{}]: {}", c.insn, hex(&c.insn.encode()), seen.text());
+            }
+        }
+        if many > 1 {
+            shown = format!("{right} of {many}{shown}");
+        }
+        if step(right == many, &format!("{text} does what we think"), &shown).is_err() {
             wrong.push(text);
         }
     }
     let (ok, seen) = store(m, 0)?;
     if step(ok, "LSU0.STO.32 writes the known word to CMX", &seen).is_err() {
-        wrong.push("LSU0.STO.32");
+        wrong.push("LSU0.STO.32 of the known word");
     }
-    if wrong.is_empty() {
-        return Ok(());
-    }
-    look_further(m, o)?;
-    Err(format!("the MA2450 reads these differently than the newer chips: {}", wrong.join(", ")))
-}
-
-/// Our instruction forms are not this chip's. Collect what helps to find the right ones; judge nothing.
-fn look_further<L: Link>(m: &mut Monitor<L>, o: &Options) -> R<()> {
-    println!("  not a pass, only to learn more: other published forms, one at a time on SHAVE 0");
-    let mut list: Vec<(String, Vec<u8>)> =
-        OTHER_FORMS.iter().map(|&(n, b)| (n.to_string(), b.to_vec())).collect();
-    for i in [St32(L0, I(5), I(6)), St32(L1, I(5), I(6)), Sto32(L1, I(5), I(6), 4), Ld32(L0, I(5), I(6)), Jmp(I(9), 0)] {
-        list.push((format!("{i:?} (NPU 5000)"), i.encode()));
-    }
-    for (text, bytes) in list {
-        let (code, at) = prog::probe_bytes(&bytes);
-        let home = CMX + prog::CODE;
-        let seen = probe(m, 0, &code, prog::CODE, &[(9, CMX + prog::STUB2)], home + at)?;
-        println!("      {text} [{}]: {}", hex(&bytes), seen.text());
-    }
-    println!("  not a pass, only to learn more: all 12 at once with the known machine code (waits, then stop)");
-    let mut jobs = Vec::new();
-    for n in 0..SHAVES {
-        if n > 0 {
-            let code = m.bring_up(n, o.power)?;
-            if code != OK {
-                println!("      SHAVE {n}: {}", name(code));
-                return Ok(());
-            }
-        }
-        jobs.push(sled(m, n)?);
-    }
-    let r = m.run(&jobs, false)?;
-    for (n, s) in r.jobs.iter().enumerate() {
-        println!("      SHAVE {n}: {} {}", if s.pc & !15 == jobs[n].stub { "ran" } else { "did not run" }, stop_text(s));
-    }
-    Ok(())
+    if wrong.is_empty() { Ok(()) } else { Err(format!("the MA2450 reads these differently: {}", wrong.join(", "))) }
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -1,13 +1,8 @@
 //! A very small SHAVE encoder: only the instructions our test programs need, one instruction per packet.
 //!
-//! **What is known about each encoding** (see [`Insn::evidence`] and spec section 17):
-//! * `BRU.SWIH 0x1f` followed by `NOP 6` is `47 fd 00 50`: stated for the MA2450 and run on one (ZeroMips/aiy-myriad,
-//!   MIT, `host/shv.py` and `shave/src/halt.s`).
-//! * Everything else is published for a newer SHAVE (Intel NPU 5000; take-cheeze/nfcxx, MIT, `tools/npu-isa`). That
-//!   table also gives exactly `47 fd 00` for `BRU.SWIH 0x1f`, and Movidius' patent US 11,579,872 describes the same
-//!   header form for the Myriad family, so it is a good candidate. It is **unproven on the MA2450** until the probes ran.
-//! * Loads and stores are the weak point: the notes on another newer chip (NPU 3720, npunlock-work) state other forms
-//!   for them, while the jump agrees. So one of the two chips differs from the MA2450 here, perhaps both.
+//! Every form here was run on our MA2450 with each bit of its register and number fields (stage b of `tools/shave12.sh`,
+//! spec section 17, which also says where each form was first published). Stop, wait, jump and add are read as on the
+//! newer NPU 5000. **Load and store are not**: they have the layout of the NPU 3720, register fields one bit lower.
 //!
 //! Form of a one-unit packet, little endian: low 4 bits say which pair of units, then two 2-bit sizes, then the body.
 #![forbid(unsafe_code)]
@@ -41,22 +36,10 @@ pub enum Insn {
     Ldo32(Lsu, I, I, u16),
     /// [base + offset] = s
     Sto32(Lsu, I, I, u16),
-    /// d = [base]
-    Ld32(Lsu, I, I),
-    /// [base] = s
-    St32(Lsu, I, I),
 }
 use Insn::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Evidence {
-    /// Stated for the MA2450 and run on one.
-    Ma2450,
-    /// Published for a newer SHAVE only.
-    NewerChip,
-}
-
-/// Largest load/store offset we use. The published measurements cover 8..2048 for loads.
+/// Largest load/store offset we use; stage b tries every bit of it. The field goes on above.
 pub const MAX_OFFSET: u16 = 2044;
 
 fn reg(r: I) -> u64 {
@@ -64,14 +47,11 @@ fn reg(r: I) -> u64 {
     r.0 as u64
 }
 
-fn mem(op: u64, u: Lsu, data: I, base: I) -> u64 {
-    let unit = if u == Lsu::L0 { 2 } else { 9 };
-    op | unit | reg(data) << 13 | reg(base) << 18
-}
-
-fn offset(o: u16) -> u64 {
-    assert!(o.is_multiple_of(4) && o <= MAX_OFFSET, "offset {o}");
-    (o as u64 >> 2) << 23
+/// Load (op 2) and store (op 6). The register fields sit one bit lower than on the NPU 5000 and the offset counts bytes.
+fn mem(op: u64, u: Lsu, data: I, base: I, offset: u16) -> u64 {
+    assert!(offset.is_multiple_of(4) && offset <= MAX_OFFSET, "offset {offset}");
+    let unit = if u == Lsu::L0 { 0xC2 } else { 0xC9 };
+    unit | op << 8 | reg(data) << 12 | reg(base) << 17 | 5 << 22 | (offset as u64) << 25
 }
 
 impl Insn {
@@ -91,10 +71,8 @@ impl Insn {
                 assert!(v < 128, "immediate {v}");
                 (0x8000_00C6 | reg(a) << 13 | reg(d) << 18 | (v as u64) << 23, 4)
             }
-            Ldo32(u, d, b, o) => (mem(0x1C_0000_02C0, u, d, b) | offset(o), 5),
-            Sto32(u, s, b, o) => (mem(0x1C_0000_06C0, u, s, b) | offset(o), 5),
-            Ld32(u, d, b) => (mem(0x0380_1D40, u, d, b), 4),
-            St32(u, s, b) => (mem(0x0380_1940, u, s, b), 4),
+            Ldo32(u, d, b, o) => (mem(2, u, d, b, o), 5),
+            Sto32(u, s, b, o) => (mem(6, u, s, b, o), 5),
         };
         word.to_le_bytes()[..len].to_vec()
     }
@@ -107,7 +85,7 @@ impl Insn {
         let w = u64::from_le_bytes(raw);
         let r = |at: u32| I((w >> at & 31) as u8);
         let u = if w & 15 == 2 { Lsu::L0 } else { Lsu::L1 };
-        let off = ((w >> 23 & 0x7FF) << 2) as u16;
+        let off = (w >> 25 & 0x7FFF) as u16;
         // every candidate must encode back to the same bytes, so a field we do not know cannot slip through
         let guess = match w & 0xFF {
             b if b & 15 == 0 => Nop((b >> 4) as u8 + 1),
@@ -115,11 +93,9 @@ impl Insn {
             0x47 => Jmp(r(11), (w >> 16) as u8),
             0xC6 if w >> 31 & 1 == 1 => AddImm(r(18), r(13), (w >> 23 & 0x7F) as u8),
             0xC6 => Add(r(18), r(13), r(23)),
-            0xC2 | 0xC9 if off > MAX_OFFSET => return None,
-            0xC2 | 0xC9 if w >> 8 & 31 == 2 => Ldo32(u, r(13), r(18), off),
-            0xC2 | 0xC9 => Sto32(u, r(13), r(18), off),
-            0x42 | 0x49 if w >> 8 & 31 == 0x1D => Ld32(u, r(13), r(18)),
-            0x42 | 0x49 => St32(u, r(13), r(18)),
+            0xC2 | 0xC9 if off > MAX_OFFSET || !off.is_multiple_of(4) => return None,
+            0xC2 | 0xC9 if w >> 8 & 15 == 2 => Ldo32(u, r(12), r(17), off),
+            0xC2 | 0xC9 => Sto32(u, r(12), r(17), off),
             _ => return None,
         };
         if matches!(guess, Nop(n) if n > 8) {
@@ -127,13 +103,6 @@ impl Insn {
         }
         let bytes = guess.encode();
         (bytes.len() <= code.len() && code[..bytes.len()] == bytes[..]).then_some((guess, bytes.len()))
-    }
-
-    pub fn evidence(self) -> Evidence {
-        match self {
-            Swih(0x1F) | Nop(6) => Evidence::Ma2450,
-            _ => Evidence::NewerChip,
-        }
     }
 }
 
@@ -186,7 +155,6 @@ mod tests {
         let mut c = Code::new();
         c.all(&[Swih(0x1F), Nop(6)]);
         assert_eq!(c.bytes, [0x47, 0xFD, 0x00, 0x50]);
-        assert!([Swih(0x1F), Nop(6)].iter().all(|i| i.evidence() == Evidence::Ma2450));
     }
 
     /// Single values from the published table and notes of one newer chip (nfcxx, NPU 5000).
@@ -197,8 +165,19 @@ mod tests {
             (Jmp(I(30), 1), "47 f1 01"),
             (Add(I(1), I(2), I(3)), "c6 40 84 01"),
             (AddImm(I(19), I(19), 16), "c6 60 4e 88"),
-            (Ldo32(L0, I(27), I(19), 4), "c2 62 cf 00 1c"),
-            (Sto32(L1, I(29), I(19), 12), "c9 a6 cf 01 1c"),
+        ] {
+            assert_eq!(hex(insn), want, "{insn:?}");
+        }
+    }
+
+    /// Load and store as MA2450 code has them: a return address (i30) kept 4 below the top of a 16-byte frame (i19).
+    /// The first line is the form published for the NPU 3720 (npunlock-work, MIT), which loaded [i18] on our stick.
+    #[test]
+    fn loads_and_stores_are_the_ma2450_ones() {
+        for (insn, want) in [
+            (Ldo32(L0, I(5), I(18), 0), "c2 52 64 01 00"),
+            (Ldo32(L0, I(30), I(19), 12), "c2 e2 67 19 00"),
+            (Sto32(L1, I(30), I(19), 12), "c9 e6 67 19 00"),
         ] {
             assert_eq!(hex(insn), want, "{insn:?}");
         }
@@ -214,7 +193,6 @@ mod tests {
                 all.extend([AddImm(a, b, 0), AddImm(a, b, 127)]);
                 all.extend(regs.map(|c| Add(a, b, c)));
                 for u in [L0, L1] {
-                    all.extend([Ld32(u, a, b), St32(u, a, b)]);
                     for o in [0, 4, 8, 1024, MAX_OFFSET] {
                         all.extend([Ldo32(u, a, b, o), Sto32(u, a, b, o)]);
                     }

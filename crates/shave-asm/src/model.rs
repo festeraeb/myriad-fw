@@ -57,13 +57,9 @@ pub fn run(mem: &mut impl Mem, regs: &mut [u32; 32], mut pc: u32, max: u64) -> R
             Jmp(..) => return Err(format!("{pc:08x}: jump in a delay slot")),
             Add(d, a, b) => set = Some((d, get(a)?.wrapping_add(get(b)?), 1)),
             AddImm(d, a, v) => set = Some((d, get(a)?.wrapping_add(v as u32), 1)),
-            Ldo32(_, d, b, _) | Ld32(_, d, b) => {
-                let o = if let Ldo32(.., o) = insn { o as u32 } else { 0 };
-                set = Some((d, mem.load(get(b)?.wrapping_add(o)), LOAD_CYCLES));
-            }
-            Sto32(_, s, b, _) | St32(_, s, b) => {
-                let o = if let Sto32(.., o) = insn { o as u32 } else { 0 };
-                let (v, at) = (get(s)?, get(b)?.wrapping_add(o));
+            Ldo32(_, d, b, o) => set = Some((d, mem.load(get(b)?.wrapping_add(o as u32)), LOAD_CYCLES)),
+            Sto32(_, s, b, o) => {
+                let (v, at) = (get(s)?, get(b)?.wrapping_add(o as u32));
                 mem.store(at, v);
             }
         }

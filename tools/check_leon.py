@@ -7,7 +7,8 @@ writes to the hardware with what Dirk Eibach's programs write.
 CLONE      a clone of github.com/ZeroMips/aiy-myriad (MIT), outside this repo: its SPARC emulator host/lemu.py runs our
            code, and its leon/sim.c and kit/shaves.py give the register writes to compare with. Nothing is downloaded.
 TEMPLATES  all_templates.json of github.com/take-cheeze/nfcxx, tools/npu-isa (MIT), outside this repo: the SHAVE model
-           here decodes with that table, not with our encoder.
+           here decodes with that table, not with our encoder. Load and store differ on the MA2450 (spec 17):
+           their fields are written down here a second time.
 
 The hardware behind the registers is a model. A pass says that our code does what we intend, not that the chip agrees.
 """
@@ -42,8 +43,9 @@ def symbols(path):
 
 # ---- SHAVE, decoded with the published table
 class Isa:
-    NAMES = {"BRU.JMP i1": "jmp", "BRU.SWIH 1": "swih", "IAU.ADD i1 i2 i3": "add", "IAU.ADD i19 i19 16": "addi",
-             "LSU0.LDO.32 i1 i2 1": "ldo", "LSU0.STO.32 i1 i2 1": "sto"}
+    NAMES = {"BRU.JMP i1": "jmp", "BRU.SWIH 1": "swih", "IAU.ADD i1 i2 i3": "add", "IAU.ADD i19 i19 16": "addi"}
+    # value in bits 12-16, base in bits 17-21, byte offset from bit 25
+    MEMORY = {0x01400200: "ldo", 0x01400600: "sto"}
 
     def __init__(self, path):
         table = json.load(open(path))
@@ -56,11 +58,11 @@ class Isa:
             if name == "addi":  # the table fixes the immediate of its one sample; the notes give 7 bits from bit 23
                 mask &= ~(0x7F << 23)
                 val &= ~(0x7F << 23)
-            if name in ("ldo", "sto"):  # as above: offset / 4 in 11 bits from bit 23
-                mask &= ~(0x7FF << 23)
-                val &= ~(0x7FF << 23)
             bits = [e["fields"][k]["bits"] for k in sorted(e["fields"])]
             self.t.append((name, e["len"], mask, val, bits))
+        for val, name in self.MEMORY.items():
+            for unit in (0xC2, 0xC9):
+                self.t.append((name, 5, 0x01C00FFF, val | unit, [range(12, 17), range(17, 22), range(25, 40)]))
 
     def decode(self, raw):
         if raw[0] & 0x0F == 0:
@@ -71,8 +73,6 @@ class Isa:
                 f = [sum((w >> b & 1) << k for k, b in enumerate(bs)) for bs in bits]
                 if name == "addi":
                     f.append(w >> 23 & 0x7F)
-                if name in ("ldo", "sto"):
-                    f.append((w >> 23 & 0x7FF) * 4)
                 return name, f, n
         raise RuntimeError("the published table does not know %s" % raw.hex(" "))
 
