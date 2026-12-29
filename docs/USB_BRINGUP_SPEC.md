@@ -367,3 +367,86 @@ crash payload (an all-zero instruction word, illegal instruction): the call ende
 * Still needed before a SHAVE can run our code: (1) an island turn-on sequence for the SHAVE bits, worked out and tested one SHAVE at a time; (2) the code/data window
   registers; (3) a way to produce SHAVE machine code: the SHAVE is a VLIW core and we have no assembler here, so either an own tiny assembler from the
   public SHAVE instruction documentation or a hand-encoded NOP/store program; (4) a result path (SHAVE stores into its CMX slice, LEON reads it with the existing peek).
+
+## 16. The 12 SHAVEs: what ZeroMips/aiy-myriad knows (2026-12-29)
+
+Source: Dirk Eibach, https://github.com/ZeroMips/aiy-myriad, MIT, commit 1e8efaf. He runs the same chip (MA2450) on a Google Vision Bonnet, over
+SPI, with Google's start-up code for DDR. Only facts are used here; no line of his code is in this repo. **Nothing in sections 16 and 17 has run on our
+stick yet.** Files below are his; "ours" is section 15 or README.md.
+
+### 16.1 Facts
+
+| Fact | His file:line | Our own measurement |
+|---|---|---|
+| SHAVE n registers at 0x20F00000 + 0x10000*n, slice n at 0x70000000 + 0x20000*n | docs/lab-notes.md:8, kit/shaves.py:30,35 | agrees (15) |
+| +0x1000: 0x804 halt, 0x800 run; +0x1024 program counter; +0x1010 all ones clears the status | lab-notes.md:8-9, kit/shaves.py:88-95 | agrees (15); effect never seen by us, islands were off |
+| +0x100C halt reason, 0x3F000 after `BRU.SWIH 0x1f`; mask with 0x3F000, other bits can be set | lab-notes.md:8, 64 | new |
+| Right after a start +0x100C still shows the last stop, so a job needs a done mark | lab-notes.md:64 | new |
+| +0x1180 + 4*i = register i; i18 argument and result, i19 stack, i30 return address | lab-notes.md:9, kit/shaves.py:89-91 | new |
+| Group clocks 0x20FC0048 state, 54 set, 58 clear; resets 0x20FC0050, 1 = released; bit n = SHAVE n | lab-notes.md:7, 83, leon/shave1.c:93-121 | new; mkmvcmd.py already writes 0x20FC0028/30 in the same block |
+| Bit 15 of the clocks at 0x10F00000 (set +8, clear +0x28) and resets at +0x10 belongs to the SHAVE group | lab-notes.md:6, 81-83, kit/shaves.py:48 | new |
+| Island bits: 0 CSS, 1 retention, 2 USB, 3..14 SHAVE 0..11, 15 PMB, 16..19 MSS and DSS | lab-notes.md:85-86 | agrees for 3..14 (15); other names new |
+| Order for an island: clock off, bit 15 off, +0x28 request, wait, +0x24 request, wait for +0x2C, bit 15 on, resets, clocks, +0x20 isolation off | leon/shave1.c:93-123 | new: section 15 had left this open |
+| **All islands are on after the boot ROM (0x20EF002C = 0x7FFFF)** | lab-notes.md:6, 86 | **differs**: 0xFF6F8007, all 12 SHAVE islands off, isolation 0x7FF8. See 16.3 |
+| Core reset: +0 = 0xFFFFFFEA, +0x1058 = 0x2AA, +0 = 0xFFFFFFD7; wait for +0x6010 bit 0 first | leon/shave1.c:128-133, kit/shaves.py:58-60 | new |
+| Caches bypassed, windows unused: +0x24 = +0x20 = +0x7000 = 0; +0x6000 = 0x20 after loading code | kit/shaves.py:61-63, 71 | new; section 15 thought the windows had to be set |
+| Return address = stop stub at the start of the slice; after a stop pc & ~15 is the stub | kit/shaves.py:90, 104 | new |
+| SHAVE 0 runs from its own slice, not from 0x701C0000 | lab-notes.md:10 | new; our programs run from the own slice |
+| SHAVE 0 goes wrong while DMA and computing overlap, 1 to 11 do not | lab-notes.md:67 | new; we use no DMA |
+| 12 SHAVEs bit-exact at 222 to 600 MHz, without any voltage change | lab-notes.md:40, kit/t_clock.py:19 | our monitor runs PLL0 at 600 MHz, SHAVEs never tried |
+| PLL word: crystal 12 MHz, bits 11-17, 6-10, 4-5; 0x18810 = 600 MHz; status 0xB = locked | lab-notes.md:39 | agrees (README, section 14: status 0xB) |
+| The boot ROM leaves 222 MHz | lab-notes.md:39 | not compared: README only estimated about 25 MHz from an uncached loop, so that estimate is probably wrong |
+| A loaded register may be used 7 cycles later | host/mkmacloop.py:27 | new |
+| DMA at 0x78802000, start needs one 64-bit store | lab-notes.md:47, kit/cdma.py:10 | new, not used |
+
+### 16.2 Writes we leave out
+
+* The reset pulse of bit 15 at 0x10F00010 (leon/shave1.c:107). It resets the whole domain and we do not know if our USB survives; we only release it if it is held.
+* 0x10F00008 = 0xA005004E and 0x10F0000C = 0xC0 (shave1.c:88-89): our monitor has these clocks on already.
+* Zero writes to 0x10F0000C and 0x10F0002C and writing 0x10F00014 back (shave1.c:96, 105, 109): they change nothing.
+* Anything to voltage, PLL1, DDR or the DMA.
+
+His waits are loop counts with the caches off (delay(64), delay(400): about 10 and 63 us at our measured 6.3 M loops/s). Ours are 20 and 130 us, in time.
+
+### 16.3 Open: switching an island on
+
+By his notes the SHAVE islands were on already, so on his chip these requests changed nothing. (The start values in his emulators, host/emu.py:32 and
+leon/sim.c:78-80, are exactly the ones we measured; his notes do not say where they come from.) The order is Google's power_on as he read it (shave1.c:13). On our stick it would
+be the first real switch-on. It is therefore behind `--power-on`; without it the firmware only reads, writes nothing, and stage a says "island is off".
+
+## 17. SHAVE machine code without a vendor tool
+
+`crates/shave-asm` encodes ten forms, one instruction per packet. Sources: **M** = ZeroMips/aiy-myriad, run on an MA2450 (host/shv.py:27, shave/src/halt.s).
+**N** = github.com/take-cheeze/nfcxx, MIT, tools/npu-isa, for the newer NPU 5000; its author found the bits by feeding Intel's assembler and looking at the output.
+**P** = Movidius patent US 11,579,872 (header form, body of BRU.JMP). **K** = github.com/lallolapalooza/npunlock-work, MIT, for the NPU 3720; partly from decompiled Intel tools.
+No table, tool or firmware was copied; Intel's tools were not downloaded or run by us.
+
+| Instruction | Example | Source | On the MA2450 |
+|---|---|---|---|
+| BRU.SWIH 0x1f, NOP 6 | 47 fd 00, 50 | M; N gives the same three bytes | runs (his chip) |
+| NOP 1..8 | 00..70 | N, NOP 6 from M | only NOP 6 stated |
+| BRU.JMP i30 | 47 f1 01 | N, K, P | unproven |
+| IAU.ADD i1 i2 i3 / i19 i19 16 | c6 40 84 01 / c6 60 4e 88 | N, layout also K | unproven |
+| LSU.LDO.32, LSU.STO.32 | c2 62 cf 00 1c, c9 a6 cf 01 1c | N; **K states other bytes** | **unproven, sources disagree** |
+| LSU.LD.32, LSU.ST.32 | only for the diagnosis | N; **K states other bytes** | **unproven, sources disagree** |
+
+**What is missing:** a load and a store stated for the MA2450. His repo has SHAVE assembly source but not its bytes. With what is stated for this chip alone we can
+make a SHAVE run and stop, not write a word. Stage b tests each candidate alone, with every register pointing into a spare area, so a wrong guess shows what it does instead.
+
+Timing we keep: 8 cycles from a load to its use, 6 delay cycles after a jump (only NOP 6), 8 cycles from the last store to the stop, jump targets on 16 bytes.
+
+### 17.1 The test
+
+`tools/shave12.sh`, then `tools/shave12.sh --power-on`. It stops at the first no and resets the chip.
+
+| Stage | Yes means |
+|---|---|
+| a | SHAVE 0: island on, clocked, out of reset, i18 holds two patterns |
+| b | SHAVE 0 runs 64 NOPs and stops at their end (code known on this chip); each candidate instruction does what we think; it writes 0xC0DE5A7E to CMX |
+| c | the same on SHAVE 1 to 11, one after the other |
+| d | all 12 together write their own index and index + a random number, 10 rounds |
+| e | 4096 additions on 1 and on 12 SHAVEs, every word compared with the CPU, time for both |
+
+Checked without a stick: `cargo test`; `shave12 model`; `tools/check_leon.py` (our built monitor and LEON code in his SPARC emulator host/lemu.py, a SHAVE decoded from
+N's own table, and every register write compared with leon/shave1.c and kit/shaves.py: the only differences are those in 16.2, plus +0x6000 written at every start).
+These show that our parts fit together and match his order. They cannot show that the chip agrees.

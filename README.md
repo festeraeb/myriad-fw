@@ -52,7 +52,26 @@ about 33x faster than milestone A. Registers (our notes): reference clock 12 MHz
 system clock divider 0x10F00030 (numerator<<16 | denominator); 0x10F00034 bit 0 set = bypass, clear = run from PLL0.
 LEON cache control is ASI 2 address 0: 0x1000F turns both caches and instruction burst fetch on.
 
+## The 12 SHAVEs (2026-12-29): built, not yet run on the stick
+
+`tools/shave12.sh` brings up the 12 vector cores stage by stage: one powered and readable, one running our code, each of the 12, all 12
+together, then a block addition split over them and compared word for word. It stops at the first no, resets the chip and starts
+`movidius-daemon` again. The power islands of the SHAVEs are off on our stick; switching them on needs `--power-on`.
+
+- `crates/shave-ctl`: what the LEON does with the SHAVEs (Rust, no_std); `fw/` makes the program for the chip from it.
+- `crates/shave-asm`: a small SHAVE encoder, a model that checks cycles, and the test programs.
+- `host/`: linker, boot stream, USB and the stages, no libraries.
+- `tools/check_leon.py`: runs the built firmware in an emulator and compares its register writes with a known-good sequence.
+
+Which instruction bytes are proven on this chip and which are only candidates: docs/USB_BRINGUP_SPEC.md section 17.
+
+## Credits
+
+The SHAVE registers, their start order, the calling convention and the stop instruction are facts from Dirk Eibach's
+[aiy-myriad](https://github.com/ZeroMips/aiy-myriad) (MIT), who has all 12 SHAVEs of this chip running. Candidate encodings come from
+[nfcxx](https://github.com/take-cheeze/nfcxx) (MIT). The code here is our own; no file of either project is in this repo.
+
 ## Next
 
-Milestone B: bring up the USB controller from our code so the stick enumerates as our own device.
-The firmware will move from assembly to Rust (custom sparcel target) once there is more than a probe.
+Run `tools/shave12.sh --power-on` on the stick. If stage b refuses our load or store, find those two encodings for this chip.
+USB works since 2026-10-31 (docs/USB_BRINGUP_SPEC.md section 14).
