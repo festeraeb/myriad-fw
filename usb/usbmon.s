@@ -5,6 +5,7 @@
 ! endpoints 0x01 OUT / 0x81 IN, then serves a tiny monitor on the bulk pipe:
 !   'P' at byte 0, address at bytes 4..7          -> replies with the 32-bit word at that address
 !   'W' at byte 0, address 4..7, value 8..11      -> stores the word, replies with the value
+!   'L' load, 'C' call, 'D' dump: see the handlers below
 !   'R' at byte 0                                 -> resets the chip (back to the boot ROM)
 !   anything else                                 -> echoed back
 ! Peeking or poking an unmapped or misaligned address traps with traps off and halts the chip.
@@ -981,7 +982,31 @@ bulk_out_ev:
 	st %o4, [%g5 + 0x600]
 	ba bulk_send
 	mov 4, %o3
-4:	cmp %g1, 0x43			! 'C' call: 'C', addr 4..7, arg0 8..11, arg1 12..15; calls addr(arg0, arg1), replies with the returned %o0
+4:	cmp %g1, 0x44			! 'D' dump: address 4..7, bytes 8..11 (4..512, both word aligned); replies with that memory
+	bne not_dump
+	nop
+	ld [%g3 + 4], %g2
+	ld [%g3 + 8], %o3
+	or %g2, %o3, %g1
+	andcc %g1, 3, %g0
+	bne cmd_bad
+	cmp %o3, 0
+	be cmd_bad
+	cmp %o3, 512
+	bgu cmd_bad
+	add %g5, 0x600, %o0
+	mov %o3, %o2
+dump_word:
+	ld [%g2], %g1
+	st %g1, [%o0]
+	add %g2, 4, %g2
+	subcc %o2, 4, %o2
+	bne dump_word
+	add %o0, 4, %o0
+	ba bulk_send
+	nop
+not_dump:
+	cmp %g1, 0x43			! 'C' call: 'C', addr 4..7, arg0 8..11, arg1 12..15; calls addr(arg0, arg1), replies with the returned %o0
 	bne 1f
 	nop
 	ld [%g3 + 4], %g1
