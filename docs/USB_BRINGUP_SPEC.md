@@ -371,8 +371,8 @@ crash payload (an all-zero instruction word, illegal instruction): the call ende
 ## 16. The 12 SHAVEs: what ZeroMips/aiy-myriad knows (2026-12-29)
 
 Source: Dirk Eibach, https://github.com/ZeroMips/aiy-myriad, MIT, commit 1e8efaf. He runs the same chip (MA2450) on a Google Vision Bonnet, over
-SPI, with Google's start-up code for DDR. Only facts are used here; no line of his code is in this repo. **Nothing in sections 16 and 17 has run on our
-stick yet.** Files below are his; "ours" is section 15 or README.md.
+SPI, with Google's start-up code for DDR. Only facts are used here; no line of his code is in this repo. The last column of the table is from
+before our first run; **since 2026-12-29 all 12 SHAVEs of our stick run with these facts** (16.3, 17.1). Files below are his; "ours" is section 15 or README.md.
 
 ### 16.1 Facts
 
@@ -408,30 +408,44 @@ stick yet.** Files below are his; "ours" is section 15 or README.md.
 
 His waits are loop counts with the caches off (delay(64), delay(400): about 10 and 63 us at our measured 6.3 M loops/s). Ours are 20 and 130 us, in time.
 
-### 16.3 Open: switching an island on
+### 16.3 Switching an island on (done 2026-12-29)
 
 By his notes the SHAVE islands were on already, so on his chip these requests changed nothing. (The start values in his emulators, host/emu.py:32 and
-leon/sim.c:78-80, are exactly the ones we measured; his notes do not say where they come from.) The order is Google's power_on as he read it (shave1.c:13). On our stick it would
-be the first real switch-on. It is therefore behind `--power-on`; without it the firmware only reads, writes nothing, and stage a says "island is off".
+leon/sim.c:78-80, are exactly the ones we measured; his notes do not say where they come from.) The order is Google's power_on as he read it (shave1.c:13). So ours was
+the first real switch-on, and it works: SHAVE 0 alone took +0x24, +0x28 and +0x2C of 0x20EF0000 from 000f8007 to 000f800f and +0x20 from 7ff8 to 7ff0, and the
+registers of SHAVE 0, zero before, then held what we wrote. The other 11 follow in stage c, one by one. It stays behind `--power-on`; without it the firmware
+only reads, writes nothing, and stage a says "island is off".
 
 ## 17. SHAVE machine code without a vendor tool
 
 `crates/shave-asm` encodes ten forms, one instruction per packet. Sources: **M** = ZeroMips/aiy-myriad, run on an MA2450 (host/shv.py:27, shave/src/halt.s).
 **N** = github.com/take-cheeze/nfcxx, MIT, tools/npu-isa, for the newer NPU 5000; its author found the bits by feeding Intel's assembler and looking at the output.
 **P** = Movidius patent US 11,579,872 (header form, body of BRU.JMP). **K** = github.com/lallolapalooza/npunlock-work, MIT, for the NPU 3720; partly from decompiled Intel tools.
-No table, tool or firmware was copied; Intel's tools were not downloaded or run by us.
+**F** = stock firmware images for this stick, read only to see how compiled code of this chip stores a return address. No table, tool or firmware was copied; Intel's
+tools were not downloaded or run by us.
 
-| Instruction | Example | Source | On the MA2450 |
-|---|---|---|---|
-| BRU.SWIH 0x1f, NOP 6 | 47 fd 00, 50 | M; N gives the same three bytes | runs (his chip) |
-| NOP 1..8 | 00..70 | N, NOP 6 from M | only NOP 6 stated |
-| BRU.JMP i30 | 47 f1 01 | N, K, P | unproven |
-| IAU.ADD i1 i2 i3 / i19 i19 16 | c6 40 84 01 / c6 60 4e 88 | N, layout also K | unproven |
-| LSU.LDO.32, LSU.STO.32 | c2 62 cf 00 1c, c9 a6 cf 01 1c | N; **K states other bytes** | **unproven, sources disagree** |
-| LSU.LD.32, LSU.ST.32 | only for the diagnosis | N; **K states other bytes** | **unproven, sources disagree** |
+Runs = how many cases of stage b did exactly what we expect on our stick: that register or memory word changed to that value and nothing else, for every bit of
+every field (registers 0 1 2 4 8 16 21 31, offsets 0, 4 to 1024 in powers of two and 2044, numbers 1 to 64 and 127).
 
-**What is missing:** a load and a store stated for the MA2450. His repo has SHAVE assembly source but not its bytes. With what is stated for this chip alone we can
-make a SHAVE run and stop, not write a word. Stage b tests each candidate alone, with every register pointing into a spare area, so a wrong guess shows what it does instead.
+| Instruction | Example | Layout after the unit byte | Source | Runs |
+|---|---|---|---|---|
+| BRU.SWIH 0x1f | 47 fd 00 | reason bits 11-15 | M, N | ends every run |
+| NOP n | 50 = NOP 6 | n - 1 in bits 4-7 | N, NOP 6 also M | 8 of 8 change nothing; the length in cycles is not measured |
+| BRU.JMP i30 | 47 f1 01 | register 11-15 | N, K, P | 8 of 8 |
+| IAU.ADD i1 i2 i3 | c6 40 84 01 | a 13-17, result 18-22, b 23-27 | N, layout also K | 24 of 24 |
+| IAU.ADD i19 i19 16 | c6 60 4e 88 | a 13-17, result 18-22, number 23-29, bit 31 set | N | 24 of 24 |
+| LSU0.LDO.32 i5 i18 0 | c2 52 64 01 00 | op 2 in 8-11, value 12-16, base 17-21, bits 22 and 24 set, byte offset from 25 | K, F | 27 of 27 |
+| LSU1.LDO.32 i30 i19 12 | c9 e2 67 19 00 | the same, c9 for unit 1 | F | 27 of 27 |
+| LSU0.STO.32, LSU1.STO.32 i30 i19 12 | c2 / c9 e6 67 19 00 | the same with op 6 | F | 27 of 27 each |
+
+**How load and store were found.** The NPU 5000 form (value from bit 13, base from 18, offset / 4 from 23) changed nothing on this chip. The NPU 3720 sample
+c2 52 64 01 00 put 0x5a004848 into i5. That is word 72 of the test area, byte 288 = 16 * 18, where i18 pointed: a correct load of [i18]. It gave the two register
+fields, one bit lower than on the NPU 5000. Offset and store came from F: a function that makes a 16-byte frame (i19) keeps its return address (i30) with
+c9 e6 67 19 00 and loads it back with c2 e2 67 19 00; read as above the offset is 12, the last word of the frame. In two stock images for this chip all 398 such loads and all
+68 such stores (and all 262 and 72 in one for the Myriad X) have an offset of 4 more than a multiple of 8, as the last word of an 8-aligned frame must. Then stage b tried every field on the chip.
+
+Did not work on this chip, so not in our encoder: LD.32 and ST.32 of the NPU 5000 (42 bd 98 03, 42 b9 98 03, 49 b9 98 03) and LD.32 of the NPU 3720 (82 5d 24 01).
+They changed nothing and left bit 5 (unit 0) or 6 (unit 1) set in the halt reason, probably an error mark of the load/store unit.
 
 Timing we keep: 8 cycles from a load to its use, 6 delay cycles after a jump (only NOP 6), 8 cycles from the last store to the stop, jump targets on 16 bytes.
 
@@ -442,11 +456,28 @@ Timing we keep: 8 cycles from a load to its use, 6 delay cycles after a jump (on
 | Stage | Yes means |
 |---|---|
 | a | SHAVE 0: island on, clocked, out of reset, i18 holds two patterns |
-| b | SHAVE 0 runs 64 NOPs and stops at their end (code known on this chip); each candidate instruction does what we think; it writes 0xC0DE5A7E to CMX |
+| b | SHAVE 0 runs 64 NOPs and stops at their end; every instruction form we use does what we think, field by field, and nothing else; it writes 0xC0DE5A7E to CMX |
 | c | the same on SHAVE 1 to 11, one after the other |
 | d | all 12 together write their own index and index + a random number, 10 rounds |
 | e | 4096 additions on 1 and on 12 SHAVEs, every word compared with the CPU, time for both |
 
 Checked without a stick: `cargo test`; `shave12 model`; `tools/check_leon.py` (our built monitor and LEON code in his SPARC emulator host/lemu.py, a SHAVE decoded from
-N's own table, and every register write compared with leon/shave1.c and kit/shaves.py: the only differences are those in 16.2, plus +0x6000 written at every start).
+N's own table, load and store by a second reading of the layout above, and every register write compared with leon/shave1.c and kit/shaves.py: the only differences are those in 16.2, plus +0x6000 written at every start).
 These show that our parts fit together and match his order. They cannot show that the chip agrees.
+
+**Result on our stick, 2026-12-29, two runs (19:26 UTC), 53 yes and no NO in each:**
+```
+STAGE a  PASS
+STAGE b  PASS
+STAGE c  PASS
+  yes all 12 started together write their own index and the right sum: right rounds of 10 per SHAVE: 10 10 10 10 10 10 10 10 10 10 10 10
+STAGE d  PASS
+  yes 12 SHAVEs, one part each: every word equals the sum computed on the host: 49152 of 49152 words
+  yes SHAVE 0 alone, all 12 parts: every word equals the sum computed on the host: 49152 of 49152 words
+  time  1 SHAVE : 0.8763 ms for 49152 words (median of 5, spread 0.0011)
+  time 12 SHAVEs: 0.0895 ms for 49152 words (median of 5, spread 0.0002)
+  12 SHAVEs are 9.79 times as fast as 1 (starting them included)
+STAGE e  PASS
+```
+If the SHAVEs run at the 600 MHz of PLL0, 0.8763 ms are 10.7 cycles per word; our model counts 10.5 in the loop (42 cycles for 4 words). That fits, but it is no
+measurement of the clock.

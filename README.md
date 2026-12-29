@@ -52,7 +52,7 @@ about 33x faster than milestone A. Registers (our notes): reference clock 12 MHz
 system clock divider 0x10F00030 (numerator<<16 | denominator); 0x10F00034 bit 0 set = bypass, clear = run from PLL0.
 LEON cache control is ASI 2 address 0: 0x1000F turns both caches and instruction burst fetch on.
 
-## The 12 SHAVEs (2026-12-29): built, not yet run on the stick
+## The 12 SHAVEs (2026-12-29): all 12 run our code
 
 `tools/shave12.sh` brings up the 12 vector cores stage by stage: one powered and readable, one running our code, each of the 12, all 12
 together, then a block addition split over them and compared word for word. It stops at the first no, resets the chip and starts
@@ -63,15 +63,18 @@ together, then a block addition split over them and compared word for word. It s
 - `host/`: linker, boot stream, USB and the stages, no libraries.
 - `tools/check_leon.py`: runs the built firmware in an emulator and compares its register writes with a known-good sequence.
 
-Which instruction bytes are proven on this chip and which are only candidates: docs/USB_BRINGUP_SPEC.md section 17.
+All five stages pass on our stick, twice in a row: all 12 started together wrote the right words in 10 of 10 rounds, and 49152 additions
+were right word for word. That took 0.88 ms on one SHAVE and 0.090 ms on 12, 9.8 times as fast. The instruction bytes and how each was
+proven: docs/USB_BRINGUP_SPEC.md section 17.
 
 ## Credits
 
 The SHAVE registers, their start order, the calling convention and the stop instruction are facts from Dirk Eibach's
-[aiy-myriad](https://github.com/ZeroMips/aiy-myriad) (MIT), who has all 12 SHAVEs of this chip running. Candidate encodings come from
-[nfcxx](https://github.com/take-cheeze/nfcxx) (MIT). The code here is our own; no file of either project is in this repo.
+[aiy-myriad](https://github.com/ZeroMips/aiy-myriad) (MIT), who has all 12 SHAVEs of this chip running. Encodings come from
+[nfcxx](https://github.com/take-cheeze/nfcxx) (MIT) and, for load and store,
+[npunlock-work](https://github.com/lallolapalooza/npunlock-work) (MIT). The code here is our own; no file of these projects is in this repo.
 
 ## Next
 
-Run `tools/shave12.sh --power-on` on the stick. If stage b refuses our load or store, find those two encodings for this chip.
+The encoder has one instruction per packet and integers only: next are several per packet, the vector unit (VAU) and the DMA.
 USB works since 2026-10-31 (docs/USB_BRINGUP_SPEC.md section 14).
