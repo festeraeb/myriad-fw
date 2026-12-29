@@ -21,8 +21,9 @@ done
 
 ids() { grep -lxE "$1" /sys/bus/usb/devices/*/idVendor 2>/dev/null | while read -r f; do echo "$(<"$f"):$(<"${f%Vendor}Product")"; done; }
 stick() { { ids 03e7; ids 1209 | grep -x 1209:0001; } | head -1; }
-say() { # a line on the fleet's board, where there is one
-    curl -s -m 5 -o /dev/null -H 'Content-Type: application/json' http://127.0.0.1:5560/board/message \
+say() { # a line on a message board, where BOARD_URL names one
+    [ -n "${BOARD_URL:-}" ] || return 0
+    curl -s -m 5 -o /dev/null -H 'Content-Type: application/json' "$BOARD_URL" \
         -d "{\"channel\":\"ops\",\"sender\":\"${BUZZ_NAME:-shave12}\",\"body\":\"$1\"}" || true
 }
 
