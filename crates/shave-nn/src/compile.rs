@@ -620,9 +620,22 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
     Ok(Layout { code, flags, tables, list, placed: w.placed, rooms, note: note.join(", ") })
 }
 
+/// Whether weights of 4, 2 and 1 bits take less memory in all than weights of 1 byte: every SHAVE needs a room to unpack
+/// them, which a small network does not earn back.
+fn packing_saves(net: &Net, ranges: &Ranges, o: &Options, programs: &Programs) -> R<bool> {
+    let (stores, steps) = arrange(net, ranges, o)?;
+    let bytes = |pack: bool| -> R<usize> {
+        let mut w = Writer::new(None, Room { from: CMX, to: CMX + SHAVES as u32 * SLICE });
+        pass(net, &Options { pack, ..o.clone() }, &stores, &steps, &mut w, CMX, false)?;
+        Ok(w.all_weights() + SHAVES * programs.code(&w.programs)?.size as usize)
+    };
+    Ok(bytes(true)? < bytes(false)?)
+}
+
 /// Without strips in the options they are chosen here, where a network needs them.
 pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     let programs = Programs::default();
+    let o = &Options { pack: o.pack && packing_saves(net, ranges, o, &programs)?, ..o.clone() };
     let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
         choose(net, ranges, &programs, o)?
     } else {

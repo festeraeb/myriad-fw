@@ -594,6 +594,7 @@ least 2 bits. If a step would leave the range of 16-bit floats, the layer keeps 
 
 The loop of the convolution is the one for weights of 1 byte. Every SHAVE has a room for the weights of one block of 8 outputs, spread over the slices like weights, and unpacks a block once before it works on it.
 Four weights lie 8 bits apart in a word, so shift, and, or make four bytes at once. The weight becomes the upper bits of its byte: 4 bits stand for -8..7 times 16, 2 bits for -1, 0, 1 times 64, 1 bit for
-64 or -64; the scale of the channel takes the factor back. The rooms cost 12 times 128 bytes for every 16 inputs of the widest packed layer.
+64 or -64; the scale of the channel takes the factor back. The rooms cost 12 times 128 bytes for every 16 inputs of the widest packed layer. A small network does
+not earn that back: then the compiler keeps 1 byte per weight.
 
 Checked in the model of the chip only: every number the same as computed with the plain weights. Not yet on the stick.
