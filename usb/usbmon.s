@@ -17,11 +17,12 @@
 !
 ! Fault codes: fail(n) waits n * 2^27 loop passes (~0.65 s per code at 600 MHz) then resets the chip, so the time
 ! until the stick returns as 03e7:2150 says where it stopped. 0 = 'R' command, 1 = core soft reset stuck,
-! 2 = endpoint command stuck, 5 = transfer start stuck, 3 = endpoint command error (also a bus reset of the configured
-! device: its transfers are not ended), 4 = controller would not leave halt, 6 = no data after an 'S', 7 = PLL0 would not
-! lock, 14 = run-time cap ABS_POLLS, 8 + step = idle (no request and no USB event for IDLE_POLLS polls; also the safety
-! net that hands the stick back), where step is the furthest point reached: 1 bus reset, 2 connected, 3 setup packet
-! received, 4 status stage started, 5 status stage done.
+! 2 = endpoint command stuck, 5 = transfer start stuck, 3 = endpoint command error, 4 = controller would not leave halt,
+! 6 = no data after an 'S', 7 = PLL0 would not lock, 14 = run-time cap ABS_POLLS, 8 + step = idle (no request and no USB
+! event for IDLE_POLLS polls; also the safety net that hands the stick back), where step is the furthest point reached:
+! 1 bus reset, 2 connected, 3 setup packet received, 4 status stage started, 5 status stage done.
+! Once a host has configured the device, idle and a bus reset are 0 too: while fail waits nothing is heard, and the open
+! transfers would have to be ended before the device could be configured again.
 !
 ! With --defsym TOP=1 everything lies in the last 48 KB of the memory, so that networks can use the rest.
 !
@@ -55,7 +56,9 @@
 	.equ BULK_POLL, 1
 	.endif
 	.ifndef IDLE_POLLS
-	.equ IDLE_POLLS, 0x4000000
+	! 0x03000000 polls and the 9.4 s of code 14 were 12 s on the stick (2026-10-31): so about 50 ns a poll, and this is about
+	! 14 s. Not measured by itself.
+	.equ IDLE_POLLS, 0x10000000
 	.endif
 	.ifndef STOP_STEP
 	.equ STOP_STEP, 0		! test builds pass --defsym STOP_STEP=n to reset as soon as step n is reached
@@ -486,9 +489,9 @@ main_loop:
 	st %g2, [%g1]
 	.endif
 	.ifndef NO_ABS_CAP
-	add %i4, 1, %i4			! absolute run-time cap (about 20 s): hand the stick back even if the host keeps the bus busy
+	add %i4, 1, %i4			! absolute run-time cap: hand the stick back even if the host keeps the bus busy
 	.ifndef ABS_POLLS
-	.equ ABS_POLLS, 0x03000000
+	.equ ABS_POLLS, 0x03000000	! about 3 s of waiting for requests, see IDLE_POLLS
 	.endif
 	set ABS_POLLS, %g2
 	cmp %i4, %g2
@@ -548,6 +551,9 @@ main_loop:
 	ba fail
 	nop
 	.endif
+	cmp %l3, 0
+	bne fail			! idle with a host that had configured it
+	mov 0, %o0
 	ba fail
 	add %i0, 8, %o0			! idle: code 8 + furthest step
 
@@ -636,6 +642,9 @@ dev_event:
 	nop
 
 usb_reset:
+	cmp %l3, 0
+	bne fail
+	mov 0, %o0
 	mov 1, %g1
 	cmp %i0, %g1
 	bl,a 1f

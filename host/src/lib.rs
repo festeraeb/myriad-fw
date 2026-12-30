@@ -9,7 +9,12 @@ pub use shave_nn;
 #[macro_export]
 macro_rules! say {
     ($($text:tt)*) => {{
-        let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($text)*)));
+        if cfg!(test) {
+            // so that the tests are quiet
+            println!($($text)*);
+        } else {
+            let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($text)*)));
+        }
     }};
 }
 

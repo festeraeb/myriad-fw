@@ -32,9 +32,75 @@ fn floats(p: impl AsRef<Path>) -> R<Vec<f32>> {
     Ok(read(p)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// The list after `"name": [` in a JSON file, item by item; items are numbers or texts without escapes.
+/// A text in JSON from behind its first quote: what it says, and what follows it.
+fn text(t: &str) -> Option<(String, &str)> {
+    fn four(c: &mut std::str::Chars) -> Option<u16> {
+        let (h, rest) = c.as_str().split_at_checked(4)?;
+        *c = rest.chars();
+        u16::from_str_radix(h, 16).ok()
+    }
+    let mut out = String::new();
+    let mut c = t.chars();
+    loop {
+        out.push(match c.next()? {
+            '"' => return Some((out, c.as_str())),
+            '\\' => match c.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let mut all = vec![four(&mut c)?];
+                    // a character beyond the first 65536 is written as two halves
+                    if (0xD800..0xDC00).contains(&all[0]) && (c.next()?, c.next()?) == ('\\', 'u') {
+                        all.push(four(&mut c)?);
+                    }
+                    char::decode_utf16(all).next()?.ok()?
+                }
+                e => ['"', '\\', '/'].contains(&e).then_some(e)?,
+            },
+            plain => plain,
+        });
+    }
+}
+
+/// What follows the value at the start of `t`, however deep that goes.
+fn behind(mut t: &str) -> Option<&str> {
+    let mut depth = 0;
+    loop {
+        t = t.trim_start_matches(|c: char| c.is_whitespace() || (depth > 0 && (c == ',' || c == ':')));
+        t = match t.chars().next()? {
+            '"' => text(&t[1..])?.1,
+            c @ ('[' | '{' | ']' | '}') => {
+                depth += if c == '[' || c == '{' { 1 } else { -1 };
+                &t[1..]
+            }
+            _ => &t[t.find(|c: char| c.is_whitespace() || [',', ']', '}'].contains(&c))?..],
+        };
+        if depth <= 0 {
+            return Some(t);
+        }
+    }
+}
+
+/// The value of a key of the outermost object in a JSON file, from its first character on.
+fn find<'a>(json: &'a str, name: &str) -> Option<&'a str> {
+    let mut t = json.trim_start().strip_prefix('{')?;
+    loop {
+        t = t.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let (key, rest) = text(t.strip_prefix('"')?)?;
+        let value = rest.trim_start().strip_prefix(':')?.trim_start();
+        if key == name {
+            return Some(value);
+        }
+        t = behind(value)?;
+    }
+}
+
+/// The list `"name": [..]`, item by item; items are numbers or texts.
 fn list(json: &str, name: &str) -> Option<Vec<String>> {
-    let mut t = json.split_once(&format!("\"{name}\""))?.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix('[')?;
+    let mut t = find(json, name)?.strip_prefix('[')?;
     let mut out = vec![];
     loop {
         t = t.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
@@ -42,24 +108,24 @@ fn list(json: &str, name: &str) -> Option<Vec<String>> {
             return Some(out);
         }
         let (item, rest) = match t.strip_prefix('"') {
-            Some(q) => q.split_once('"')?,
-            None => t.split_at(t.find([',', ']'])?),
+            Some(q) => text(q)?,
+            None => t.split_at_checked(t.find([',', ']'])?).map(|(a, b)| (a.trim().to_string(), b))?,
         };
-        out.push(item.trim().into());
+        out.push(item);
         t = rest;
     }
 }
 
-/// The number or text after `"name":`.
+/// The number or text `"name": ..`.
 fn item(json: &str, name: &str) -> Option<String> {
-    let t = json.split_once(&format!("\"{name}\""))?.1.trim_start().strip_prefix(':')?.trim_start();
+    let t = find(json, name)?;
     Some(match t.strip_prefix('"') {
-        Some(q) => q.split_once('"')?.0.into(),
+        Some(q) => text(q)?.0,
         None => t[..t.find([',', '}', '\n'])?].trim().into(),
     })
 }
 
-/// The facts for `found` and `picture`, one to a line of the compiled network's text.
+/// The facts for `found` and `picture`, one to a line of the compiled network's text (so none has a line break in it).
 fn notes(meta: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = item(meta, "fit").map(|f| ("fit".into(), f)).into_iter().collect();
     for (from, to) in [("classes", "class"), ("bars", "bar")] {
@@ -69,6 +135,7 @@ fn notes(meta: &str) -> Vec<(String, String)> {
         let get = |name: &str| item(meta, name).unwrap_or_default();
         out.extend([("stride", get("stride")), ("box", format!("{function} {}", get("box_unit"))), ("overlap", get("overlap"))].map(|(k, v)| (k.into(), v)));
     }
+    out.iter_mut().for_each(|n| n.1 = n.1.replace(char::is_control, " "));
     out
 }
 
@@ -77,6 +144,9 @@ impl Folder {
         let dir = dir.into();
         let float = Net::from_onnx(&onnx::read(&read(dir.join("model.onnx"))?)?)?;
         let meta = String::from_utf8(read(dir.join("meta.json"))?).map_err(|e| e.to_string())?;
+        if behind(&meta).is_none_or(|rest| !rest.trim().is_empty()) {
+            return Err("meta.json is not JSON".into());
+        }
         let numbers = |name: &str| -> R<Vec<f32>> {
             let l = list(&meta, name).ok_or(format!("meta.json: no {name}"))?;
             l.iter().map(|x| x.parse().map_err(|_| format!("meta.json: {name}: {x}"))).collect()
@@ -150,6 +220,10 @@ impl Folder {
 
     /// The network for the chip, with the facts for whoever reads its answers.
     pub fn compile(&self, r: &Ranges, o: &Options) -> R<Image> {
+        let (names, numbers) = (self.classes.len(), self.net.tensors[self.net.output].1.count());
+        if names > 0 && names != numbers && !self.notes.iter().any(|n| n.0 == "box") {
+            return Err(format!("meta.json: {names} classes for a network that gives {numbers} numbers"));
+        }
         let mut i = compile::compile(&self.net, r, o)?;
         i.notes.extend(self.notes.iter().cloned());
         Ok(i)
@@ -219,6 +293,44 @@ mod tests {
         assert_eq!(list(j, "none").unwrap(), [""; 0]);
         assert_eq!(list(j, "y"), None);
         assert_eq!(item(j, "x").unwrap(), "1");
+        // the way other programs write names: everything beyond ASCII as numbers, quotes with a backslash
+        let j = r#"{"classes": ["caf\u00e9", "a \"b\", c", "\ud83e\udd8c \\ \/", "\u5bb6"], "fit": "crop\t0.5"}"#;
+        assert_eq!(list(j, "classes").unwrap(), ["café", "a \"b\", c", "🦌 \\ /", "家"]);
+        assert_eq!(item(j, "fit").unwrap(), "crop\t0.5");
+        // the name of a key as a text, and as a key further inside
+        let j = r#"{"classes": ["fit", "scale"], "training": {"scale": [9], "fit": "bars 1", "x": [{"y": "]}"}]}, "fit": "crop 0.875", "scale": [1]}"#;
+        assert_eq!((item(j, "fit").unwrap(), list(j, "scale").unwrap()), ("crop 0.875".into(), vec!["1".into()]));
+        assert_eq!((item(j, "y"), item(j, "bars")), (None, None));
+        assert_eq!(behind(&format!(" {j}\n")), Some("\n"));
+        for bad in ["", "{", r#"{"a": [1, 2}"#, r#"{"a": "b}"#, r#"{"a": "\x"}"#, r#"{"a": "\ud83e"}"#] {
+            assert!(behind(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn as_many_names_as_numbers() {
+        use crate::net::{Layer, Op, Shape, Window};
+        let shape = |c| Shape { c, h: 1, w: 1 };
+        let win = Window { kh: 1, kw: 1, sh: 1, sw: 1, pad: [0; 4] };
+        let op = Op::Conv { win, depthwise: false, weights: vec![0.5; 9], bias: vec![0.0; 3], lo: 0.0, hi: 1.0 };
+        let net = Net { tensors: vec![("x".into(), shape(3)), ("y".into(), shape(3))], layers: vec![Layer { name: "l".into(), op, inputs: vec![0], output: 1 }], output: 1, ..Default::default() };
+        let mut r = Ranges::default();
+        r.add(&net, &net.run(&[0.5; 3]));
+        let with = |names: &[&str], notes: Vec<(String, String)>| {
+            let classes = names.iter().map(|n| n.to_string()).collect();
+            Folder { dir: "".into(), float: net.clone(), net: net.clone(), mean: vec![], scale: vec![], labels: vec![], classes, notes }.compile(&r, &Options::default())
+        };
+        assert!(with(&[], vec![]).is_ok() && with(&["a", "b", "c"], vec![]).is_ok());
+        // these were left away without a word
+        assert!(with(&["a", "b"], vec![]).unwrap_err().contains("2 classes"));
+        // with boxes there are 4 numbers more, and `found` looks at that
+        assert!(with(&["a", "b"], vec![("box".into(), "exp 8".into())]).is_ok());
+    }
+
+    #[test]
+    fn names_stay_one_line_each() {
+        let text: Vec<String> = notes(r#"{"classes": ["a\nb", "c\r\n"], "fit": "stretch"}"#).iter().map(|(k, v)| format!("{k} {v}")).collect();
+        assert_eq!(text, ["fit stretch", "class a b", "class c  "]);
     }
 
     #[test]

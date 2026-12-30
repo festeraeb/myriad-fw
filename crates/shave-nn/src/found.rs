@@ -74,6 +74,8 @@ impl Reader {
     pub fn read(&self, y: &[f32]) -> Vec<Found> {
         let mut found: Vec<Found> = match &self.boxes {
             Some(b) => self.cells(b, y),
+            // one class has no other to be compared with: its sigmoid, as in a cell
+            None if y.len() == 1 => vec![Found { class: 0, score: 1.0 / (1.0 + (-y[0]).exp()), area: None }],
             None => {
                 let top = y.iter().fold(f32::NEG_INFINITY, |m, x| m.max(*x));
                 let e: Vec<f32> = y.iter().map(|x| (x - top).exp()).collect();
@@ -145,6 +147,10 @@ mod tests {
         // no names: numbers
         let r = Reader::new(&image(&[], 5, 1, 1)).unwrap();
         assert_eq!(r.read(&[0.0, 1.0, 9.0, 2.0, 3.0]).iter().map(|f| r.name(f)).collect::<Vec<_>>(), ["2", "4", "3"]);
+        // one number alone is yes or no, not always yes
+        let r = Reader::new(&image(&[("class", "person")], 1, 1, 1)).unwrap();
+        let score = |y: f32| r.read(&[y])[0].score;
+        assert!(score(-20.0) < 1e-6 && (score(-(3.0f32.ln())) - 0.25).abs() < 1e-6 && score(0.0) == 0.5 && score(20.0) > 0.999, "{} {}", score(-20.0), score(0.0));
     }
 
     #[test]

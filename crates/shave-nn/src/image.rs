@@ -123,7 +123,8 @@ impl Port {
         let size = v.size() as u64;
         let last = v.at as u64 + (s.h as u64 - 1) * v.row as u64 + (s.w as u64 - 1) * v.pixel as u64 + s.c as u64 * size;
         small && inside(self.memory.0, self.memory.1, end) && v.at >= self.memory.0 && last <= self.memory.0 as u64 + self.memory.1 as u64
-            && s.c as u64 * size <= v.pixel as u64 && s.w as u64 * v.pixel as u64 <= v.row as u64 && self.factor.is_normal() && self.factor > 0.0
+            && s.c as u64 * size <= v.pixel as u64 && (s.h == 1 || s.w as u64 * v.pixel as u64 <= v.row as u64)
+            && self.factor.is_normal() && self.factor > 0.0
     }
 }
 

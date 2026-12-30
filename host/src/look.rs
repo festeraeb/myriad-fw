@@ -33,6 +33,11 @@ pub struct Eye {
 
 impl Eye {
     pub fn new(image: Image) -> R<Eye> {
+        // others would get some of their values from nowhere
+        let c = image.input.shape.c;
+        if ![1, 3].contains(&c) {
+            return Err(format!("the network wants {c} values per pixel, and a picture has 3 colours or 1 grey"));
+        }
         Ok(Eye { reader: Reader::new(&image)?, fit: Fit::of(&image)?, image })
     }
 
@@ -43,6 +48,10 @@ impl Eye {
         let t = Instant::now();
         let (y, cycles) = run::run(m, &self.image, &bytes)?;
         let ms = if m.link.model() { cycles.last().map_or(0.0, |c| *c as f64 / 6e5) } else { 1e3 * t.elapsed().as_secs_f64() };
+        // such a number reaches no bar and no JSON: whatever was made of it would look like an answer
+        if let Some(k) = y.iter().position(|v| !v.is_finite()) {
+            return Err(format!("the network gave no answer: number {k} of {} is {}", y.len(), y[k]));
+        }
         let mut found = self.reader.read(&y);
         found.iter_mut().for_each(|f| f.area = f.area.map(|a| place.back(a)));
         Ok((found, ms))
@@ -136,9 +145,14 @@ impl Job {
             let mut c = c.args(["-f", "image2pipe", "-c:v", "ppm", "-"]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
             let r = self.stream(m, Some(f), &mut BufReader::new(c.stdout.take().ok_or("ffmpeg gives no pictures")?), &mut all);
             // on an error above ffmpeg may still be writing
-            let _ = c.kill();
-            let _ = c.wait();
+            if r.is_err() {
+                let _ = c.kill();
+            }
+            let end = c.wait().map_err(|e| format!("ffmpeg: {e}"))?;
             r.map_err(|e| format!("{f}: {e}"))?;
+            if !end.success() {
+                return Err(format!("{f}: not all of it was read, ffmpeg ended with {end}"));
+            }
         }
         let names: Vec<String> = all.names.iter().zip(&self.eye.reader.classes).filter(|(n, _)| **n > 0).map(|(n, c)| format!("{c} in {n}")).collect();
         let clock = if m.link.model() { "ms of a model" } else { "ms" };
@@ -156,8 +170,12 @@ impl Job {
             if let Some(dir) = &self.save {
                 self.eye.save(&p, &found, &dir.join(format!("{:06}.jpg", all.pictures)))?;
             }
-            // of a whole picture only the likeliest name counts
-            let said = if found.iter().any(|f| f.area.is_some()) { &found[..] } else { &found[..found.len().min(1)] };
+            // of a whole picture only the likeliest name counts; one that has no other beside it has to be likelier than not
+            let said = match &found[..] {
+                all if all.iter().any(|f| f.area.is_some()) => all,
+                [only] if only.score < 0.5 => &[],
+                all => &all[..all.len().min(1)],
+            };
             for (k, count) in all.names.iter_mut().enumerate() {
                 *count += usize::from(said.iter().any(|f| f.class == k));
             }

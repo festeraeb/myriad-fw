@@ -26,6 +26,13 @@ const STATUS_IN: u32 = 3;
 const STATUS_OUT: u32 = 4;
 const DATA: u32 = 5;
 
+/// What a store to the reset register says.
+const RESET: &str = "it resets the chip";
+/// Register %l5 of the monitor: passes of its main loop since the last sign of life.
+const IDLE: u32 = 21;
+/// Instructions of a pause.
+const PAUSE: u32 = 100_000;
+
 /// SPARC V8 without floating point. Every trap is an error: the monitor's trap table resets the chip.
 struct Cpu {
     pc: u32,
@@ -235,17 +242,47 @@ impl Whole {
         Ok(data)
     }
 
-    /// What no other check here tries: many events, pauses, an empty packet, and requests for memory the monitor does not
-    /// give or take (`tools/build.sh` runs this with every image).
-    pub fn manners(&mut self) -> R<()> {
+    /// What no other check here tries: many events, pauses, an empty packet, requests for memory the monitor does not give or
+    /// take, and everything after which the stick has to come back by itself (`tools/build.sh` runs this with every image).
+    pub fn manners(monitor: &[u8]) -> R<()> {
+        whole_constants(&to_words(monitor))?;
+        let mut s = Whole::new(monitor)?;
+        let polls = s.requests()?;
+        // no end for a host that says something every 5 seconds, even if every instruction took only one cycle at 600 MHz
+        s.cpu.set(IDLE, (7.0 * 600e6 / (PAUSE as f64 / polls as f64)) as u32);
+        (0..1000).try_for_each(|_| s.step())?;
+        s.echoes().map_err(|e| format!("after 7 seconds without a request: {e}"))?;
+        s.cpu.set(IDLE, u32::MAX - 1);
+        s.leaves("nobody asks for anything")?;
+
+        let mut s = Whole::new(monitor)?;
+        s.event(1 | 1 << 8)?;
+        s.leaves("the host resets the port of the configured device")?;
+
+        // a program is killed after 3 of 20 packets: the monitor takes the next request for the rest of its stream
+        let mut s = Whole::new(monitor)?;
+        s.send(EP[2], NORMAL, &request(b'S', &[CMX, 20 * 512]))?;
+        s.send(EP[2], NORMAL, &[&[7; 3 * 512][..], b"R"].concat())?;
+        s.send(EP[2], NORMAL, b"R")?;
+        s.leaves("it is asked twice in the middle of a stream")
+    }
+
+    fn leaves(&mut self, when: &str) -> R<()> {
+        match (0..100_000).find_map(|_| self.step().err()) {
+            Some(e) if e == RESET => Ok(()),
+            e => Err(format!("the stick does not come back when {when}: {}", e.unwrap_or("the monitor goes on".into()))),
+        }
+    }
+
+    /// Requests of all kinds. How often the monitor looks for one in a pause.
+    fn requests(&mut self) -> R<u32> {
         // more events than there is room for before the ring begins again
         for _ in 0..500 {
             self.control(&[0x80, 0, 0, 0, 0, 0, 2, 0])?;
         }
         let idle = [0; 3].map(|_| {
-            (0..100_000).try_for_each(|_| self.step())?;
-            // %l5: passes of the main loop since the last sign of life
-            let passes = self.cpu.get(21);
+            (0..PAUSE).try_for_each(|_| self.step())?;
+            let passes = self.cpu.get(IDLE);
             self.echoes().map(|()| passes)
         });
         let [_, a, b] = idle.map(|n| n.unwrap_or(0));
@@ -267,7 +304,7 @@ impl Whole {
         for (at, n) in [(end - 4, 4), (CMX, 0x20_0000)] {
             self.ask_for(&request(b'G', &[at, n as u32]), n)?;
         }
-        self.echoes()
+        self.echoes().map(|()| a)
     }
 
     fn echoes(&mut self) -> R<()> {
@@ -311,7 +348,7 @@ impl Whole {
         }
         let v = match a {
             _ if size != 4 => return Err(format!("store of {size} bytes to the register {a:#010x}")),
-            0x10F0_0020 => return Err("it resets the chip".into()),
+            0x10F0_0020 => return Err(RESET.into()),
             // the reset of the controller and its commands are done at once
             DCTL => v & !(1 << 30),
             EVENT_COUNT => {
@@ -468,4 +505,17 @@ impl Link for Whole {
     fn faults(&self) -> &[String] {
         &self.board.faults
     }
+}
+
+/// `set` with a number that takes two instructions, in the delay slot of a call: only the first half would get there in time.
+fn whole_constants(code: &[u32]) -> R<()> {
+    for (k, w) in code.windows(3).enumerate() {
+        let (call, sethi) = (w[0] >> 30 == 1, w[1] >> 30 == 0 && w[1] >> 22 & 7 == 4);
+        let or = w[2] >> 30 == 2 && w[2] >> 19 & 63 == 2 && w[2] >> 13 & 1 == 1;
+        let r = w[1] >> 25 & 31;
+        if call && sethi && or && (w[2] >> 25 & 31, w[2] >> 14 & 31) == (r, r) {
+            return Err(format!("the call at {:#x} gets {:#x} instead of {:#x}", 4 * k, w[1] << 10, w[1] << 10 | w[2] & 0xFFF));
+        }
+    }
+    Ok(())
 }

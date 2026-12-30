@@ -41,7 +41,13 @@ fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<Vec<_>, _>>() {
+        Ok(a) => a,
+        Err(name) => {
+            eprintln!("shave12: {name:?} is not UTF-8: give the file another name");
+            return ExitCode::from(64);
+        }
+    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut o = stages::Options { power: args.contains(&"--power-on"), until: 'e' };
     if let Some(i) = args.iter().position(|a| *a == "--until") {
@@ -62,7 +68,7 @@ fn main() -> ExitCode {
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["speed", stream, payload, ..] => connected(stream, payload, |m| speed::run(m, o.power)),
-        ["manners", monitor] => read(monitor).and_then(|b| leon::Whole::new(&b)?.manners()).map(|()| say!("the monitor behaves")),
+        ["manners", monitor] => read(monitor).and_then(|b| leon::Whole::manners(&b)).map(|()| say!("the monitor behaves")),
         ["trial", stream, payload, file, ref names @ ..] => {
             let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
             connected(stream, payload, |m| trial::trial(m, o.power, file, &names))

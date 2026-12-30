@@ -15,6 +15,21 @@ pub fn read(path: &str) -> R<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// `ask` a stick that runs our monitor for a reset until it is `back` in its boot ROM, 15 times in half a minute or a little
+/// more. Once is not enough: when a stream was broken off in the middle, the monitor takes the request for the rest of it.
+fn until_back<P>(mut ask: impl FnMut() -> R<()>, mut back: impl FnMut(Duration) -> R<P>) -> R<P> {
+    let mut asked = Ok(());
+    for _ in 0..15 {
+        // the stick may be gone by now, on its way back
+        asked = ask();
+        if let Ok(p) = back(Duration::from_secs(2)) {
+            return Ok(p);
+        }
+    }
+    asked?;
+    back(Duration::ZERO)
+}
+
 /// The stick in its boot ROM. One that runs a firmware already, the stock one or ours, is asked to reset itself first.
 fn in_rom(say: fn(String)) -> R<std::path::PathBuf> {
     // stock: reset request of the NCSDK v1 protocol, 64 bytes, command 1 (movidius-rust, src/v1.rs)
@@ -23,8 +38,14 @@ fn in_rom(say: fn(String)) -> R<std::path::PathBuf> {
     for (id, reset) in [(STOCK, &stock_reset[..]), (OURS, b"R")] {
         if let Some(p) = usb::find(id).pop() {
             say(format!("stick runs {:04x}:{:04x}, asking it to reset", id.0, id.1));
-            Usb::open(&p)?.send(reset)?;
-            usb::wait_for(ROM, Duration::from_secs(30))?;
+            if id == OURS {
+                // another program that uses it holds it: then this fails at once
+                drop(Usb::open(&p)?);
+                until_back(|| Usb::open(&p)?.send(reset), |limit| usb::wait_for(ROM, limit))?;
+            } else {
+                Usb::open(&p)?.send(reset)?;
+                usb::wait_for(ROM, Duration::from_secs(30))?;
+            }
             std::thread::sleep(Duration::from_secs(1));
         }
     }
@@ -76,8 +97,8 @@ impl Stick {
         Ok(s)
     }
 
-    /// 512 bytes there and back. The monitor stops listening when it has heard nothing for about 18 seconds, and resets the chip
-    /// some 9 seconds later; whoever wants the stick to stay as it is between two pieces of work calls this now and then.
+    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while: about 14 seconds, which was not
+    /// measured. Whoever wants the stick to stay as it is between two pieces of work calls this every 5 seconds.
     pub fn echo(&mut self) -> R<()> {
         if self.m.link.model() {
             return Ok(());
@@ -101,10 +122,17 @@ impl Drop for Stick {
         if self.m.link.model() {
             return;
         }
-        self.m.link.reset();
-        // let go of the device before it leaves the bus
-        self.m.link = Box::new(board::Board::new());
-        (self.say)(match usb::wait_for(ROM, Duration::from_secs(30)) {
+        let mut first = true;
+        let ask = || {
+            if std::mem::take(&mut first) {
+                self.m.link.reset();
+                // let go of the device before it leaves the bus
+                self.m.link = Box::new(board::Board::new());
+                return Ok(());
+            }
+            usb::find(OURS).pop().map_or(Ok(()), |p| Usb::open(&p)?.send(b"R"))
+        };
+        (self.say)(match until_back(ask, |limit| usb::wait_for(ROM, limit)) {
             Ok(p) => format!("chip reset, the stick is back in its boot ROM: {}", p.display()),
             Err(e) => format!("AFTER THE RESET: {e}. Unplug the stick and plug it in again."),
         });
@@ -114,6 +142,38 @@ impl Drop for Stick {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// A stick that does not listen to the first `lost` requests and is back at once after the next one, or by itself after
+    /// `alone` seconds: how many requests it got and how many seconds were waited, or the error.
+    fn reset(lost: u32, alone: u64) -> R<(u32, u64)> {
+        let (asked, waited) = (Cell::new(0), Cell::new(0));
+        let ask = || {
+            asked.set(asked.get() + 1);
+            // a request that nobody takes ends after some seconds with an error
+            if lost > 5 { Err("USB endpoint 0x01: Connection timed out".into()) } else { Ok(()) }
+        };
+        let back = |limit: Duration| {
+            if asked.get() > lost {
+                return Ok(());
+            }
+            waited.set((waited.get() + limit.as_secs()).min(alone));
+            if waited.get() >= alone { Ok(()) } else { Err("no 03e7:2150 on the USB bus".into()) }
+        };
+        until_back(ask, back).map(|()| (asked.get(), waited.get()))
+    }
+
+    #[test]
+    fn a_stick_left_behind_comes_back() {
+        assert_eq!(reset(0, 600), Ok((1, 0)));
+        // the first 'R' became the last byte of a stream that a killed program had begun
+        let (asked, waited) = reset(1, 600).expect("one lost request, and the stick is given up");
+        assert!(asked == 2 && waited <= 5, "{asked} requests, {waited} s");
+        // deaf until it resets itself
+        assert!(reset(6, 9).is_ok());
+        // it never comes back: that is said after half a minute
+        assert!(reset(1000, 600).is_err());
+    }
 
     #[test]
     fn mixed_up_files_are_noticed() {
