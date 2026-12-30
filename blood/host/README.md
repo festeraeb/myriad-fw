@@ -5,7 +5,7 @@ The host tool of myriad-fw (in Rust: `host/`, `crates/shave-asm`, and of `crates
 stick over USB, runs the test stages of the 12 SHAVE cores and lets a network look at pictures and films. Same commands, same traffic to
 the stick. No packages, only the standard library.
 
-It has `link`, `stream`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared 2026-12-30). Not here: the compiler for
+It has `link`, `stream`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
 networks, `net`, `trial`, `fuzz`, `speed` and `manners`, and what runs in a model of the chip (`model`, `socket`).
 
 **Nothing of this ran on the chip yet, neither the stages nor a network.** All tests and comparisons below use a model of it.
@@ -38,6 +38,11 @@ one PPM after the other. `save=FOLDER` keeps every picture with its boxes drawn.
 goes to standard error. A line looks like this (the numbers are made up); without boxes the network names the whole picture:
 
     {"file":"yard.jpg","picture":0,"ms":21.40,"found":[{"name":"deer","score":0.912,"box":[410,220,655,480]}]}
+
+When the network's text has the line `parts 0.6` (from `meta.json`), `look` looks five times: at the whole picture and at its four
+corners, each 0.6 of its width and height. That finds what is small. The boxes are put together: what the edge of a corner cut off gives
+its score to the whole box around it. `ms` is then the time of all five. The share is at least 0.1 and below 1, and the network must have
+boxes; anything else is refused before anything is sent. `raw` does not look at this line.
 
 `raw` is for other programs. Pictures on standard input have the size the network wants, one byte per value, the colours of a pixel
 together. For each of them all numbers of the answer go to standard output at once, as 32-bit floats, low byte first, in the order channel,
@@ -86,7 +91,7 @@ After a change of the stages, of the lab or of the firmware, renew the recording
 * Numbers and tables, every program read back instruction by instruction and byte for byte as the Rust encoder makes it
   (`tests/rust/programs.txt`), linker and boot stream, also with odd sizes and with an object cut off anywhere.
 * Runs against recordings: `tests/rust` holds what went over USB and what was printed when the Rust tool did stages a to d, a lab
-  session, and a look at three small pictures with a small network of our own that finds red and blue things. The tests want the same
+  session, and a look at three small pictures with a small network of our own that finds red and blue things, once more with the four corners of each. The tests want the same
   requests, byte for byte, and the same text, from the command line down to the two calls to the kernel (`tests/stick.blood` answers in its
   place), and also when the kernel takes the requests in small pieces. The recordings were made with the stand-in below, not with a stick.
 * Stage e against a small board of its own (`tests/adding_tests.blood`).
@@ -100,7 +105,7 @@ The comparison with Rust needs its tree (`FW`, default: the repository this fold
 programs run at the same time (6). All it makes stays in `tmp/`; the 20 pictures are patterns that ffmpeg draws.
 
     compare/reference.sh     once for each state of the Rust tree: its tools, the firmware, the networks
-    compare/compare.sh       everything below; about 5 minutes with JOBS=10
+    compare/compare.sh       everything below; about 5 to 7 minutes with JOBS=8
 
 Give both a limit of memory, `systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 compare/compare.sh`: a tool that takes all
 there is stops the whole machine. Every single run has a limit of 8 GB of its own.
@@ -108,7 +113,7 @@ there is stops the whole machine. Every single run has a limit of 8 GB of its ow
 * Encoder: every value of every field of every form, then the test programs and 1000 random numbers, 2 270 230 lines from each side, the
   same. `link` and `stream` on `usbmon.o` and `leon.o` of both layouts: the same files.
 * `run`, `lab`, `look` and `raw` against a stand-in for the stick, preloaded into both tools (`compare/stand-in`, made from the two models of the
-  chip in the Rust tree; the exact one runs whole networks): the same traffic, text and exit code, and the reset as the last request, 343 runs with each tool.
+  chip in the Rust tree; the exact one runs whole networks): the same traffic, text and exit code, and the reset as the last request, 372 runs with each tool.
   With the stick in its boot ROM, running our firmware or the stock one, with broken chips, USB errors and spoiled replies, when the
   stick stops answering or stays away after the reset, and with the `top` build. The end of a run too:
   a USB error or silence at every request of the halting, and `--power-off`.
@@ -116,12 +121,15 @@ there is stops the whole machine. Every single run has a limit of 8 GB of its ow
   sizes as files and 6 others from standard input, films, `save=` (the same arguments for ffmpeg and the same files), and what may be wrong
   with files, streams, folders and ffmpeg. Pictures that come late, in drops or never. A network with random weights that finds a lot, its
   boxes at all edges and its names full of signs. Answers that are no numbers.
+* `look` at the corners: the small network of the tests with shares 0.6, 0.35, 0.9 and 0.1, pictures from 1 x 1 to 1921 x 1081 as files and
+  from standard input, a film, `save=`, silence and USB errors in the middle of the looks, shares that are none; the network with a lot of
+  boxes, also one that takes only the middle of a picture. `raw` with such networks.
 * `lab`: one session for each of 45 lines as nobody should write them, lines of the greatest length and one more, a line without an end, lines
   that come late or never. `raw`: 40 random pictures, one cut off, none, late ones, and a program that waits for each answer before it
   sends the next picture. Standard input that does not wait, is closed, for writing only or a folder.
 * Files that are too long, have no end or come through a pipe; images that no boot ROM loads; objects with a section larger than the chip.
 * Its parts alone, the same bits from both: 200 sizes of pictures from 1 x 1 to 2000 x 1500, each fitted in three ways; 1000 made-up
-  answers, also with numbers that are none; 3000 networks with odd facts in their text; 5000 streams of pictures with faults; 2520 network
+  answers, also with numbers that are none; 3000 networks with odd facts in their text; the corners of 2000 pictures; 3000 times up to 29 boxes from several looks put together; 5000 streams of pictures with faults; 2520 network
   files with one other word. 500 damaged network files go through both whole tools: the same ones are refused, with the same words.
 
 This shows that both tools behave the same, not that either works on the chip. `compare/compare.sh stick 3` does the same comparison on the

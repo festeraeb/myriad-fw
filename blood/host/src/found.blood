@@ -11,7 +11,7 @@ pub shareable extern service Libm {
     fn exp(x: f32) -> f32 = "expf"
 }
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub struct Found {
     pub class: u64
     /// 0 to 1.
@@ -80,9 +80,37 @@ pub fn Reader.read(r: Reader, y: [f32]) -> Vec<Found> needs { Libm } {
     }
     let found = r.cells(b, y)
     found.sort_by { p, q => rank(q.score).cmp(rank(p.score)) }
-    // of boxes with the same name that lie on each other only the surest stays
+    once(found, b.overlap)
+}
+
+/// Several looks at one picture as one: boxes in its pixels, and whether the edge of a look cut the thing off. What is cut off and
+/// lies in a box of the same class that is not, is that thing: it leaves its score, if that is higher.
+pub fn Reader.join(r: Reader, looks: [(Found, bool)]) -> Vec<Found> {
+    let found = [f for (f, cut) in looks if !cut]
+    let whole = found.len()
+    for (f, cut) in looks {
+        if !cut { continue }
+        match home_of(f, found.view_of()[..whole]) {
+            .Some(k) => { found[k].score = found[k].score.max(f.score) }
+            .None => found.push(f)
+        }
+    }
+    found.sort_by { p, q => rank(q.score).cmp(rank(p.score)) }
+    once(found, if r.boxes is .Some(b) { b.overlap } else { 1.0 })
+}
+
+/// The first box of its class that holds most of it.
+fn home_of(f: Found, whole: [Found]) -> Option<u64> {
+    for k in 0..whole.len {
+        if whole[k].class == f.class && whole[k].area is .Some(w) && f.area is .Some(a) && inside(a, w) > 0.7 { return .Some(k) }
+    }
+    .None
+}
+
+/// Of boxes with the same name that lie on each other only the surest stays. The surest come first.
+fn once(found: [Found], most: f32) -> Vec<Found> {
     let kept: Vec<Found> = []
-    for f in found { if !again(kept, f, b.overlap) { kept.push(f) } }
+    for f in found { if !again(kept, f, most) { kept.push(f) } }
     kept
 }
 
@@ -128,9 +156,14 @@ fn again(kept: [Found], f: Found, most: f32) -> bool {
     false
 }
 
+fn common(a: [f32; 4], b: [f32; 4]) -> f32 { area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]) }
+
+/// How much of box `a` lies in box `b`.
+fn inside(a: [f32; 4], b: [f32; 4]) -> f32 { common(a, b) / area(a).max(std.f32.MIN_POSITIVE) }
+
 /// Common area of two boxes divided by the area of both together.
 fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
-    let both = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])
+    let both = common(a, b)
     // the smallest normal number, in place of a division by 0
     both / (area(a) + area(b) - both).max(std.f32.MIN_POSITIVE)
 }

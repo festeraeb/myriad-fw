@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # p4-ok: runs our two compilers with odd spellings; glue for the comparison only
-"""odd.py FOLDER: digits with ranges.txt and options in odd spellings, through both compilers: the same file or the same words."""
-import os, shutil, subprocess, sys
+"""odd.py FOLDER: digits with ranges.txt, options and meta.json in odd spellings, through both compilers: the same file or the same words."""
+import json, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUST = os.path.join(HERE, os.environ.get("RUST", "tmp/ref/bin"))
@@ -69,4 +69,12 @@ for o in ("weights=+3", "weights=", "weights=3 ", "weights=0", "weights=-1", "we
     both(o, good, [o])
 for o in (["weights=3", "weights=4"], ["more=70180000,701a0000", "more=701b0000,701f4000"], ["bytes=conv1", "bytes=pool1"], ["strips=conv1,pool1,2", "strips=conv1,pool1,4"]):
     both(" ".join(o), good, o)
+# facts for whoever reads the answers, in any order and as text or number: they go into the file always in the same order
+meta = json.load(open(f"{folder}/meta.json", encoding="utf8"))
+boxes = {"overlap": 0.5, "box_unit": 8, "box_function": "exp", "stride": 16, "bars": [0.5, 0.25]}
+for more in ({"parts": 0.6}, {"parts": "0.6", "fit": "stretch"}, {"fit": "bars 114", "parts": 0.60}, {**boxes, "parts": 0.6, "fit": "crop 0.875"}, boxes,
+             {"parts": None}, {"parts": [0.6]}, {"parts": "a\nb"}, {"parts": ""}, {"parts": 6e-1, "Parts": 1}, {"x": {"parts": 0.6}}):
+    for order in {**meta, **more}, {**more, **meta}:
+        json.dump(order, open(f"{folder}/meta.json", "w"))
+        both(f"meta.json begins with {next(iter(order))}, has {more}", good)
 sys.exit(wrong > 0)

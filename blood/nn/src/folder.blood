@@ -1,8 +1,9 @@
 /// A folder with a network and pictures to try it on: `model.onnx`, `meta.json` ("mean" and "scale" of the colours, value =
 /// (byte - mean) * scale; optional "classes", and for a network that finds things "bars", "stride", "box_function",
-/// "box_unit", "overlap"; "fit" says how a picture is made to fit), `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit
-/// floats, the answers of another program), `labels.csv` (number, class, ...), `ranges.txt` (measured when it is missing, with
-/// the pictures in `calibration/` if there are any, otherwise with those in `inputs/`).
+/// "box_unit", "overlap"; "fit" says how a picture is made to fit, "parts" that its corners are looked at too),
+/// `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit floats, the answers of another program), `labels.csv` (number, class,
+/// ...), `ranges.txt` (measured when it is missing, with the pictures in `calibration/` if there are any, otherwise with those
+/// in `inputs/`).
 namespace folder
 
 pub struct Folder {
@@ -211,7 +212,7 @@ fn described(x: [f32]) -> str {
 /// The facts for whoever reads the answers, one to a line of the compiled network's text (so none has a line break in it).
 fn notes(meta: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if item(meta, "fit") is .Some(f) { out.push(("fit", f.clone())) }
+    for key in ["fit", "parts"] { if item(meta, key) is .Some(f) { out.push((key.clone(), f.clone())) } }
     for (from, to) in [("classes", "class"), ("bars", "bar")] {
         for x in list(meta, from) ?? [] { out.push((to.clone(), x.clone())) }
     }

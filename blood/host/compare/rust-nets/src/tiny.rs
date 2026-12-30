@@ -61,6 +61,17 @@ fn picture(w: usize, h: usize, things: &[([usize; 4], [u8; 3])]) -> Vec<u8> {
     out
 }
 
+/// Things all over a picture of any size: large ones, small ones that only a closer look finds, and some across the edges of its
+/// corners.
+pub fn things(w: usize, h: usize) -> Vec<u8> {
+    let at = |x: usize, y: usize, size: usize, colour| {
+        let (x, y) = (x * w / 100, y * h / 100);
+        ([x, y, x + (size * w / 100).max(1), y + (size * h / 100).max(1)], colour)
+    };
+    let (red, blue) = ([220, 30, 20], [20, 40, 230]);
+    picture(w, h, &[at(5, 5, 6, red), at(15, 30, 25, blue), at(52, 45, 20, red), at(80, 8, 5, blue), at(90, 90, 10, red), at(30, 85, 7, blue), at(57, 2, 9, red)])
+}
+
 /// FOLDER/tiny.shvn and FOLDER/look.ppm: two pictures with things in them, one with none.
 pub fn write(folder: &str) -> io::Result<()> {
     let net = network();

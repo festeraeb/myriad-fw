@@ -87,3 +87,42 @@ test "the order of all numbers" {
     let sorted = [0xFFC0_0000u32, 0xFF80_0000, 0xBF80_0000, 0x8000_0001, 0x8000_0000, 0, 1, 0x3F80_0000, 0x7F80_0000, 0x7FC0_0000]
     for k in 1..sorted.len() { assert rank(std.f32.from_bits(sorted[k - 1])) < rank(std.f32.from_bits(sorted[k])) }
 }
+
+fn thing(class: u64, score: f32, area: [f32; 4]) -> Found { Found { class: class, score: score, area: .Some(area) } }
+
+test "several looks at one picture" {
+    let r = Reader.new(answering("${TWO}relu 8", 6, 2, 4)?)?
+    let car = [100.0f32, 0.0, 300.0, 100.0]
+    let said = r.join([
+        (thing(1, 0.6, car), false),
+        // the left piece of the car; another class in it; a piece of a car nobody saw whole
+        (thing(1, 0.9, [100.0, 0.0, 180.0, 100.0]), true),
+        (thing(0, 0.8, [110.0, 10.0, 130.0, 90.0]), true),
+        (thing(1, 0.7, [310.0, 0.0, 380.0, 60.0]), true),
+        // the same person, not cut off: takes over the higher score
+        (thing(0, 0.7, [111.0, 10.0, 131.0, 90.0]), false),
+    ])
+    assert said == [thing(1, 0.9, car), thing(0, 0.8, [111.0, 10.0, 131.0, 90.0]), thing(1, 0.7, [310.0, 0.0, 380.0, 60.0])]
+    // a piece never lowers a score; two pieces of one thing are one when they overlap enough; the first of two whole ones gets it
+    assert r.join([(thing(1, 0.6, car), false), (thing(1, 0.2, car), true)]) == [thing(1, 0.6, car)]
+    assert r.join([(thing(1, 0.6, car), true), (thing(1, 0.8, car), true)]) == [thing(1, 0.8, car)]
+    let half = [100.0f32, 0.0, 200.0, 100.0]
+    assert r.join([(thing(1, 0.6, half), false), (thing(1, 0.5, car), false), (thing(1, 0.9, half), true)]) == [thing(1, 0.9, half), thing(1, 0.5, car)]
+    // seven tenths of it have to be inside: 75 of 100, then 70
+    assert r.join([(thing(1, 0.6, car), false), (thing(1, 0.9, [75.0, 0.0, 175.0, 100.0]), true)]) == [thing(1, 0.9, car)]
+    let left = thing(1, 0.9, [70.0, 0.0, 170.0, 100.0])
+    assert r.join([(thing(1, 0.6, car), false), (left, true)]) == [left, thing(1, 0.6, car)]
+    assert r.join([]).is_empty()
+}
+
+test "what comes near an edge that only the part has is cut off" {
+    // the part from (40, 0) on, 60 x 50 of 100 x 80 pixels: its left and lower edge are not those of the picture
+    for (a, cut) in [
+        ([4.0f32, 0.0, 60.0, 46.0], false),
+        ([3.9, 0.0, 60.0, 46.0], true),
+        ([4.0, 0.0, 60.0, 46.1], true),
+    ] {
+        let there = moved(thing(0, 0.5, a), (40, 0), [60.0, 50.0], [100.0, 80.0], 4.0)
+        assert there == (thing(0, 0.5, [a[0] + 40.0, a[1], a[2] + 40.0, a[3]]), cut)
+    }
+}

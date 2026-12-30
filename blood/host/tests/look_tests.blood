@@ -7,8 +7,10 @@ const NET: str = "tiny.shvn"
 /// What the recorded run had, and what went over USB.
 struct Scene { log: Vec<Exchange>, net: Vec<u8>, pictures: Vec<u8> }
 
-fn scene() -> Scene needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
-    Scene { log: whole_log("look")?, net: unpacked("tiny.shvn")?, pictures: unpacked("look.ppm")? }
+fn scene() -> Scene needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } { scene_of("look", "tiny.shvn")? }
+
+fn scene_of(run: str, net: str) -> Scene needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    Scene { log: whole_log(run)?, net: unpacked(net)?, pictures: unpacked("look.ppm")? }
 }
 
 /// The files, and the pictures on standard input.
@@ -41,6 +43,34 @@ test "a whole look sends and prints what the Rust tool does, however the kernel 
                 }
                 assert std.sys.Stdio.Capture.stdout_text()? == lines
                 assert "${std.sys.Stdio.Capture.stderr_text()?}exit 0\n" == words
+            }
+        }
+    }
+}
+
+/// The same network with the line `parts 0.6`: every picture and its four corners, 15 looks.
+test "a whole look at the pictures and their corners is that of the Rust tool" {
+    provide { std.sys.Host, Libm } {
+        let s = scene_of("parts", "parts.shvn")?
+        let (lines, words) = (std.sys.Fs.read_text("tests/rust/parts.out.txt")?, std.sys.Fs.read_text("tests/rust/parts.err.txt")?)
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                act(["look", STREAM, PAYLOAD, NET, "--power-on"])?
+                assert Told.verdict() == ""
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == lines
+            assert "${std.sys.Stdio.Capture.stderr_text()?}exit 0\n" == words
+        }
+        // a share that is none is refused before anything is sent
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            let wrong = s.net.view_of()[..s.net.len() - 4].to_vec()
+            wrong[wrong.len() - 2] = 'x'
+            s.net = with_checksum(wrong)
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                assert look_answer(NET, "") == "the network says \"parts 0.x\""
+                assert Told.verdict() == "0 of ${s.log.len()} requests came"
             }
         }
     }

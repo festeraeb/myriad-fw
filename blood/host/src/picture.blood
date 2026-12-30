@@ -82,6 +82,19 @@ fn Film.byte(mut f: Film, more: (mut std.bytes.Bytes) -> u64 fails E) -> Option<
     .Some(f.bytes.byte(f.at - 1))
 }
 
+/// The four corners of a picture, each this share of its width and height: their size, and where each begins.
+pub fn corners(w: u64, h: u64, share: f64) -> (u64, u64, [(u64, u64); 4]) {
+    let (pw, ph) = (std.num.clamp((w.to_f64() * share).to_u64(), 1, w), std.num.clamp((h.to_f64() * share).to_u64(), 1, h))
+    (pw, ph, [(0, 0), (0, h - ph), (w - pw, 0), (w - pw, h - ph)])
+}
+
+/// `pw` x `ph` pixels of a picture `w` wide, from this place on.
+pub fn cut_out(rgb: [u8], w: u64, from: (u64, u64), pw: u64, ph: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(3 * pw * ph)
+    for y in from.1..from.1 + ph { out.push_bytes(rgb[3 * (y * w + from.0)..3 * (y * w + from.0 + pw)]) }
+    out
+}
+
 /// How a picture gets the size of the network's input.
 @derive(Copy)
 pub enum Fit {

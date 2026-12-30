@@ -1,6 +1,7 @@
 //! What the parts of `look` in the Rust tree make of random input. compare/nets.blood does the same with the Blood ones.
 //!   rust-nets scale | found | facts | ppm    random pictures scaled, random answers read, networks with odd facts in their
 //!                                         text, streams of pictures with faults
+//!   rust-nets corners | join              corners cut out of random pictures, random looks at one picture put together
 //!   rust-nets files FILE..                what is in the file of a network, or why it is refused
 //!   rust-nets words NETWORK               the same when a word before its programs is another one, for every such word
 //!   rust-nets time < PICTURES.ppm         milliseconds for reading and for scaling a picture
@@ -9,6 +10,8 @@
 //!   rust-nets boxes FILE BAR FIT..        a network of random weights, 16 things with odd names and boxes around them
 //!   rust-nets odd NETWORK FOLDER          the network with something odd: colours that no picture has, rows in one place, an
 //!                                         answer that is no number, an answer of one number
+//!   rust-nets note NETWORK TO KEY TEXT     the network with one fact more, for example parts 0.6
+//!   rust-nets things W H                   a picture with red and blue things of many sizes, as PPM
 //!   rust-nets noise N BYTES                N times so many random bytes, for `raw`
 //!   rust-nets tiny FOLDER                 a small network and pictures for `blood test`
 
@@ -17,6 +20,7 @@ mod tiny;
 
 use shave12::look::Eye;
 use shave_ctl::next_random;
+use shave_nn::found::Found;
 use shave_nn::image::{Image, Port};
 use shave_nn::net::Shape;
 use shave_nn::picture::{Fit, Picture};
@@ -132,7 +136,7 @@ const TEXTS: [&str; 40] = [
     "1_0", "0x10", " 1", "1 ", "", "1f", "1.5.2", "\u{663}", "114", "+114", "256", "-1", "0.1", "1.0", "1.0000001", "0.0999999", "00.5", "1e", ".", "+",
 ];
 /// The key of a fact, and what may stand before the number.
-const FACTS: [(&str, &[&str]); 4] = [("fit", &["bars ", "crop ", "stretch", "stretch ", ""]), ("box", &["exp ", "relu ", "exp", "sqrt "]), ("stride", &[""]), ("overlap", &[""])];
+const FACTS: [(&str, &[&str]); 5] = [("fit", &["bars ", "crop ", "stretch", "stretch ", ""]), ("box", &["exp ", "relu ", "exp", "sqrt "]), ("stride", &[""]), ("overlap", &[""]), ("parts", &[""])];
 
 fn facts(o: &mut impl Write) -> io::Result<()> {
     let mut d = Dice(0xFAC7_5000);
@@ -152,6 +156,54 @@ fn facts(o: &mut impl Write) -> io::Result<()> {
             Err(e) => writeln!(o, "{e}")?,
             Ok(eye) => writeln!(o, "{}", eye.list(&eye.reader.read(&[0.0, 0.5, 0.25, 0.75, 1.0][..out.c])))?,
         }
+    }
+    Ok(())
+}
+
+/// Small pictures, and what is in their corners.
+fn corners(o: &mut impl Write) -> io::Result<()> {
+    let mut d = Dice(0xC042_0000);
+    for n in 0..2000 {
+        let (w, h) = (1 + d.roll(if n % 2 == 0 { 9 } else { 300 }), 1 + d.roll(if n % 3 == 0 { 9 } else { 200 }));
+        let share = (100 + d.roll(900)) as f64 / 1000.0;
+        let p = Picture { w, h, rgb: pixels(&mut d, 3 * w * h, false) };
+        write!(o, "{n} {w}x{h}")?;
+        for (c, at) in p.corners(share) {
+            write!(o, " {}x{} {:08x} {:08x} {:08x}", c.w, c.h, at[0].to_bits(), at[1].to_bits(), crc(&c.rgb))?;
+        }
+        writeln!(o)?;
+    }
+    Ok(())
+}
+
+/// Several looks at one picture, put together. Few places and few scores: many boxes lie on each other, many are equally sure.
+fn join(o: &mut impl Write) -> io::Result<()> {
+    let mut d = Dice(0x4014_0000);
+    for n in 0..3000 {
+        let mut notes: Vec<(&str, &str)> = NAMES[..3].iter().map(|c| ("class", *c)).collect();
+        notes.extend([("bar", "0"), ("bar", "0"), ("bar", "0"), ("stride", "8"), ("box", "exp 8"), ("overlap", SHARES[d.roll(SHARES.len())])]);
+        let notes = notes.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let eye = Eye::new(made_up(Shape { c: 7, h: 1, w: 1 }, notes)).unwrap();
+        let mut looks = vec![];
+        for _ in 0..d.roll(30) {
+            let (class, score) = (d.roll(3), d.roll(12) as f32 / 12.0);
+            let mut area: [f32; 4] = std::array::from_fn(|_| d.roll(8) as f32 * 10.5);
+            // now and then a box that is turned round, or one that is no box
+            if d.roll(9) != 0 {
+                (0..2).for_each(|k| area[k + 2] += area[k]);
+            }
+            if d.roll(40) == 0 {
+                let side = d.roll(4);
+                area[side] = f32::from_bits(ODD[d.roll(ODD.len())]);
+            }
+            looks.push((Found { class, score, area: Some(area) }, d.roll(2) == 0));
+        }
+        write!(o, "{n}")?;
+        for f in eye.reader.join(looks) {
+            write!(o, " {} {:08x}", f.class, f.score.to_bits())?;
+            f.area.iter().flatten().try_for_each(|x| write!(o, " {:08x}", x.to_bits()))?;
+        }
+        writeln!(o)?;
     }
     Ok(())
 }
@@ -396,6 +448,14 @@ fn main() -> io::Result<()> {
         ["found"] => found(&mut o)?,
         ["facts"] => facts(&mut o)?,
         ["ppm"] => ppm(&mut o)?,
+        ["corners"] => corners(&mut o)?,
+        ["join"] => join(&mut o)?,
+        ["note", network, to, key, text] => {
+            let mut i = Image::from_bytes(&std::fs::read(network)?).expect(network);
+            i.notes.push((key.into(), text.into()));
+            std::fs::write(to, i.to_bytes())?
+        }
+        ["things", w, h] => o.write_all(&tiny::things(w.parse().expect(w), h.parse().expect(h)))?,
         ["files", ..] => files(&mut o, &args[1..])?,
         ["time"] => time(&mut o)?,
         ["words", network] => words(&mut o, network)?,

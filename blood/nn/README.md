@@ -4,7 +4,7 @@
 The chip on it, a Myriad 2 MA2450, has 12 vector cores called SHAVEs and 2 MB of fast memory. The compiler decides where everything lies
 in that memory and writes the list of work for the 12 cores.
 
-It is a port of the Rust crates `shave-asm` and `shave-nn` of this repository as of commit 6ef270a; [docs/NETWORKS.md](../../docs/NETWORKS.md)
+It is a port of the Rust crates `shave-asm` and `shave-nn` of this repository as of commit 897d774; [docs/NETWORKS.md](../../docs/NETWORKS.md)
 is the guide for the whole. It uses [Blood](https://github.com/anomalyco/blood) 0.0.26, its standard library and one function of the C
 maths library. The measure: for the same input the same bytes. State of 2026-12-30: wherever both
 programs wrote a file it was the same, byte for byte ([Proof](#proof)); some options and networks are refused only here (below). Nothing here was tried on a stick, only in the model of the chip.
@@ -66,7 +66,7 @@ they notice all. The Rust test of the very different channels runs in the model 
 `faults.py` at the answers.
 
 `compare/compare.sh` (2.5 minutes on a quiet machine, 13 on a very busy one; at most 6 processes) runs both programs side by side. The first time
-`compare/reference.sh` builds the Rust programs from the tree named in `compare/rust/Cargo.toml` into `tmp/ref/bin`. On 2026-12-30: 211
+`compare/reference.sh` builds the Rust programs from the tree named in `compare/rust/Cargo.toml` into `tmp/ref/bin`. On 2026-12-30: 233
 lines the same, 5 stricter, none different. It needs cargo, python3 with numpy, `NETS=`, a folder
 with the networks digits, person and squeezenet11, and `LARGE=`, a folder with five larger networks of random weights. Neither is in the repository. The parts run alone too:
 
@@ -81,7 +81,7 @@ with the networks digits, person and squeezenet11, and `LARGE=`, a folder with f
   files of the first 500 networks, measured with 8ae9b5e). With bytes, or with weights of very different size, some answers are far off, in both programs alike; `layers`
   compares every layer alone and names those that lose more than rounding may, with `WHY=1` before `facts layers` also why (28 of 231 networks, 35 in 359e35f, 48 in 8ae9b5e; the reasons are under
   [Wrong in the Rust program](#wrong-in-the-rust-program)).
-* `odd.py FOLDER`: `ranges.txt` and options in 86 odd spellings.
+* `odd.py FOLDER`: `ranges.txt` and options in 86 odd spellings, and `meta.json` with facts for the boxes, `fit` and `parts` in many orders.
 * `reader.sh [COUNT]`: layers, answers, checksums of all weights and tensors, ranges; random, broken and once wrongly read networks.
 * `assembler.sh`: all kernels at 9 addresses, 35 240 random packets and texts with mistakes, every 32-bit float to 16 bits.
 * `numbers.sh` (6 minutes, not part of compare.sh): the text of every 32-bit float.

@@ -108,3 +108,28 @@ test "how a picture is fitted stands in the network" {
 fn with_notes(notes: str) -> Network fails { Trouble } {
     Network.from_bytes(with_checksum(made_up(tensor_words(CMX + 0x200, 1), tensor_words(CMX + 0x300, 0), notes)))?
 }
+
+test "the four corners of a picture" {
+    let rgb: Vec<u8> = []
+    for k in 0u64..20 { rgb.push_bytes([(k % 5).to_u8(), (k / 5).to_u8(), 7]) }
+    let (w, h, places) = corners(5, 4, 0.6)
+    assert (w, h) == (3, 2) && places == [(0, 0), (0, 2), (2, 0), (2, 2)]
+    for from in places {
+        let part = cut_out(rgb, 5, from, w, h)
+        assert part.len() == 18 && part.view_of()[..3] == [from.0.to_u8(), from.1.to_u8(), 7]
+        assert part.view_of()[15..] == [(from.0 + 2).to_u8(), (from.1 + 1).to_u8(), 7]
+    }
+    // never nothing
+    assert corners(1, 1, 0.3) == (1, 1, [(0, 0), (0, 0), (0, 0), (0, 0)]) && cut_out([9, 9, 9], 1, (0, 0), 1, 1) == [9, 9, 9]
+    assert corners(3, 1, 0.1).0 == 1
+}
+
+test "whether to look at the corners stands in the network" {
+    assert parts_of(with_notes("box exp 16")?)? == .None
+    for (text, share) in [("0.6", 0.6f64), ("0.1", 0.1), ("0.999", 0.999), ("5e-1", 0.5)] { assert parts_of(with_notes("parts $text\nbox exp 16")?)? == .Some(share) }
+    for text in ["1", "1.0", "0.09", "0", "-0.5", "nan", "inf", "half", "0.6 ", ""] {
+        assert why(try parts_of(with_notes("box exp 16\nparts $text")?)) == "the network says \"parts $text\""
+    }
+    // without boxes there is nothing to put together
+    assert why(try parts_of(with_notes("class a\nparts 0.6")?)) == "the network says \"parts 0.6\""
+}

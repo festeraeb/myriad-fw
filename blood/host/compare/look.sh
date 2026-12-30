@@ -2,8 +2,8 @@
 # calls as everything else (STANDIN_NETS). Not one of them ran on the chip here.
 
 # Its parts alone: 200 sizes of pictures scaled in three ways, 1000 answers read, 3000 networks with odd facts, 5000 streams of
-# pictures with faults, 500 damaged files of networks, and files with every word before the programs replaced.
-for part in scale found facts ppm; do
+# pictures with faults, corners of 2000 pictures, 3000 times some looks put together, 500 damaged files of networks, and files with every word before the programs replaced.
+for part in scale found facts ppm corners join; do
     "$rust_nets" $part > rust/$part
     "$here/tmp/blood-nets" $part > blood/$part
     verdict "look, its part \"$part\"" rust/$part blood/$part
@@ -76,9 +76,44 @@ play "look, a high strip in a very wide network" "${nets[@]}" -- look $files "$w
 play "look, person, --power-off" "${nets[@]}" -- look $files "$person" "${all[2]}" --power-on --power-off
 play "look, person, save=" "${nets[@]}" -- look $files "$person" save=saved "${all[@]:1:5}" --power-on
 
+# networks that look at the corners too: the small one of the tests, with other shares, and below those with many boxes
+"$rust_nets" tiny .
+for share in 0.6 0.35 9e-1 0.1; do "$rust_nets" note tiny.shvn parts$share.shvn parts $share; done
+things=(1x1 2x1 1x2 3x3 97x1 1x97 9x14 41x23 32x24 333x251 640x480 1921x1081)
+for s in "${things[@]}"; do "$rust_nets" things ${s/x/ } > pictures/things$s.ppm; done
+seen=("${things[@]/#/$work/pictures/things}") seen=("${seen[@]/%/.ppm}")
+cat "${seen[@]}" look.ppm > pictures/things.ppm
+play "look, corners, share 0.6, 12 files with things" "${nets[@]}" -- look $files "$work/parts0.6.shvn" "${seen[@]}" --power-on
+play "look, corners, share 0.6, 12 files" "${nets[@]}" -- look $files "$work/parts0.6.shvn" "${all[@]}" --power-on
+play "look, corners, save=" "${nets[@]}" -- look $files "$work/parts0.6.shvn" save=saved "${seen[@]:6:5}" --power-on
+play "look, corners, film" "${nets[@]}" -- look $files "$work/parts0.6.shvn" "$work/pictures/film.avi" --power-on
+input=$work/pictures/things.ppm
+for net in tiny parts0.6 parts0.35 parts9e-1 parts0.1; do play "look, corners, $net, 15 from standard input" "${nets[@]}" -- look $files "$work/$net.shvn" --power-on; done
+input=$work/look.ppm
+# somewhere in the first picture and its corners
+for n in 74 77 80 85 90; do play "look, corners, no answer after $n requests" "${nets[@]}" STANDIN_SILENT=$n -- look $files "$work/parts0.6.shvn" --power-on; done
+for n in 170:71 185:32 199:110; do play "look, corners, transfer and error $n" "${nets[@]}" STANDIN_ERROR=$n -- look $files "$work/parts0.6.shvn" --power-on; done
+# a share that is none, and a network without boxes; `raw` does not care
+for text in 1 0.05 "" "0.6 " half nan; do
+    "$rust_nets" note tiny.shvn "wrong $text.shvn" parts "$text"
+    play "look, corners, a share \"$text\"" "${nets[@]}" -- look $files "$work/wrong $text.shvn" --power-on
+done
+"$rust_nets" note "$digits" digits-parts.shvn parts 0.6
+play "look, corners without boxes" "${nets[@]}" -- look $files "$work/digits-parts.shvn" --power-on
+"$rust_nets" noise 3 2304 > pictures/raw-tiny
+input=$work/pictures/raw-tiny
+play "raw, corners" "${nets[@]}" -- raw $files "$work/parts0.6.shvn" --power-on
+play "raw, corners, a share \"half\"" "${nets[@]}" -- raw $files "$work/wrong half.shvn" --power-on
+input=$work/pictures/raw
+play "raw, corners without boxes" "${nets[@]}" -- raw $files "$work/digits-parts.shvn" --power-on
+input=/dev/null
+
 top
 "$rust_nets" boxes boxes.shvn 0.6 bars 114
 "$rust_nets" boxes crop.shvn 0.6 crop 0.875
+for net in boxes crop; do "$rust_nets" note $net.shvn $net-parts.shvn parts 0.6; done
+play "top: look, corners, boxes, 12 files" "${nets[@]}" -- look $files "$work/boxes-parts.shvn" "${all[@]}" --power-on
+play "top: look, corners, boxes in the middle of the picture, 12 files with things" "${nets[@]}" -- look $files "$work/crop-parts.shvn" "${seen[@]}" --power-on
 play "top: look, squeezenet, --power-off" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" "${all[2]}" --power-on --power-off
 play "top: look, squeezenet, 6 files" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" "${all[@]:0:6}" --power-on
 input=$work/pictures/second.ppm

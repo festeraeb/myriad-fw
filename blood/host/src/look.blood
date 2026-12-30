@@ -11,6 +11,8 @@ pub struct Look {
     priv net: Network
     priv reader: Reader
     priv fit: Fit
+    /// Besides the whole picture also its four corners, each this share of its width and height: finds what is small.
+    priv parts: Option<f64>
     priv files: Vec<str>
     /// ffmpeg's filter for so many pictures of a film per second.
     priv fps: Option<str>
@@ -60,7 +62,8 @@ pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Troub
     if net.input.c != 1 && net.input.c != 3 {
         fail Trouble { text: "the network wants ${net.input.c} values per pixel, and a picture has 3 colours or 1 grey" }
     }
-    let job = Look { reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
+    let parts = parts_of(net)?
+    let job = Look { parts: parts, reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
     for w in words[1..] {
         match in_two(w, "=") {
             .Some(("fps", n)) if is_rate(n) => { job.fps = .Some(w.clone()) }
@@ -72,6 +75,14 @@ pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Troub
         }
     }
     job
+}
+
+/// From the network's text: `parts 0.6`. Only a network with boxes can say it.
+pub fn parts_of(n: Network) -> Option<f64> fails { Trouble } {
+    let .Some(text) = n.note("parts") else { return .None }
+    let share: Option<f64> = try { std.num.parse_f64(text)? }
+    if share is .Some(s) && s >= 0.1 && s < 1.0 && n.note("box").is_some() { return share }
+    fail Trouble { text: "the network says \"parts $text\"" }
 }
 
 /// A compiled network from its file.
@@ -216,9 +227,35 @@ fn in_time(r: Result<u64, std.sys.IoError>) -> Option<u64> fails { Trouble } {
     }
 }
 
-/// What is in the picture, with boxes in its own pixels, and the milliseconds from sending it until the answer is back.
+/// What is in the picture, with boxes in its own pixels, and the milliseconds of all looks at it.
 fn Look.see(job: Look, film: Film) -> (Vec<Found>, f64) needs { Bench, Libm } fails { Trouble } {
-    let (values, place) = fit(film.pixels(), film.w, film.h, job.net.input, job.fit)
+    let (whole, ms) = job.look(film.pixels(), film.w, film.h)?
+    let .Some(share) = job.parts else { return (whole, ms) }
+    let all = [(f, false) for f in whole]
+    let (w, h, places) = corners(film.w, film.h, share)
+    // two pixels of the network's picture
+    let near = 2.0 * (w.to_f32() / job.net.input.w.to_f32()).max(h.to_f32() / job.net.input.h.to_f32())
+    for from in places {
+        let (found, more) = job.look(cut_out(film.pixels(), film.w, from, w, h), w, h)?
+        ms += more
+        for f in found { all.push(moved(f, from, [w.to_f32(), h.to_f32()], [film.w.to_f32(), film.h.to_f32()], near)) }
+    }
+    (job.reader.join(all), ms)
+}
+
+/// From the pixels of a part of the picture to those of the whole one, and whether the thing is cut off: it comes nearer than `near`
+/// to an edge that is not one of the whole picture.
+fn moved(f: Found, from: (u64, u64), part: [f32; 2], size: [f32; 2], near: f32) -> (Found, bool) {
+    let .Some(a) = f.area else { return (f, false) }
+    let at = [from.0.to_f32(), from.1.to_f32()]
+    let cut = false
+    for k in 0u64..2 { cut = cut || (at[k] > 0.0 && a[k] < near) || (at[k] + part[k] < size[k] && a[k + 2] > part[k] - near) }
+    (Found { area: .Some([a[0] + at[0], a[1] + at[1], a[2] + at[0], a[3] + at[1]]), ..f }, cut)
+}
+
+/// One look of the network at `w` x `h` pixels: what is there, and the milliseconds from sending them until the answer is back.
+fn Look.look(job: Look, rgb: [u8], w: u64, h: u64) -> (Vec<Found>, f64) needs { Bench, Libm } fails { Trouble } {
+    let (values, place) = fit(rgb, w, h, job.net.input, job.fit)
     let begin = std.sys.Clock.now()
     let y = answer_of(job.net, values)?
     let ms = 1000.0 * seconds_since(begin)

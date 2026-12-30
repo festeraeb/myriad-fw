@@ -10,6 +10,8 @@ pub fn main() fails { std.sys.IoError, shave12.Trouble } {
             "scale" => scale(mut o)?
             "found" => found(mut o)?
             "facts" => facts(mut o)?
+            "corners" => corners(mut o)?
+            "join" => join(mut o)?
             "ppm" => ppm(mut o)?
             "time" => time(mut o)?
             "files" => for f in words[1..] { o.write_str("$f ${what(std.sys.Fs.read(f)?)}\n")? }
@@ -155,7 +157,7 @@ fn facts(mut o: std.io.StdoutWriter) needs { std.sys.Stdio, shave12.Libm } fails
     let d = Dice { x: 0xFAC7_5000 }
     // the key of a fact, and what may stand before the number
     let all: Vec<(str, Vec<str>)> = [
-        ("fit", ["bars ", "crop ", "stretch", "stretch ", ""]), ("box", ["exp ", "relu ", "exp", "sqrt "]), ("stride", [""]), ("overlap", [""]),
+        ("fit", ["bars ", "crop ", "stretch", "stretch ", ""]), ("box", ["exp ", "relu ", "exp", "sqrt "]), ("stride", [""]), ("overlap", [""]), ("parts", [""]),
     ]
     for n in 0..3000 {
         let notes: Vec<shave12.Note> = [note("class", "cat"), note("bar", d.text(""))]
@@ -178,10 +180,61 @@ fn Dice.text(mut d: Dice, before: str) -> str {
 /// What a network makes of the answer `y`, or why it is refused.
 fn said(n: shave12.Network, y: [f32]) -> str needs { shave12.Libm } {
     try {
+        let _ = shave12.parts_of(n)?
         let r = shave12.Reader.new(n)?
         let _ = shave12.Fit.of(n)?
         r.list(r.read(y))
     } catch { e => e.text }
+}
+
+/// Small pictures, and what is in their corners.
+fn corners(mut o: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Dice { x: 0xC042_0000 }
+    for n in 0..2000 {
+        let w = 1 + d.roll(if n % 2 == 0 { 9 } else { 300 })
+        let h = 1 + d.roll(if n % 3 == 0 { 9 } else { 200 })
+        let share = (100 + d.roll(900)).to_f64() / 1000.0
+        let rgb = pixels(mut d, 3 * w * h, false)
+        o.write_str("$n ${w}x$h")?
+        let (pw, ph, places) = shave12.corners(w, h, share)
+        for from in places {
+            let part = shave12.cut_out(rgb, w, from, pw, ph)
+            o.write_str(" ${pw}x$ph ${bits(from.0.to_f32())} ${bits(from.1.to_f32())} ${shave12.bare8(std.hash.crc32(part))}")?
+        }
+        o.write_str("\n")?
+    }
+}
+
+/// Several looks at one picture, put together. Few places and few scores: many boxes lie on each other, many are equally sure.
+fn join(mut o: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError, shave12.Trouble } {
+    let d = Dice { x: 0x4014_0000 }
+    for n in 0..3000 {
+        let notes = [note("class", c) for c in NAMES[..3]]
+        for _ in 0..3 { notes.push(note("bar", "0")) }
+        for (k, v) in [("stride", "8"), ("box", "exp 8"), ("overlap", SHARES[d.roll(SHARES.len())])] { notes.push(note(k, v)) }
+        let reader = shave12.Reader.new(made_up(tensor(7, 1, 1), move notes))?
+        let looks: Vec<(shave12.Found, bool)> = []
+        for _ in 0..d.roll(30) {
+            let class = d.roll(3)
+            let score = d.roll(12).to_f32() / 12.0
+            let area = [0.0f32, 0.0, 0.0, 0.0]
+            for k in 0u64..4 { area[k] = d.roll(8).to_f32() * 10.5 }
+            // now and then a box that is turned round, or one that is no box
+            if d.roll(9) != 0 { for k in 0u64..2 { area[k + 2] += area[k] } }
+            if d.roll(40) == 0 {
+                let side = d.roll(4)
+                area[side] = std.f32.from_bits(ODD[d.roll(ODD.len())])
+            }
+            let cut = d.roll(2) == 0
+            looks.push((shave12.Found { class: class, score: score, area: .Some(area) }, cut))
+        }
+        o.write_str("$n")?
+        for f in reader.join(looks) {
+            o.write_str(" ${f.class} ${bits(f.score)}")?
+            if f.area is .Some(a) { for x in a { o.write_str(" ${bits(x)}")? } }
+        }
+        o.write_str("\n")?
+    }
 }
 
 /// Words for the first lines of a PPM picture, most of them wrong.
@@ -297,6 +350,7 @@ fn network(n: shave12.Network) -> str {
 }
 
 fn classes(n: shave12.Network) -> str fails { shave12.Trouble } {
+    let _ = shave12.parts_of(n)?
     let r = shave12.Reader.new(n)?
     let _ = shave12.Fit.of(n)?
     " ${r.classes()} classes"
