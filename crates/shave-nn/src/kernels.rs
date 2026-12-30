@@ -86,7 +86,8 @@ fn driver() -> String {
 /// over a vector and multiplied with one of them, 16 products per running sum. The sums of the 4 pixels take turns,
 /// 16 products and 7 waiting cycles each: 92 cycles for 512 products. The loads for the next 16 inputs run in between.
 /// `bytes`: input of 1 byte per value (0..255 stands for 0..1). `small`: weights of 1 byte, one scale per output channel.
-fn conv(name: &str, bytes: bool, small: bool) -> String {
+/// `packed`: weights of 4, 2 or 1 bits, see [`unpack`]; the loop is the one for weights of 1 byte.
+fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
     // copies of the loop body: N, L for the last 16 inputs of a group of pixels, P before the first group
     const N: u8 = 1;
     const L: u8 = 2;
@@ -196,14 +197,19 @@ fn conv(name: &str, bytes: bool, small: bool) -> String {
     }
 
     let mut t = enter(name);
+    if let Some(bits) = packed {
+        // a new block of outputs is unpacked once, whatever the number of its pieces
+        t = t.replace(&format!("{name}_piece:\n"), &format!("{name}_fresh:\n")) + &unpack(name, bits) + &format!("{name}_piece:\n");
+    }
     // i1: first unit in this piece, i19: piece, i31: block of 8 output channels, i18: units left
     t += &words(&[("i2", 6), ("i15", 4), ("i29", 5), ("i4", 2), ("i5", 3), ("i6", 7), ("i7", 8), ("i8", 10), ("i14", 13), ("i28", 14), ("i10", 15), ("i11", 16), ("i12", 17), ("i13", 18)]);
     if !small {
         t += &words(&[("i26", 12)]);
     }
     t += "iau.sub i23 i2 i1\niau.mini i23 i23 i18\niau.sub i18 i18 i23\n\
-          iau.shli i9 i31 2\niau.add i8 i8 i9\nlsu.ld.32 i25 i8\n\
-          iau.mul i6 i6 i19\niau.mul i7 i7 i19\niau.mul i11 i11 i31\niau.mul i12 i12 i31\n\
+";
+    t += &if packed.is_some() { own_room("i25") } else { "iau.shli i9 i31 2\niau.add i8 i8 i9\nlsu.ld.32 i25 i8\n".into() };
+    t += "iau.mul i6 i6 i19\niau.mul i7 i7 i19\niau.mul i11 i11 i31\niau.mul i12 i12 i31\n\
           iau.shli i0 i1 4\niau.add i15 i15 i0\niau.add i29 i29 i0\niau.add i20 i4 i6\niau.add i21 i5 i7\niau.add i21 i21 i12\n\
           iau.add i10 i10 i11\niau.addi i27 i14 8\niau.subi i28 i28 1\n";
     if !small {
@@ -219,12 +225,65 @@ fn conv(name: &str, bytes: bool, small: bool) -> String {
     format!(
         "; convolution, {} input, {} weights: 92 cycles for 4 pixels x 8 outputs x 16 inputs\n{}{}{name}_n:\n{}{name}_l:\n{}{}",
         if bytes { "1-byte" } else { "16-bit" },
-        if small { "1-byte" } else { "16-bit" },
+        match packed { Some(4) => "4-bit", Some(2) => "2-bit", Some(_) => "1-bit", None if small => "1-byte", None => "16-bit" },
         pack(&t),
         body(2),
         body(0),
         body(1),
-        pack(&next_piece(name, 9)),
+        pack(&if packed.is_some() { next_unpacked(name, 9) } else { next_piece(name, 9) }),
+    )
+}
+
+/// Address of the room this SHAVE unpacks weights into, from the list in word 19 of the record. Uses i8 and i9.
+fn own_room(register: &str) -> String {
+    format!("lsu.ldo.32 i8 {RECORD} {}\niau.shri.u32 i9 {MINE} 1\niau.add i8 i8 i9\nlsu.ld.32 {register} i8\n", 4 * ROOM_WORD)
+}
+
+/// Word of a record with the address of 12 addresses: where every SHAVE unpacks weights.
+pub const ROOM_WORD: u32 = 19;
+
+/// Bits that stay of a byte and bits that are added, for weights of 4, 2 and 1 bits. The weight becomes the upper bits of a
+/// byte: 4 bits stand for -8..7 times 16, 2 bits for -1, 0, 1 times 64, and 1 bit for +64 or -64.
+pub fn unpacked(bits: u32) -> (u8, u8) {
+    match bits { 4 => (0xF0, 0), 2 => (0xC0, 0), _ => (0x80, 0x40) }
+}
+
+/// Write the weights of one block of 8 outputs (i31) as bytes into the room of this SHAVE. A word holds 32 / `bits` weights;
+/// four of them, 8 bits apart, become the four bytes of a word at once: shift, and, or.
+fn unpack(name: &str, bits: u32) -> String {
+    let (keep, add) = unpacked(bits);
+    let whole = |r: &str, b: u8| format!("lsu.ldil {r} {0}\nlsu.ldih {r} {0}\n", b as u32 * 0x101);
+    let mut t = own_room("i3")
+        + &words(&[("i2", 10), ("i7", 14)])
+        + &format!("iau.shli i0 i31 2\niau.add i2 i2 i0\nlsu.ld.32 i2 i2\niau.add i7 i7 i7\n{}{}{name}_unpack:\n", whole("i4", keep), whole("i5", add));
+    // 64 weights a turn, half a block of 16 inputs
+    let n = 2 * bits;
+    t += &(0..n).map(|k| format!("lsu.ldi.32 i{} i2\n", 8 + k)).collect::<String>();
+    t += "iau.subi i7 i7 1\n";
+    let mut to = 0;
+    for k in 0..n {
+        for j in 0..8 / bits {
+            let r = format!("i{}", 20 + to % 6);
+            to += 1;
+            let from = if j == 0 { format!("i{}", 8 + k) } else { r.clone() };
+            if j > 0 {
+                t += &format!("iau.shli {r} i{} {}\n", 8 + k, bits * j);
+            }
+            t += &format!("iau.and {r} {from} i4\n");
+            if add != 0 {
+                t += &format!("iau.or {r} {r} i5\n");
+            }
+            t += &format!("lsu.sti.32 {r} i3\n");
+        }
+    }
+    t + &format!("cmu.cmz.i32 i7\npeu.pc1c neq | bru.bra {name}_unpack\n")
+}
+
+/// [`next_piece`] for packed weights: the next block of outputs starts with unpacking.
+fn next_unpacked(name: &str, pieces: u32) -> String {
+    next_piece(name, pieces).replace(
+        &format!("iau.addi i31 i31 1\n{name}_same:"),
+        &format!("iau.addi i31 i31 1\ncmu.cmz.i32 i18\npeu.pc1c neq | bru.bra {name}_fresh\n{name}_same:"),
     )
 }
 
@@ -382,15 +441,21 @@ fn fill() -> String {
 pub fn all() -> Vec<(&'static str, String)> {
     vec![
         ("driver", driver()),
-        ("conv_hh", conv("conv_hh", false, false)),
-        ("conv_hb", conv("conv_hb", false, true)),
-        ("conv_bh", conv("conv_bh", true, false)),
-        ("conv_bb", conv("conv_bb", true, true)),
+        ("conv_hh", conv("conv_hh", false, false, None)),
+        ("conv_hb", conv("conv_hb", false, true, None)),
+        ("conv_bh", conv("conv_bh", true, false, None)),
+        ("conv_bb", conv("conv_bb", true, true, None)),
         ("dw9", depthwise()),
         ("max9", largest("max9", false)),
         ("max9b", largest("max9b", true)),
         ("mean", average()),
         ("fill", fill()),
+        ("conv_h4", conv("conv_h4", false, true, Some(4))),
+        ("conv_h2", conv("conv_h2", false, true, Some(2))),
+        ("conv_h1", conv("conv_h1", false, true, Some(1))),
+        ("conv_b4", conv("conv_b4", true, true, Some(4))),
+        ("conv_b2", conv("conv_b2", true, true, Some(2))),
+        ("conv_b1", conv("conv_b1", true, true, Some(1))),
     ]
 }
 

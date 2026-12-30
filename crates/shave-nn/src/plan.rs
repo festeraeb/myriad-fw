@@ -63,6 +63,26 @@ pub fn unit(weights: impl Iterator<Item = f32>, bias: f32) -> f32 {
     if u > 0.0 { u } else { 1.0 }
 }
 
+/// Weights of one output channel that lie on a grid of few steps: the step and the number each weight is of it. 1 bit: two
+/// values, one the negative of the other. 2 bits: these and zero. 4 bits: -8 to 7 steps. Networks trained for such weights
+/// need no mark in their file: the numbers show it.
+fn steps(weights: &[f32], bits: u32) -> Option<f32> {
+    let most = weights.iter().fold(0.0f32, |m, w| m.max(w.abs()));
+    if most == 0.0 {
+        return (bits > 1).then_some(1.0);
+    }
+    let grid = |u: f32| {
+        weights.iter().all(|w| {
+            let n = (w / u).round_ties_even();
+            (w / u - n).abs() < 1e-3 && if bits == 4 { (-8.0..=7.0).contains(&n) } else { n.abs() <= 1.0 && (n != 0.0 || bits == 2) }
+        })
+    };
+    (1..=if bits == 4 { 8 } else { 1 }).map(|n| most / n as f32).find(|&u| grid(u))
+}
+
+/// Number under which the rooms for unpacked weights are kept among the weights.
+const ROOMS: usize = usize::MAX;
+
 /// Memory handed out from one end to the other.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -111,6 +131,8 @@ pub struct Writer<'a> {
     /// Cycles of work given to every SHAVE since the last wait.
     pub load: [u64; SHAVES],
     pub waits: u32,
+    /// Layers with weights of 4, 2 or 1 bits: how many bits.
+    pub packed: BTreeMap<usize, u32>,
 }
 
 /// Rows of the output that share one list of positions: `pieces` times `rows` rows from row `first` on.
@@ -152,6 +174,7 @@ impl<'a> Writer<'a> {
             programs: BTreeSet::new(),
             load: [0; SHAVES],
             waits: 0,
+            packed: BTreeMap::new(),
         }
     }
 
@@ -266,9 +289,9 @@ impl<'a> Writer<'a> {
     }
 
     /// One convolution over `h` x `w` output pixels. `layer`: number under which its weights are kept; `small`: weights of
-    /// 1 byte.
+    /// 1 byte, or of 4, 2 or 1 bits if all of them can be written so without a change and `pack` is set.
     #[allow(clippy::too_many_arguments)]
-    pub fn conv(&mut self, layer: usize, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights, small: bool) -> R<()> {
+    pub fn conv(&mut self, layer: usize, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights, small: bool, pack: bool) -> R<()> {
         // the input values of a window, 8 per vector, and where each vector lies from the first pixel of the window
         let size = src.size() as usize;
         let values = src.pixel as usize / size;
@@ -304,6 +327,24 @@ impl<'a> Writer<'a> {
             // the factor from sums to outputs, unit * out / in, must stay a normal 16-bit float (above 2^-14)
             unit(used.map(|&(ky, kx, c)| (k.at)(o, c, ky, kx)), k.bias[o]).max(k.scale.0 / k.scale.1 / 8192.0)
         }).collect();
+        // the same for weights on a grid; 1 bit has no zero for the places without an input
+        let full = vectors.iter().all(|v| v.1.iter().all(Option::is_some));
+        let values: Vec<Vec<f32>> = if small && pack {
+            (0..k.outs).map(|o| vectors.iter().flat_map(|v| v.1.iter().flatten()).map(|&(ky, kx, c)| (k.at)(o, c, ky, kx)).collect()).collect()
+        } else {
+            vec![]
+        };
+        let grid = [1, 2, 4].into_iter().filter(|&b| small && pack && (b > 1 || full)).find_map(|bits| {
+            let of_one = if bits == 4 { 16.0 } else { 64.0 };
+            let u = values.iter().map(|w| steps(w, bits).map(|u| u / of_one)).collect::<Option<Vec<f32>>>()?;
+            // the limits of `unit` and of the factor below hold here too
+            let fits = u.iter().zip(k.bias).all(|(u, b)| *u >= b.abs() / 32768.0 && *u >= k.scale.0 / k.scale.1 / 8192.0);
+            fits.then_some((bits, u))
+        });
+        let (bits, unit) = match grid {
+            Some((bits, u)) => (Some(bits), u),
+            None => (None, unit),
+        };
         let mut constants = vec![];
         for o in 0..outs {
             let f = |g: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * o + l < k.outs { g(8 * o + l) } else { 0.0 }).collect::<Vec<f32>>();
@@ -317,7 +358,20 @@ impl<'a> Writer<'a> {
             Some((ky, kx, c)) if o < k.outs => (k.at)(o, c, ky, kx) / unit[o],
             _ => 0.0,
         };
-        let bytes = blocks * if small { 128 } else { 256 };
+        let bytes = match bits {
+            Some(b) => blocks * 16 * b as usize,
+            None => blocks * if small { 128 } else { 256 },
+        };
+        let mut rooms = 0;
+        if let Some(b) = bits {
+            self.packed.insert(layer, b);
+            let most = self.sizes.get(&ROOMS).map_or(0, |s| s.1).max(128 * blocks);
+            self.sizes.insert(ROOMS, (SHAVES, most));
+            let at = self.placed.get(&ROOMS).cloned().unwrap_or_else(|| (0..SHAVES as u32).map(|n| 0xC000_0000 + n).collect());
+            let mut t = vec![];
+            put_words(&mut t, at);
+            rooms = self.table(t, "rooms for unpacked weights")?;
+        }
         // the first time only the size is of interest: the place is chosen when all sizes are known. Until then numbers that
         // no other table can hold, so that the tables take the same room both times.
         self.sizes.insert(layer, (outs, bytes));
@@ -326,7 +380,13 @@ impl<'a> Writer<'a> {
             let inputs = || vectors.iter().flat_map(|v| v.1.iter().copied());
             for (o, at) in places.iter().enumerate() {
                 let mut b: Vec<u8> = vec![];
-                if small {
+                if let Some(bits) = bits {
+                    // four weights 8 bits apart in every word: first the ones that need no shift to the top of their byte
+                    let all: Vec<u8> = inputs().flat_map(|i| (0..8).map(move |l| (l, i))).map(|(l, i)| weight(8 * o + l, i).round_ties_even() as i8 as u8).collect();
+                    for w in all.chunks_exact(32 / bits as usize) {
+                        b.extend((0..4).map(|l| w.iter().skip(l).step_by(4).enumerate().fold(0u8, |m, (j, x)| m | (x & crate::kernels::unpacked(bits).0) >> (bits as usize * j))));
+                    }
+                } else if small {
                     inputs().for_each(|i| b.extend((0..8).map(|l| weight(8 * o + l, i).round_ties_even() as i8 as u8)));
                 } else {
                     for half in [0, 4] {
@@ -340,11 +400,17 @@ impl<'a> Writer<'a> {
         put_words(&mut t, places);
         let places = self.table(t, "addresses of weights")?;
 
-        let program = match (src.bytes, small) {
-            (false, false) => "conv_hh",
-            (false, true) => "conv_hb",
-            (true, false) => "conv_bh",
-            (true, true) => "conv_bb",
+        let program = match (src.bytes, bits, small) {
+            (false, Some(4), _) => "conv_h4",
+            (false, Some(2), _) => "conv_h2",
+            (false, Some(_), _) => "conv_h1",
+            (true, Some(4), _) => "conv_b4",
+            (true, Some(2), _) => "conv_b2",
+            (true, Some(_), _) => "conv_b1",
+            (false, None, false) => "conv_hh",
+            (false, None, true) => "conv_hb",
+            (true, None, false) => "conv_bh",
+            (true, None, true) => "conv_bb",
         };
         for c in cover(h, w, 4) {
             let (sources, positions, groups) = self.positions(c, w, 4, 4, win, src, dst)?;
@@ -355,7 +421,7 @@ impl<'a> Writer<'a> {
             self.record(program, &[
                 s0, d0, sources, positions, groups as u32,
                 (c.rows * win.sh) as u32 * src.row, c.rows as u32 * dst.row, c.pieces as u32,
-                places, 0, 128 * blocks as u32, table, blocks as u32, constants, 32, 16, limits,
+                places, 0, 128 * blocks as u32, table, blocks as u32, constants, 32, 16, limits, rooms,
             ], own)?;
         }
         Ok(())
@@ -535,6 +601,7 @@ pub(crate) mod tests {
         pixel: usize,
         bytes: bool,
         small: bool,
+        bits: Option<u32>,
     }
 
     fn check(c: &Case, seed: u64) -> String {
@@ -557,15 +624,21 @@ pub(crate) mod tests {
         m.put(from, &values);
         m.put(dst.at, &vec![0xAA; SLICE as usize]);
 
-        let weights: Vec<f32> = (0..c.outs * c.ins * c.win.kh * c.win.kw).map(|_| 0.3 * r.float()).collect();
+        let weights: Vec<f32> = (0..c.outs * c.ins * c.win.kh * c.win.kw).map(|k| match c.bits {
+            None => 0.3 * r.float(),
+            // every channel has its own step
+            Some(b) => (1 + k / (c.ins * c.win.kh * c.win.kw)) as f32 * 0.02 * match b { 4 => r.pick(0, 15) as f32 - 8.0, 2 => r.pick(0, 2) as f32 - 1.0, _ => 2.0 * r.pick(0, 1) as f32 - 1.0 },
+        }).collect();
         let bias: Vec<f32> = (0..c.outs).map(|_| r.float()).collect();
         let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * c.ins + i) * c.win.kh + y) * c.win.kw + x];
         let ws = Weights { ins: c.ins, outs: c.outs, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.5, hi: 1.0 };
         let mut w = Writer::new(None, tables(&k));
-        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small).unwrap();
+        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true).unwrap();
+        assert_eq!(w.packed.get(&0).copied(), c.bits);
         w.place_weights(slices_for_weights(&k)).unwrap();
         w = Writer { placed: w.placed, ..Writer::new(Some(&k), tables(&k)) };
-        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small).unwrap();
+        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true).unwrap();
+        assert_eq!(w.packed.get(&0).copied(), c.bits);
         let work: u64 = w.records.chunks_exact(RECORD_BYTES as usize).map(|r| (0..12).map(|n| u16::from_le_bytes([r[OWN as usize + 4 + 8 * n], r[OWN as usize + 5 + 8 * n]]) as u64).max().unwrap()).sum();
         let cycles = finish(w, &mut m);
 
@@ -589,6 +662,7 @@ pub(crate) mod tests {
                 for o in 0..outs {
                     let got = half(dst.at + y as u32 * dst.row + x as u32 * dst.pixel + 2 * o as u32);
                     let unit = unit((0..terms.len()).filter_map(|t| terms[t]).filter(|_| o < c.outs).map(|(a, b, i)| at(o, i, a, b)), 0.0);
+                    let unit = match c.bits { Some(b) if o < c.outs => (1 + o) as f32 * 0.02 / if b == 4 { 16.0 } else { 64.0 }, _ => unit };
                     let input = |t: usize| terms[t].map_or(0, |(ky, kx, i)| {
                         let a = src.offset((y * c.win.sh + ky) as i64 + c.win.top, (x * c.win.sw + kx) as i64 + c.win.left) + (i * size) as i64;
                         let a = (src.at as i64 + a) as u32;
@@ -612,24 +686,56 @@ pub(crate) mod tests {
         format!("{}x{} of {}->{} to {}x{}: {cycles} cycles, loops alone {ideal}", c.win.kh, c.win.kw, c.ins, c.outs, c.h, c.w)
     }
 
+    /// Weights of 4, 2 and 1 bits give the sums their values ask for, bit by bit.
+    #[test]
+    fn packed_weights_are_exact() {
+        let one = Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 };
+        let three = Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 };
+        let mut cases = vec![];
+        for b in [4, 2, 1] {
+            let bits = Some(b);
+            cases.extend([
+                Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: true, bits },
+                Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits },
+                Case { ins: 48, outs: 100, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: true, bits },
+                Case { ins: 16, outs: 40, h: 13, w: 13, win: three, pixel: 32, bytes: false, small: true, bits },
+                // one block of outputs for all SHAVEs, and many of them for each
+                Case { ins: 16, outs: 8, h: 24, w: 24, win: three, pixel: 32, bytes: false, small: true, bits },
+                Case { ins: 64, outs: 256, h: 1, w: 1, win: one, pixel: 128, bytes: false, small: true, bits },
+            ]);
+            if b > 1 {
+                // places without an input need a zero
+                cases.push(Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits });
+                cases.push(Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits });
+            }
+        }
+        cases.push(Case { ins: 8, outs: 16, h: 12, w: 12, win: Windows { kh: 2, kw: 1, ..one }, pixel: 8, bytes: true, small: true, bits: Some(1) });
+        std::thread::scope(|s| {
+            let done: Vec<_> = cases.iter().enumerate().map(|(k, c)| (c.bits, s.spawn(move || check(c, 777 + k as u64)))).collect();
+            for (b, t) in done {
+                println!("{} bits: {}", b.unwrap(), t.join().unwrap());
+            }
+        });
+    }
+
     #[test]
     fn convolutions_are_exact() {
         let one = Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 };
         let three = Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 };
         let cases = [
             // one block of 16 inputs, two, three; more SHAVEs than groups of pixels; rests of 1, 2, 3 pixels
-            Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: false },
-            Case { ins: 8, outs: 16, h: 5, w: 5, win: one, pixel: 16, bytes: false, small: true },
-            Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true },
-            Case { ins: 48, outs: 40, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: false },
+            Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: false, bits: None },
+            Case { ins: 8, outs: 16, h: 5, w: 5, win: one, pixel: 16, bytes: false, small: true, bits: None },
+            Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits: None },
+            Case { ins: 48, outs: 40, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: false, bits: None },
             // part of a joined tensor, outputs that do not fill a vector
-            Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true },
-            Case { ins: 8, outs: 16, h: 13, w: 13, win: three, pixel: 16, bytes: false, small: true },
-            Case { ins: 16, outs: 100, h: 6, w: 7, win: three, pixel: 32, bytes: false, small: false },
+            Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits: None },
+            Case { ins: 8, outs: 16, h: 13, w: 13, win: three, pixel: 16, bytes: false, small: true, bits: None },
+            Case { ins: 16, outs: 100, h: 6, w: 7, win: three, pixel: 32, bytes: false, small: false, bits: None },
             // pictures of 1 byte per value, 4 and 8 per pixel
-            Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true },
-            Case { ins: 3, outs: 8, h: 23, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: false },
-            Case { ins: 1, outs: 8, h: 28, w: 28, win: Windows { kh: 5, kw: 5, top: -2, left: -2, ..one }, pixel: 8, bytes: true, small: false },
+            Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits: None },
+            Case { ins: 3, outs: 8, h: 23, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: false, bits: None },
+            Case { ins: 1, outs: 8, h: 28, w: 28, win: Windows { kh: 5, kw: 5, top: -2, left: -2, ..one }, pixel: 8, bytes: true, small: false, bits: None },
         ];
         std::thread::scope(|s| {
             let done: Vec<_> = cases.iter().enumerate().map(|(k, c)| s.spawn(move || check(c, 12345 + k as u64))).collect();

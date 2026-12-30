@@ -17,6 +17,8 @@ const LARGEST_FACTOR: f32 = 16.0;
 pub struct Options {
     /// Weights of 1 byte for convolutions.
     pub small: bool,
+    /// Weights of 4, 2 or 1 bits where the numbers of a layer allow it without a change.
+    pub pack: bool,
     /// Slices that hold weights, from slice 0 on: how many. Without a number as few as possible; the last of them is then
     /// shared with tensors.
     pub weights: Option<usize>,
@@ -35,12 +37,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { small: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![], room: u32::MAX }
+        Options { small: true, pack: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![], room: u32::MAX }
     }
 }
 
 impl Options {
-    /// From words like `half`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
+    /// From words like `half`, `unpacked`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
     /// something else is left alone.
     pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> R<Options> {
         let mut o = Options::default();
@@ -48,6 +50,7 @@ impl Options {
             let bad = || format!("cannot read {w}");
             match w.split_once('=').unwrap_or((w, "")) {
                 ("half", "") => o.small = false,
+                ("unpacked", "") => o.pack = false,
                 ("timing", "") => o.timing = true,
                 ("weights", n) => o.weights = Some(n.parse().map_err(|_| bad())?),
                 ("bytes", t) => o.bytes.push(t.into()),
@@ -475,7 +478,7 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
                 if *depthwise {
                     w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
                 } else {
-                    w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small)
+                    w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small, o.pack)
                 }
             }
             Op::MaxPool(_) => w.largest(&a, &b, s.out.c, s.out.h, s.out.w, &s.win),
@@ -610,6 +613,10 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
     rooms.retain(|r| r.1 > r.0);
     let mut note: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
     note.push(format!("code 12 x {}, work list {}, weights {all} up to {end:#x}", code.size, w.records.len()));
+    if !w.packed.is_empty() {
+        let l: Vec<String> = w.packed.iter().map(|(l, b)| format!("{} {b}", net.layers[*l].name)).collect();
+        note.push(format!("bits per weight: {}", l.join(" ")));
+    }
     Ok(Layout { code, flags, tables, list, placed: w.placed, rooms, note: note.join(", ") })
 }
 

@@ -561,6 +561,7 @@ where it starts (block << 16 | piece) and how much it does (first unit << 16 | n
 | Program | Computes | Cycles in the inner loop |
 |---|---|---|
 | `conv_hh`, `_hb`, `_bh`, `_bb` | convolution, any window; input and weights in 16 or 8 bits (h or b; input first) | 92 for 4 pixels x 8 outputs x 16 inputs |
+| `conv_h4`, `_h2`, `_h1`, `_b4`, `_b2`, `_b1` | the same with weights of 4, 2 or 1 bits (19.6); input in 16 or 8 bits | 92, and once per block of 8 outputs the unpacking |
 | `dw9` | 3x3, every channel by itself | 17 per pixel of 8 channels |
 | `max9`, `max9b` | largest of up to 3x3, output in 16 or 8 bits | 14 per pixel of 8 channels |
 | `mean` | average of a whole picture | |
@@ -584,3 +585,15 @@ stop after every layer it is a profile. The host sends the picture and fetches t
 
 `shave12 net model - FOLDER 1 exact` runs a network in the model of the chip and compares every tensor bit by bit; `shave12 net model out FOLDER` does the same with our monitor and LEON program as built, run instruction by instruction.
 Against ONNX Runtime on a processor: digits 20 of 20 pictures the same class, person 12 of 12, SqueezeNet 1.1 38 of 38. The model does not know how long the memory lets the cores wait. That and 18.4 only the stick can tell.
+
+### 19.6 Weights of 4, 2 and 1 bits
+
+A network trained for few values per weight needs no mark in its file. The compiler takes the fewest bits with which every weight of a layer can be written without a change: 1 bit for +a and -a,
+2 bits for -a, 0 and a, 4 bits for -8 to 7 steps; the step belongs to the output channel. A layer that has places without an input (the fourth value of a picture with three colours) needs a zero, so at
+least 2 bits. If a step would leave the range of 16-bit floats, the layer keeps weights of 1 byte.
+
+The loop of the convolution is the one for weights of 1 byte. Every SHAVE has a room for the weights of one block of 8 outputs, spread over the slices like weights, and unpacks a block once before it works on it.
+Four weights lie 8 bits apart in a word, so shift, and, or make four bytes at once. The weight becomes the upper bits of its byte: 4 bits stand for -8..7 times 16, 2 bits for -1, 0, 1 times 64, 1 bit for
+64 or -64; the scale of the channel takes the factor back. The rooms cost 12 times 128 bytes for every 16 inputs of the widest packed layer.
+
+Checked in the model of the chip only: every number the same as computed with the plain weights. Not yet on the stick.

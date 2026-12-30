@@ -83,5 +83,6 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 ## 6. How exact
 
 - 16-bit floats, weights of ordinary convolutions as 8-bit whole numbers with one scale per output channel.
+- Networks trained with 4-bit, three-valued or 1-bit weights: the compiler sees it and stores 4, 2 or 1 bits per weight. Rounding a finished network to so few values does not work; it has to be trained that way.
 - Largest difference from ONNX Runtime in the model of the chip, over all test pictures: digits 0.22 (scores up to 34), person detection 0.11, SqueezeNet 1.1 1.24 (scores up to 53).
 - The best class stays the same on 1000 of 1000 digits, 993 of 1000 person pictures and 38 of 38 photos. `half` as an option of `model` keeps 16-bit weights.
