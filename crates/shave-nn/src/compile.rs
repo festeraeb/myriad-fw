@@ -281,21 +281,37 @@ fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, large
     let fixed: Vec<bool> = (0..stores.len()).map(|m| (0..stores.len()).any(|k| same[k] == m && (k == 0 || stores[k].bytes))).collect();
     let sizes: Vec<(usize, usize, f32, f32, f32)> = steps.iter().filter_map(|s| {
         let Op::Conv { depthwise, weights, bias, .. } = &net.layers[s.layer].op else { return None };
-        let of = |(w, b): (&[f32], &f32)| if *depthwise { w.iter().fold(0.0f32, |m, w| m.max(w.abs())) } else { unit(w.iter().copied(), *b) };
+        // 0 for a channel that is nothing at all
+        let of = |(w, b): (&[f32], &f32)| match w.iter().fold(0.0f32, |m, w| m.max(w.abs())) {
+            x if *depthwise => x,
+            0.0 if *b == 0.0 => 0.0,
+            _ => unit(w.iter().copied(), *b),
+        };
         let all: Vec<f32> = weights.chunks(weights.len() / bias.len()).zip(bias).map(of).collect();
         let most = all.iter().fold(0.0f32, |m, x| m.max(*x));
-        // channels that are nearly nothing beside the others do not count
-        let least = all.iter().copied().filter(|x| *x > most / 256.0).fold(most, f32::min);
+        let least = all.iter().copied().filter(|x| *x > 0.0).fold(most, f32::min);
         Some((same[s.src], same[s.dst], least, most, if *depthwise { 512.0 } else { 8192.0 }))
     }).collect();
+    let floor = |store: usize| if value[store] > 0.0 { power(4.0 / value[store]) } else { 0.0 };
     for _ in 0..2 * steps.len() {
         let before = top.clone();
-        for &(src, dst, least, most, room) in sizes.iter().rev().filter(|s| s.3 > 0.0) {
-            if !fixed[src] && value[src] > 0.0 {
-                top[src] = top[src].min(power(least * top[dst] * room).max(power(4.0 / value[src])));
+        // an average multiplies with out / in / pixels
+        for s in steps.iter().rev() {
+            let Op::AvgPool(w) = &net.layers[s.layer].op else { continue };
+            let (src, dst, n) = (same[s.src], same[s.dst], (w.kh * w.kw).next_power_of_two() as f32);
+            if !fixed[src] {
+                top[src] = top[src].min((top[dst] * 16384.0 / n).max(floor(src)));
             }
             if !fixed[dst] {
-                top[dst] = top[dst].min(power(16384.0 * if src == same[0] { 1.0 } else { top[src] } / most));
+                top[dst] = top[dst].min((top[src] * 16384.0).max(floor(dst)));
+            }
+        }
+        for &(src, dst, least, most, room) in sizes.iter().rev().filter(|s| s.3 > 0.0) {
+            if !fixed[src] && value[src] > 0.0 {
+                top[src] = top[src].min(power(least * top[dst] * room).max(floor(src)));
+            }
+            if !fixed[dst] {
+                top[dst] = top[dst].min(power(16384.0 * if src == same[0] { 1.0 } else { top[src] } / most).max(floor(dst)));
             }
         }
         if top == before {
@@ -800,6 +816,41 @@ mod tests {
         near(even(&[(false, 8, 1e10, 0.0), (false, 8, 0.0, 1000.0)]).unwrap(), 1000.0);
         near(even(&[(false, 8, 1e-4, 0.0), (true, 8, 1e-3, 0.0), (false, 8, 1e6, 0.0)]).unwrap(), 6.4);
         assert!(even(&[(false, 8, f32::NAN, 0.0)]).is_err());
+    }
+
+    /// The answer for a picture of ones, of layers with the size 1 x 1 in front of an average over the picture or none.
+    fn answer(w: usize, layers: Vec<(bool, Vec<f32>, usize, f32)>, average: bool) -> Vec<f32> {
+        let win = Window { kh: 1, kw: 1, sh: 1, sw: 1, pad: [0; 4] };
+        let mut net = Net { tensors: vec![("picture".into(), Shape { c: 8, h: 1, w })], ..Default::default() };
+        for (t, (depthwise, weights, outs, hi)) in layers.into_iter().enumerate() {
+            let op = Op::Conv { win, depthwise, weights, bias: vec![0.0; outs], lo: f32::NEG_INFINITY, hi };
+            net.tensors.push((format!("t{t}"), Shape { c: outs, h: 1, w }));
+            net.layers.push(Layer { name: format!("layer{t}"), op, inputs: vec![t], output: t + 1 });
+        }
+        if average {
+            let (t, c) = (net.tensors.len(), net.tensors[net.tensors.len() - 1].1.c);
+            net.tensors.push(("mean".into(), Shape { c, h: 1, w: 1 }));
+            net.layers.push(Layer { name: "mean".into(), op: Op::AvgPool(Window { kw: w, ..win }), inputs: vec![t - 1], output: t });
+        }
+        net.output = net.tensors.len() - 1;
+        let mut ranges = Ranges::default();
+        ranges.add(&net, &net.run(&vec![1.0; 8 * w]));
+        let mut m = Machine::new(SHAVES);
+        let image = compile(&net, &ranges, &Options::default()).unwrap();
+        load(&mut m, &image).unwrap();
+        run(&mut m, &image, &vec![255; 8 * w]).unwrap().0
+    }
+
+    #[test]
+    fn channels_of_very_different_size_and_an_average_behind_a_limit() {
+        // one channel has 50000 x 0.00001, the others 1 x 0.5; then all are added up, and the first alone
+        let (first, own) = ([vec![6250.0; 8], vec![0.125; 127 * 8]].concat(), [vec![1e-5], vec![0.5; 127]].concat());
+        let sums: Vec<f32> = (0..8 * 128).map(|k| if k > 0 && k < 128 { 0.0 } else { 1.0 }).collect();
+        let far = f32::INFINITY;
+        let y = answer(1, vec![(false, first, 128, far), (true, own, 128, far), (false, sums, 8, far)], false);
+        assert!((y[0] - 0.5).abs() < 0.01 && y[1..].iter().all(|y| (y - 64.0).abs() < 0.2), "{y:?}");
+        // numbers of 1e17 that are cut off at 6
+        assert_eq!(answer(2, vec![(false, vec![1e10; 64], 8, far), (false, vec![1e6; 64], 8, 6.0)], true), [6.0; 8]);
     }
 
     fn conv(r: &mut Random, s: Shape, outs: usize, win: Window, depthwise: bool, relu: bool) -> Op {

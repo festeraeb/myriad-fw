@@ -86,3 +86,5 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 - 16-bit floats, weights of ordinary convolutions as 8-bit whole numbers with one scale per output channel.
 - Largest difference from ONNX Runtime in the model of the chip, over all test pictures: digits 0.22 (scores up to 34), person detection 0.11, SqueezeNet 1.1 1.24 (scores up to 53).
 - The best class stays the same on 1000 of 1000 digits, 993 of 1000 person pictures and 38 of 38 photos. `half` as an option of `model` keeps 16-bit weights.
+- A tensor has one factor for all its numbers, 16 bits wide. A network whose layers have weights or channels of extremely different size (thousands of times) can lose more than that, without a message: compare its answers with those
+  of ONNX Runtime (`model FOLDER N` does) before using it. Of 231 random networks made to be difficult, 28 have a layer that loses more than rounding explains; the three test networks have none.

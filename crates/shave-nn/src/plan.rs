@@ -63,6 +63,9 @@ pub fn unit(weights: impl Iterator<Item = f32>, bias: f32) -> f32 {
     if u > 0.0 { u } else { 1.0 }
 }
 
+/// Largest 16-bit float. A factor that would be larger belongs to a layer whose output is cut off long before.
+const LARGEST_HALF: f32 = 65504.0;
+
 /// Memory handed out from one end to the other.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -312,7 +315,7 @@ impl<'a> Writer<'a> {
         for o in 0..outs {
             let f = |g: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * o + l < k.outs { g(8 * o + l) } else { 0.0 }).collect::<Vec<f32>>();
             put_halves(&mut constants, f(&|o| k.bias[o] * k.scale.0 / unit[o]));
-            put_halves(&mut constants, f(&|o| unit[o] * k.scale.1 / k.scale.0));
+            put_halves(&mut constants, f(&|o| (unit[o] * k.scale.1 / k.scale.0).min(LARGEST_HALF)));
         }
         let constants = self.table(constants, "bias and scale")?;
         let limits = self.limits(k.lo * k.scale.1, k.hi * k.scale.1, 1.0)?;
@@ -406,7 +409,7 @@ impl<'a> Writer<'a> {
             let lanes = |f: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * b + l < k.outs { f(8 * b + l) } else { 0.0 }).collect::<Vec<f32>>();
             for (y, x) in (0..9).map(|n| (n / 3, n % 3)) {
                 let inside = y < win.kh && x < win.kw;
-                put_halves(&mut t, lanes(&|o| if inside { (k.at)(o, 0, y, x) * k.scale.1 / k.scale.0 } else { 0.0 }));
+                put_halves(&mut t, lanes(&|o| if inside { ((k.at)(o, 0, y, x) * k.scale.1 / k.scale.0).clamp(-LARGEST_HALF, LARGEST_HALF) } else { 0.0 }));
             }
             put_halves(&mut t, lanes(&|o| k.bias[o] * k.scale.1));
         }
@@ -423,7 +426,7 @@ impl<'a> Writer<'a> {
     /// Average over `h` x `w` pixels into one, times `factor`.
     pub fn mean(&mut self, src: &View, dst: &View, c: usize, h: usize, w: usize, factor: f32) -> R<()> {
         let far = f32::INFINITY;
-        let t = self.limits(-far, far, factor / (h * w) as f32)?;
+        let t = self.limits(-far, far, (factor / (h * w) as f32).min(LARGEST_HALF))?;
         let own = self.share(c.div_ceil(8), (8 * h * w) as u64).map(|(first, n)| [first, 0, 0, n]);
         self.record("mean", &[src.at, dst.at, src.pixel, src.row - w as u32 * src.pixel, w as u32, h as u32, t], own)
     }
