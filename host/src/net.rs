@@ -43,6 +43,26 @@ impl<L: Link> Chip for Monitor<L> {
     }
 }
 
+/// All SHAVEs up and the network in the chip's memory, compared after writing. The milliseconds for writing it.
+pub fn start<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<f64> {
+    for n in 0..SHAVES {
+        match m.bring_up(n, power)? {
+            OK => {}
+            code => return Err(format!("SHAVE {n}: {}", name(code))),
+        }
+    }
+    let t = Instant::now();
+    run::load(m, image)?;
+    let ms = 1e3 * t.elapsed().as_secs_f64();
+    for (at, b) in &image.parts {
+        let back = m.stream_out(*at, b.len())?;
+        if let Some(k) = (0..b.len()).find(|&k| back[k] != b[k]) {
+            return Err(format!("memory at {:#010x} reads {:#04x}, written {:#04x}", at + k as u32, back[k], b[k]));
+        }
+    }
+    Ok(ms)
+}
+
 pub struct Job {
     folder: Folder,
     image: Image,
@@ -59,28 +79,14 @@ impl Job {
             o.more.push((SLICES_END, LEON));
         }
         let n = args.iter().find_map(|a| a.strip_prefix("calibrate=")).map(|n| n.parse().map_err(|_| "calibrate")).transpose()?;
-        let image = compile::compile(&folder.net, &folder.ranges(n)?, &o)?;
+        let image = folder.compile(&folder.ranges(n)?, &o)?;
         println!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
         Ok(Job { folder, image, pictures, exact: args.contains(&"exact") })
     }
 
     pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
-        for n in 0..SHAVES {
-            match m.bring_up(n, power)? {
-                OK => {}
-                code => return Err(format!("SHAVE {n}: {}", name(code))),
-            }
-        }
-        let t = Instant::now();
-        run::load(m, &self.image)?;
-        println!("12 SHAVEs up, network loaded in {:.1} ms", 1e3 * t.elapsed().as_secs_f64());
-        for (at, b) in &self.image.parts {
-            let back = m.stream_out(*at, b.len())?;
-            if let Some(k) = (0..b.len()).find(|&k| back[k] != b[k]) {
-                return Err(format!("memory at {:#010x} reads {:#04x}, written {:#04x}", at + k as u32, back[k], b[k]));
-            }
-        }
-        println!("all of it reads back as written");
+        let ms = start(m, &self.image, power)?;
+        println!("12 SHAVEs up, network loaded in {ms:.1} ms, all of it reads back as written");
         let f = &self.folder;
         if self.exact {
             let mut model = Board::new().machine;

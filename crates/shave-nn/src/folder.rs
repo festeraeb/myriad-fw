@@ -1,9 +1,11 @@
 //! A folder with a network and pictures to try it on: `model.onnx`, `meta.json` ("mean" and "scale" of the colours, value =
-//! (byte - mean) * scale; optional "classes"), `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit floats, the answers of
+//! (byte - mean) * scale; optional "classes", and for a network that finds things "bars", "stride", "box_function",
+//! "box_unit", "overlap", see `found`; "fit", see `picture`), `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit floats, the answers of
 //! another program), `labels.csv` (number, class, ...), `ranges.txt` (measured when it is missing, with the pictures in
 //! `calibration/` if there are any, otherwise with those in `inputs/`).
 
-use crate::compile::Ranges;
+use crate::compile::{self, Options, Ranges};
+use crate::image::Image;
 use crate::net::Net;
 use crate::onnx;
 use crate::plan::R;
@@ -18,6 +20,8 @@ pub struct Folder {
     scale: Vec<f32>,
     pub labels: Vec<usize>,
     pub classes: Vec<String>,
+    /// What goes along with the compiled network for whoever reads its answers (`found`).
+    pub notes: Vec<(String, String)>,
 }
 
 fn read(p: impl AsRef<Path>) -> R<Vec<u8>> {
@@ -46,6 +50,28 @@ fn list(json: &str, name: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The number or text after `"name":`.
+fn item(json: &str, name: &str) -> Option<String> {
+    let t = json.split_once(&format!("\"{name}\""))?.1.trim_start().strip_prefix(':')?.trim_start();
+    Some(match t.strip_prefix('"') {
+        Some(q) => q.split_once('"')?.0.into(),
+        None => t[..t.find([',', '}', '\n'])?].trim().into(),
+    })
+}
+
+/// The facts for `found` and `picture`, one to a line of the compiled network's text.
+fn notes(meta: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = item(meta, "fit").map(|f| ("fit".into(), f)).into_iter().collect();
+    for (from, to) in [("classes", "class"), ("bars", "bar")] {
+        out.extend(list(meta, from).unwrap_or_default().into_iter().map(|x| (to.to_string(), x)));
+    }
+    if let Some(function) = item(meta, "box_function") {
+        let get = |name: &str| item(meta, name).unwrap_or_default();
+        out.extend([("stride", get("stride")), ("box", format!("{function} {}", get("box_unit"))), ("overlap", get("overlap"))].map(|(k, v)| (k.into(), v)));
+    }
+    out
+}
+
 impl Folder {
     pub fn open(dir: impl Into<PathBuf>) -> R<Folder> {
         let dir = dir.into();
@@ -61,7 +87,7 @@ impl Folder {
         // a network without right answers (a detector) has no such file
         let labels = std::fs::read_to_string(dir.join("labels.csv")).unwrap_or_default();
         let labels = labels.lines().skip(1).filter_map(|l| l.split(',').nth(1)?.parse().ok()).collect();
-        Ok(Folder { dir, float, net, mean, scale, labels, classes: list(&meta, "classes").unwrap_or_default() })
+        Ok(Folder { dir, float, net, mean, scale, labels, classes: list(&meta, "classes").unwrap_or_default(), notes: notes(&meta) })
     }
 
     /// Input of picture `k` as the network in the file wants it.
@@ -122,6 +148,13 @@ impl Folder {
         r.ok_or("ranges need a picture".into())
     }
 
+    /// The network for the chip, with the facts for whoever reads its answers.
+    pub fn compile(&self, r: &Ranges, o: &Options) -> R<Image> {
+        let mut i = compile::compile(&self.net, r, o)?;
+        i.notes.extend(self.notes.iter().cloned());
+        Ok(i)
+    }
+
     pub fn keep(&self, r: &Ranges) -> R<()> {
         let p = self.dir.join("ranges.txt");
         std::fs::write(&p, r.text(&self.net)).map_err(|e| format!("{}: {e}", p.display()))
@@ -169,5 +202,14 @@ mod tests {
         assert_eq!(list(j, "classes").unwrap(), ["a, b", "c"]);
         assert_eq!(list(j, "none").unwrap(), [""; 0]);
         assert_eq!(list(j, "y"), None);
+        assert_eq!(item(j, "x").unwrap(), "1");
+    }
+
+    #[test]
+    fn facts_for_boxes() {
+        let j = "{\"classes\": [\"a\", \"b c\"],\n \"bars\": [0.5, 0.25],\n \"stride\": 16, \"box_function\": \"exp\",\n\"box_unit\": 8,\"overlap\": 0.5\n}";
+        let text: Vec<String> = notes(j).iter().map(|(k, v)| format!("{k} {v}")).collect();
+        assert_eq!(text, ["class a", "class b c", "bar 0.5", "bar 0.25", "stride 16", "box exp 8", "overlap 0.5"]);
+        assert_eq!(notes("{\"mean\": [0]}"), []);
     }
 }

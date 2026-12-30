@@ -1,0 +1,184 @@
+//! `shave12 look`: what a network sees in pictures and films.
+//!
+//!   shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on]
+//!
+//! NETWORK is a compiled network (`model FOLDER 0 save=NETWORK`, crates/shave-nn/examples/model.rs). A FILE is a picture or
+//! a film, read with ffmpeg, of a film N pictures per second (all without fps=N). Without a FILE the pictures come from
+//! standard input as PPM, one after the other. Every picture gives one line of JSON on standard output:
+//!
+//!   {"file":"yard.jpg","picture":0,"ms":21.40,"found":[{"name":"deer","score":0.912,"box":[410,220,655,480]}]}
+//!
+//! `ms` is the time from sending the picture to the stick until the answer is back. A model of the chip says `model_ms`
+//! instead: what its cycles are at 600 MHz, without transfers. The box is left, top, right, bottom in pixels of the picture
+//! and is missing when the network names whole pictures. save=FOLDER keeps every picture with its boxes drawn.
+
+use crate::monitor::{Link, Monitor};
+use crate::net;
+use crate::usb::R;
+use shave_nn::found::{Found, Reader};
+use shave_nn::image::Image;
+use shave_nn::picture::{Fit, Picture};
+use shave_nn::run;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+/// A network with everything needed between a picture and names.
+pub struct Eye {
+    pub image: Image,
+    pub reader: Reader,
+    fit: Fit,
+}
+
+impl Eye {
+    pub fn new(image: Image) -> R<Eye> {
+        Ok(Eye { reader: Reader::new(&image)?, fit: Fit::of(&image)?, image })
+    }
+
+    /// What is in the picture, with boxes in its own pixels, and the milliseconds the stick took with both transfers (a
+    /// model: without them, at 600 MHz). The network must have been loaded (`net::start`).
+    pub fn see<L: Link>(&self, m: &mut Monitor<L>, p: &Picture) -> R<(Vec<Found>, f64)> {
+        let (bytes, place) = p.fit(self.image.input.shape, self.fit);
+        let t = Instant::now();
+        let (y, cycles) = run::run(m, &self.image, &bytes)?;
+        let ms = if m.link.model() { cycles.last().map_or(0.0, |c| *c as f64 / 6e5) } else { 1e3 * t.elapsed().as_secs_f64() };
+        let mut found = self.reader.read(&y);
+        found.iter_mut().for_each(|f| f.area = f.area.map(|a| place.back(a)));
+        Ok((found, ms))
+    }
+}
+
+/// A text as JSON wants it.
+pub fn json(t: &str) -> String {
+    let mut out = String::from("\"");
+    for c in t.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if (c as u32) < 32 => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+impl Eye {
+    pub fn line(&self, file: Option<&str>, n: usize, (time, ms): (&str, f64), found: &[Found]) -> String {
+        let one = |f: &Found| {
+            let area = f.area.map(|a| format!(",\"box\":[{}]", a.map(|x| format!("{x:.0}")).join(","))).unwrap_or_default();
+            format!("{{\"name\":{},\"score\":{:.3}{area}}}", json(self.reader.name(f)), f.score)
+        };
+        let file = file.map(|f| format!("\"file\":{},", json(f))).unwrap_or_default();
+        format!("{{{file}\"picture\":{n},\"{time}\":{ms:.2},\"found\":[{}]}}", found.iter().map(one).collect::<Vec<_>>().join(","))
+    }
+
+    /// The picture with its boxes and names, written by ffmpeg.
+    fn save(&self, p: &Picture, found: &[Found], to: &Path) -> R<()> {
+        const COLOURS: [&str; 9] = ["red", "cyan", "yellow", "magenta", "lime", "orange", "white", "deepskyblue", "violet"];
+        let size = (p.w.max(p.h) / 40).max(10);
+        let mut filters = vec!["format=rgb24".to_string()];
+        for (k, f) in found.iter().enumerate() {
+            let [l, t, r, b] = f.area.unwrap_or([0.0, (k * size) as f32 * 1.3, 0.0, 0.0]).map(|x| x as usize);
+            let colour = COLOURS[f.class % COLOURS.len()];
+            if f.area.is_some() {
+                filters.push(format!("drawbox=x={l}:y={t}:w={}:h={}:color={colour}:t={}", (r - l).max(1), (b - t).max(1), (size / 8).max(1)));
+            }
+            let name: String = self.reader.name(f).chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+            filters.push(format!("drawtext=text='{name} {:.0}':x={l}:y={t}:fontsize={size}:fontcolor=black:box=1:boxcolor={colour}", 100.0 * f.score));
+        }
+        let mut c = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "image2pipe", "-c:v", "ppm", "-i", "-", "-vf", &filters.join(","), "-q:v", "3"])
+            .arg(to).stdin(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+        let sent = p.write(c.stdin.as_mut().ok_or("ffmpeg takes no picture")?);
+        let end = c.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+        if end.success() && sent.is_ok() { Ok(()) } else { Err(format!("{} was not written", to.display())) }
+    }
+}
+
+pub struct Job {
+    eye: Eye,
+    files: Vec<String>,
+    fps: Option<String>,
+    save: Option<PathBuf>,
+}
+
+impl Job {
+    pub fn new(args: &[&str]) -> R<Job> {
+        let file = args.first().ok_or("which network?")?;
+        let mut job = Job { eye: Eye::new(Image::from_bytes(&crate::stick::read(file)?).map_err(|e| format!("{file}: {e}"))?)?, files: vec![], fps: None, save: None };
+        for a in &args[1..] {
+            match a.split_once('=') {
+                Some(("fps", n)) if n.parse::<f32>().is_ok_and(|n| n > 0.0) => job.fps = Some(format!("fps={n}")),
+                Some(("save", to)) => {
+                    std::fs::create_dir_all(to).map_err(|e| format!("{to}: {e}"))?;
+                    job.save = Some(to.into());
+                }
+                _ if a.starts_with("--") => {}
+                _ => job.files.push(a.to_string()),
+            }
+        }
+        Ok(job)
+    }
+
+    pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
+        eprintln!("network: {}", self.eye.image.note("memory").unwrap_or(""));
+        net::start(m, &self.eye.image, power)?;
+        let mut all = Sum { pictures: 0, ms: 0.0, names: vec![0; self.eye.reader.classes.len()] };
+        if self.files.is_empty() {
+            self.stream(m, None, &mut std::io::stdin().lock(), &mut all)?;
+        }
+        for f in &self.files {
+            let mut c = Command::new("ffmpeg");
+            c.args(["-v", "error", "-nostdin", "-i", f]);
+            if let Some(fps) = &self.fps {
+                c.args(["-vf", fps]);
+            }
+            let mut c = c.args(["-f", "image2pipe", "-c:v", "ppm", "-"]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+            let r = self.stream(m, Some(f), &mut BufReader::new(c.stdout.take().ok_or("ffmpeg gives no pictures")?), &mut all);
+            // on an error above ffmpeg may still be writing
+            let _ = c.kill();
+            let _ = c.wait();
+            r.map_err(|e| format!("{f}: {e}"))?;
+        }
+        let names: Vec<String> = all.names.iter().zip(&self.eye.reader.classes).filter(|(n, _)| **n > 0).map(|(n, c)| format!("{c} in {n}")).collect();
+        let clock = if m.link.model() { "ms of a model" } else { "ms" };
+        eprintln!("{} pictures, {:.2} {clock} each; {}", all.pictures, all.ms / all.pictures.max(1) as f64, names.join(", "));
+        Ok(())
+    }
+
+    fn stream<L: Link>(&self, m: &mut Monitor<L>, file: Option<&str>, from: &mut impl BufRead, all: &mut Sum) -> R<()> {
+        let mut n = 0;
+        while let Some(p) = Picture::read(from)? {
+            let (found, ms) = self.eye.see(m, &p)?;
+            println!("{}", self.eye.line(file, n, (if m.link.model() { "model_ms" } else { "ms" }, ms), &found));
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+            if let Some(dir) = &self.save {
+                self.eye.save(&p, &found, &dir.join(format!("{:06}.jpg", all.pictures)))?;
+            }
+            // of a whole picture only the likeliest name counts
+            let said = if found.iter().any(|f| f.area.is_some()) { &found[..] } else { &found[..found.len().min(1)] };
+            for (k, count) in all.names.iter_mut().enumerate() {
+                *count += usize::from(said.iter().any(|f| f.class == k));
+            }
+            (n, all.pictures, all.ms) = (n + 1, all.pictures + 1, all.ms + ms);
+        }
+        if n == 0 { Err("no picture".into()) } else { Ok(()) }
+    }
+}
+
+struct Sum {
+    pictures: usize,
+    ms: f64,
+    /// Pictures in which each class was found.
+    names: Vec<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_in_json() {
+        assert_eq!(json("a \"b\" \\ c\n"), "\"a \\\"b\\\" \\\\ c\\u000a\"");
+    }
+}

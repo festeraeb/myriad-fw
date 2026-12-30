@@ -82,7 +82,7 @@ pub struct Image {
     pub list: u32,
     /// Every stop of the list.
     pub steps: Vec<Stop>,
-    /// What else is good to know: ("classes", "cat dog"), ("softmax", "yes"), ...
+    /// What else is good to know: ("softmax", "yes"), and what `found` needs, such as ("class", "cat") for every class.
     pub notes: Vec<(String, String)>,
 }
 

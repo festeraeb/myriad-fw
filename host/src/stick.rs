@@ -1,0 +1,91 @@
+//! The stick from its boot ROM to our running firmware, and back.
+
+use crate::monitor::{to_words, Link, Monitor};
+use crate::usb::{self, Usb, OURS, R, ROM, STOCK};
+use crate::{board, leon};
+use std::time::{Duration, Instant};
+
+/// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
+pub struct Stick {
+    pub m: Monitor<Box<dyn Link>>,
+    say: fn(String),
+}
+
+pub fn read(path: &str) -> R<Vec<u8>> {
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The stick in its boot ROM. One that runs a firmware already, the stock one or ours, is asked to reset itself first.
+fn in_rom(say: fn(String)) -> R<std::path::PathBuf> {
+    // stock: reset request of the NCSDK v1 protocol, 64 bytes, command 1 (movidius-rust, src/v1.rs)
+    let mut stock_reset = [0; 64];
+    stock_reset[0] = 1;
+    for (id, reset) in [(STOCK, &stock_reset[..]), (OURS, b"R")] {
+        if let Some(p) = usb::find(id).pop() {
+            say(format!("stick runs {:04x}:{:04x}, asking it to reset", id.0, id.1));
+            Usb::open(&p)?.send(reset)?;
+            usb::wait_for(ROM, Duration::from_secs(30))?;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    usb::find(ROM).pop().ok_or("no Movidius stick on this machine".into())
+}
+
+impl Stick {
+    /// `stream` is the monitor as a boot stream, `payload` the LEON program. Progress goes to `say`.
+    pub fn boot(stream: &[u8], payload: &[u8], say: fn(String)) -> R<Stick> {
+        let rom = in_rom(say)?;
+        say(format!("stick in its boot ROM: {}", rom.display()));
+        Usb::open(&rom)?.send(stream)?;
+        let start = Instant::now();
+        let ours = usb::wait_for(OURS, Duration::from_secs(15))?;
+        say(format!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display()));
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, say };
+        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
+        if s.m.link.ask(&hello)? != hello {
+            return Err("the monitor does not echo what we send".into());
+        }
+        s.m.install(&to_words(payload))?;
+        say("LEON program loaded and answering\n".into());
+        Ok(s)
+    }
+
+    /// The names of two files for [`Self::boot`]; or `model` and `-`: a model that answers as our firmware would; or `model`
+    /// and a folder: a model that runs the usbmon.bin and leon.bin in it.
+    pub fn open(stream: &str, payload: &str, say: fn(String)) -> R<Stick> {
+        if stream != "model" {
+            return Stick::boot(&read(stream)?, &read(payload)?, say);
+        }
+        say("MODEL ONLY: no stick is used.\n".into());
+        if payload == "-" {
+            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, say });
+        }
+        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, say };
+        s.m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
+        Ok(s)
+    }
+
+    /// What a model saw that a real chip would have done wrong with our programs.
+    pub fn faults(&self) -> R<()> {
+        match self.m.link.faults() {
+            [] => Ok(()),
+            f => Err(f.join("; ")),
+        }
+    }
+}
+
+impl Drop for Stick {
+    fn drop(&mut self) {
+        if self.m.link.model() {
+            return;
+        }
+        self.m.link.reset();
+        // let go of the device before it leaves the bus
+        self.m.link = Box::new(board::Board::new());
+        (self.say)(match usb::wait_for(ROM, Duration::from_secs(30)) {
+            Ok(p) => format!("chip reset, the stick is back in its boot ROM: {}", p.display()),
+            Err(e) => format!("AFTER THE RESET: {e}. Unplug the stick and plug it in again."),
+        });
+    }
+}

@@ -3,10 +3,12 @@
 
 pub mod compile;
 pub mod folder;
+pub mod found;
 pub mod image;
 pub mod kernels;
 pub mod net;
 pub mod onnx;
+pub mod picture;
 pub mod plan;
 pub mod run;
 mod strips;

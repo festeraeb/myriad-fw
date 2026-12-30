@@ -39,7 +39,7 @@ fn main() -> Result<(), String> {
         f.keep(&ranges)?;
     }
     let t = std::time::Instant::now();
-    let image = compile(&f.net, &ranges, &o)?;
+    let image = f.compile(&ranges, &o)?;
     println!("compiled in {:.1} s", t.elapsed().as_secs_f64());
     println!("image: {} bytes in {} parts", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.parts.len());
     println!("{}\ninput {:x?}\noutput {:x?}", image.note("memory").unwrap_or(""), image.input, image.output);
