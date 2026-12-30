@@ -241,6 +241,9 @@ impl<'a> Build<'a> {
                     return Err(format!("{}: {o} x {i} channels in {groups} groups on {} inputs is not supported", n.name, s.c));
                 }
                 let bias = if n.inputs.get(2).is_some_and(|x| !x.is_empty()) { self.constant(n, 2)?.data.clone() } else { vec![0.0; o] };
+                if o > 0 && w.data.is_empty() {
+                    return Err(format!("{}: weights of size {:?}", n.name, w.dims));
+                }
                 if bias.len() != o || w.data.len() != o * i * kh * kw {
                     return Err(format!("{}: {} weights and {} numbers to add for {o} channels", n.name, w.data.len(), bias.len()));
                 }
@@ -264,7 +267,7 @@ impl<'a> Build<'a> {
                 }
                 self.alias(n, id, None);
             }
-            "Add" if self.is_constant(n, 1) || self.is_constant(n, 0) => {
+            "Add" if n.inputs.len() == 2 && (self.is_constant(n, 1) || self.is_constant(n, 0)) => {
                 let mut n = n.clone();
                 if self.is_constant(&n, 0) {
                     n.inputs.swap(0, 1);

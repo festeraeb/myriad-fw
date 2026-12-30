@@ -25,6 +25,9 @@ pub(crate) fn cut(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: u
     }
     let last = steps[b].dst;
     let height = stores[last].shape.h;
+    if n > height {
+        return Err("a strip without rows".into());
+    }
     let inside = |s: usize| s != last && steps[a..=b].iter().any(|x| x.dst == s);
     if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src) || (k < a || k > b) && inside(x.dst)) {
         return Err("a tensor inside the strips is read behind them, or a part of it is computed before or behind them".into());

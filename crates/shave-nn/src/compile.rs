@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// Sums inside the kernels are kept below this (the largest 16-bit float is 65504).
 const LARGEST_SUM: f32 = 16000.0;
-/// Values are stored at most this much larger than they are.
+/// Values are stored at most this much larger than they are, unless all of a tensor are below 1: then its largest becomes this.
 const LARGEST_FACTOR: f32 = 16.0;
 
 #[derive(Clone, Debug)]
@@ -221,6 +221,9 @@ fn lower(net: &Net) -> R<(Vec<Store>, Vec<Step>)> {
     if swap(b) == 0 || place[net.output].1 != 0 {
         return Err("the output of the network must be computed by a layer of its own".into());
     }
+    if steps.last().is_some_and(|s| s.dst != swap(b)) {
+        return Err("the output of the network must be what its last layer computes".into());
+    }
     Ok((stores, steps))
 }
 
@@ -239,7 +242,12 @@ fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, large
             break;
         }
     }
-    let mut top = vec![LARGEST_FACTOR; stores.len()];
+    let mut value = vec![0.0f32; stores.len()];
+    for (k, x) in largest.iter().enumerate() {
+        value[same[k]] = value[same[k]].max(*x);
+    }
+    let power = |x: f32| x.log2().floor().exp2();
+    let mut top: Vec<f32> = value.iter().map(|&x| if x > 0.0 && x < 1.0 { power(LARGEST_FACTOR / x.max(1e-20)) } else { LARGEST_FACTOR }).collect();
     let mut limit = |store: usize, value: f32, most: f32| {
         if value > 0.0 {
             let t = &mut top[same[store]];
@@ -266,6 +274,32 @@ fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, large
         if let Op::AvgPool(w) = &net.layers[s.layer].op {
             let most = top[same[s.dst]] * 16384.0 / (w.kh * w.kw).next_power_of_two() as f32;
             top[same[s.src]] = top[same[s.src]].min(most);
+        }
+    }
+    // what a layer multiplies with, weight or unit times out / in, must be a normal 16-bit float too: the input is kept smaller
+    // for a layer with small weights, as long as its values stay far above 2^-14; and the output, where it would be too large
+    let fixed: Vec<bool> = (0..stores.len()).map(|m| (0..stores.len()).any(|k| same[k] == m && (k == 0 || stores[k].bytes))).collect();
+    let sizes: Vec<(usize, usize, f32, f32, f32)> = steps.iter().filter_map(|s| {
+        let Op::Conv { depthwise, weights, bias, .. } = &net.layers[s.layer].op else { return None };
+        let of = |(w, b): (&[f32], &f32)| if *depthwise { w.iter().fold(0.0f32, |m, w| m.max(w.abs())) } else { unit(w.iter().copied(), *b) };
+        let all: Vec<f32> = weights.chunks(weights.len() / bias.len()).zip(bias).map(of).collect();
+        let most = all.iter().fold(0.0f32, |m, x| m.max(*x));
+        // channels that are nearly nothing beside the others do not count
+        let least = all.iter().copied().filter(|x| *x > most / 256.0).fold(most, f32::min);
+        Some((same[s.src], same[s.dst], least, most, if *depthwise { 512.0 } else { 8192.0 }))
+    }).collect();
+    for _ in 0..2 * steps.len() {
+        let before = top.clone();
+        for &(src, dst, least, most, room) in sizes.iter().rev().filter(|s| s.3 > 0.0) {
+            if !fixed[src] && value[src] > 0.0 {
+                top[src] = top[src].min(power(least * top[dst] * room).max(power(4.0 / value[src])));
+            }
+            if !fixed[dst] {
+                top[dst] = top[dst].min(power(16384.0 * if src == same[0] { 1.0 } else { top[src] } / most));
+            }
+        }
+        if top == before {
+            break;
         }
     }
     for (k, s) in stores.iter_mut().enumerate() {
@@ -619,7 +653,7 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
         w.place_weights(within(n)).ok()
     }).ok_or_else(|| format!("no room for {all} bytes of weights"))?;
     if let Some(n) = o.weights {
-        last = last.max(n as u32);
+        last = last.max(n.min(16) as u32);
         left = w.place_weights(within(last))?;
     } else {
         // the last slice from its start: everything behind belongs to the tensors
@@ -664,6 +698,14 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     }
     if ranges.sums.iter().any(|x| !x.is_finite()) {
         return Err("ranges: a sum is not finite".into());
+    }
+    for l in &net.layers {
+        if matches!(&l.op, Op::Conv { weights, bias, .. } if weights.iter().chain(bias).any(|x| !x.is_finite())) {
+            return Err(format!("{}: a weight is not finite", l.name));
+        }
+    }
+    if o.more.iter().any(|&(from, to)| from < CMX || from > to || to > END) {
+        return Err(format!("more={:x?}: the memory ends at {END:#x}", o.more));
     }
     let programs = Programs::default();
     let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
@@ -730,6 +772,34 @@ mod tests {
         net.output = net.tensors.len() - 1;
         net.layers.push(Layer { name: format!("layer{k}"), op, inputs: inputs.to_vec(), output: net.output });
         net.output
+    }
+
+    /// Layers of one pixel, every weight and every bias of a layer the same: (depthwise, channels, weight, bias).
+    fn even(layers: &[(bool, usize, f32, f32)]) -> R<Vec<f32>> {
+        let mut net = Net::default();
+        net.tensors.push(("picture".into(), Shape { c: 8, h: 1, w: 1 }));
+        let win = Window { kh: 1, kw: 1, sh: 1, sw: 1, pad: [0; 4] };
+        let mut t = 0;
+        for &(depthwise, c, weight, bias) in layers {
+            let ins = if depthwise { 1 } else { net.tensors[t].1.c };
+            let op = Op::Conv { win, depthwise, weights: vec![weight; c * ins], bias: vec![bias; c], lo: f32::NEG_INFINITY, hi: f32::INFINITY };
+            t = add(&mut net, op, &[t], c);
+        }
+        let mut ranges = Ranges::default();
+        ranges.add(&net, &net.run(&[1.0; 8]));
+        let image = compile(&net, &ranges, &Options::default())?;
+        let mut m = Machine::new(SHAVES);
+        load(&mut m, &image)?;
+        Ok(run(&mut m, &image, &[255; 8])?.0)
+    }
+
+    #[test]
+    fn weights_of_every_size_are_kept() {
+        let near = |y: Vec<f32>, want: f32| assert!(y.iter().all(|y| (y / want - 1.0).abs() < 0.002), "{want}: {y:?}");
+        near(even(&[(false, 128, 100.0, 0.0), (true, 128, 0.003, 0.0), (false, 8, 1.0, 0.0)]).unwrap(), 307.2);
+        near(even(&[(false, 8, 1e10, 0.0), (false, 8, 0.0, 1000.0)]).unwrap(), 1000.0);
+        near(even(&[(false, 8, 1e-4, 0.0), (true, 8, 1e-3, 0.0), (false, 8, 1e6, 0.0)]).unwrap(), 6.4);
+        assert!(even(&[(false, 8, f32::NAN, 0.0)]).is_err());
     }
 
     fn conv(r: &mut Random, s: Shape, outs: usize, win: Window, depthwise: bool, relu: bool) -> Op {
