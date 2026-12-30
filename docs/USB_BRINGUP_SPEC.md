@@ -481,3 +481,95 @@ STAGE e  PASS
 ```
 If the SHAVEs run at the 600 MHz of PLL0, 0.8763 ms are 10.7 cycles per word; our model counts 10.5 in the loop (42 cycles for 4 words). That fits, but it is no
 measurement of the clock.
+
+## 18. Vector instructions, and several instructions in one packet
+
+The table of all forms our programs use is `isa/ma2450.txt`; the assembler (`crates/shave-asm/src/asm.rs`), the model of the chip (`sim.rs`) and the Blood tools read it.
+
+Sources, besides those of section 17: **T** = `shave-isa_encodings_m2.json` of npunlock-work (MIT), a list of instruction forms for this chip whose author read them out
+of the vendor's assembler; **M** = aiy-myriad (MIT), whose programs ran on an MA2450; **P** = US 11,579,872 B2. All were taken as leads. **S** marks what our own stick has shown.
+We ran no vendor tool and read no vendor code for this.
+
+### 18.1 One instruction
+
+8 header bits and a body, low byte first in memory. Header: bits 0-3 say which unit, bits 4-5 the size of the body, bits 6-7 the size of a second one (below). [S]
+
+| Unit | Body bits for size 1, 2, 3 | What it does |
+|---|---|---|
+| VAU | 16, 20, 24 | arithmetic on 8 numbers of 16 bits (or 4 of 32) |
+| CMU | 16, 20, 28 | compare, limit, copy, change the number format |
+| LSU0, LSU1 | 20, 24, 32 | load and store |
+| SAU, IAU, BRU | 16, 20, 24 | one number; integers; branches |
+| PEU | 4, 8, 12 | conditions |
+
+The whole is rounded up to bytes. `NOP n` is one byte, (n - 1) << 4. In **T**, fields of constant bits that stand next to each other are listed in reversed order; read as
+printed, half of the forms are wrong. [S: 44 of 44 forms do what their name says after this correction, lab t4]
+
+* VAU with three operands: operation in the low 13 bits, first operand at 13, result at 18, second operand at 23, number format at 28 (i32 0, f32 2, i16 4, f16 6, i8 8). [S]
+* CMU with three: operation 12 bits, first operand 12, result 17, second 22, format 27, bit 31 for vector registers. [S]
+* An added result is usable 3 cycles later, a loaded one 7 cycles later. [S: lab t6; M says 7 for loads too]
+
+### 18.2 Multiply and add
+
+`VAU.MACPZ` starts a sum, `VAU.MACP` adds a product, `VAU.MACPW` adds the last one and writes the result. **M** found how it counts, and our model does the same: every product and every
+sum is rounded to a 16-bit float (below 2^-14: zero); the products go round three sums that run side by side, product i to sum i mod 3; the result is (sum c+1 + sum c+2) + sum c, where c is the
+sum the last product went to. So a sum starts with three MACPZ in a row, has no pause inside, and the next one begins 7 cycles after MACPW.
+`LSU0.SWZV8` in the same packet says which lane of the **first** operand every lane gets: with eight times the same number, one input value is multiplied with eight weights. [M]
+
+### 18.3 Packets
+
+Two instructions that start together may share one header: codes 1 = VAU + CMU, 2 = VAU + LSU0, 4 = CMU + LSU0, 6 = CMU + IAU, first the body of the first one. [S: lab t7]
+Any others need the long header: 4 bits `1111`, then two bits for each of VAU, CMU, LSU0, LSU1, SAU, IAU, BRU, PEU (0 = not in this packet, else its size), then the bodies in this order. **[P; not yet seen on our stick]**
+Code 7 was another matter: with random bodies some packets acted as branches and one run hung the stick (2026-12-30). Never put random bits into BRU or PEU.
+
+### 18.4 What the first network run has to confirm
+
+Not proven on our stick when this was written; `shave12 trial` tests each point in surroundings that do no harm when it is wrong: the long header; the lane numbers of SWZV8; the numbers
+of the conditions (eq 0, neq 1, lt 2, lte 3, gt 4, gte 5); that BRU.BRA counts from the start of its packet, and what its 8-bit field means (we write the bytes of code executed in the 6 cycles after it);
+BRU.JMP under a condition; CMII, LDX, CLAMPAB, SHL and SHR with a number; two loads that step the same register in a row; the latencies of MACPW (12), CMU (3), IAU.MUL (2).
+
+## 19. Neural networks: how the work lies in memory
+
+`crates/shave-nn` turns an ONNX file into one image (`.shvn`): programs, weights, tables, and a list of records. The LEON starts the 12 SHAVEs once per picture and looks again when they stop.
+No DDR, no DMA: everything is in the 2 MB of CMX.
+
+### 19.1 Memory
+
+* **Programs.** Every SHAVE runs its own copy from its own slice. **M**: a SHAVE stalls when it runs code from far away. The copy lies at the end of the even slices and at the start of the odd ones, so that two
+  copies are neighbours and the free pieces between them are 240 KB long. A copy holds only the programs the network needs, about 6 KB.
+* **Weights** come next, from the lowest slice up, the blocks of one layer spread over the slices they fill, because every 32 KB of CMX has one port of 8 bytes per cycle (Barry et al., IEEE Micro 2015).
+* **Tensors** use the rest. A pixel holds all its channels together, 8 of them in one vector, 2 bytes per value (or 1 byte, 0 to 255 for 0 to 1). Around a tensor that a 3x3 window reads lies a border of zeros.
+  A layer's output may take the place of tensors nobody needs any more. When a layer does not fit, the first layers are computed in strips of rows, and a tensor that only a convolution reads may get 1 byte per value.
+* **Two layouts.** In the ordinary one the monitor and the LEON program occupy 0x70180000 to 0x701F0000. In the layout `top` the monitor moves itself to 0x701F4000 after booting and everything below is free: SqueezeNet needs that.
+
+### 19.2 Records
+
+A list of records, 16-byte steps. Word 0: distance from the first byte of the copy to the program, word 1: size of the record in bytes. All SHAVEs walk through the same list. At byte 80 of a work record every SHAVE has two words of its own:
+where it starts (block << 16 | piece) and how much it does (first unit << 16 | number of units). A unit is one pass of the inner loop. The programs and the words they read:
+
+| Program | Computes | Cycles in the inner loop |
+|---|---|---|
+| `conv_hh`, `_hb`, `_bh`, `_bb` | convolution, any window; input and weights in 16 or 8 bits (h or b; input first) | 92 for 4 pixels x 8 outputs x 16 inputs |
+| `dw9` | 3x3, every channel by itself | 17 per pixel of 8 channels |
+| `max9`, `max9b` | largest of up to 3x3, output in 16 or 8 bits | 14 per pixel of 8 channels |
+| `mean` | average of a whole picture | |
+| `fill` | zeros, for borders | |
+| `wait` | until all 12 have come here | |
+| `halt` | stop; the LEON starts them again behind it | |
+
+The words of each record are described in the comments of `crates/shave-nn/src/plan.rs`. The programs are text (`kernels/*.shv`), written by `kernels.rs`, which puts the instructions into a grid of cycles and units.
+
+### 19.3 Numbers
+
+Stored value = true value x factor, a power of two up to 16 for each tensor, chosen from the largest value seen with sample pictures, so that no sum reaches 16000 (the largest 16-bit float is 65504).
+Weights of ordinary convolutions are 8-bit whole numbers with one scale per output channel, weights of `dw9` 16-bit floats. `unit` in `plan.rs` keeps the bias in range when a channel's weights are tiny.
+
+### 19.4 The LEON's part
+
+Operation 10 of the LEON program: clear the 12 counters, start all SHAVEs at `start` (or at `next`, behind a stop), wait until every program counter is in the 16 bytes of `stop`, note the time, go on. With one stop at the end this is one start per picture; with a
+stop after every layer it is a profile. The host sends the picture and fetches the answer with the two stream commands of the monitor (`S`, `G`), one USB transfer each.
+
+### 19.5 Checks without a stick
+
+`shave12 net model - FOLDER 1 exact` runs a network in the model of the chip and compares every tensor bit by bit; `shave12 net model out FOLDER` does the same with our monitor and LEON program as built, run instruction by instruction.
+Against ONNX Runtime on a processor: digits 20 of 20 pictures the same class, person 12 of 12, SqueezeNet 1.1 38 of 38. The model does not know how long the memory lets the cores wait. That and 18.4 only the stick can tell.
