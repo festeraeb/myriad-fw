@@ -232,10 +232,11 @@ fn vau(op: char, ty: Ty, a: &Vector, b: &Vector) -> Vector {
     }
 }
 
-/// Larger or smaller of two halves, lane by lane.
+/// Larger or smaller of two halves, lane by lane: the first one if they are equal; numbers below 2^-14 count as zero and
+/// come out as zero.
 fn pick(a: &Vector, b: &Vector, larger: bool) -> Vector {
-    let (x, y) = (halves(a), halves(b));
-    vector(std::array::from_fn(|k| if (f16::to_f32(x[k]) > f16::to_f32(y[k])) == larger { x[k] } else { y[k] }))
+    let (x, y) = (halves(a).map(f16::operand), halves(b).map(f16::operand));
+    vector(std::array::from_fn(|k| f16::from_f32(if (larger && y[k] > x[k]) || (!larger && y[k] < x[k]) { y[k] } else { x[k] })))
 }
 
 fn int(op: u8, a: u32, b: u32) -> u32 {
@@ -591,19 +592,22 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                 c.last_term = Some(now);
                 if a.what == Do::SumOut {
                     let s = &c.sums;
-                    // a total of nothing has no sign (seen on the stick)
-                    let plus = |h: u16| if h == 0x8000 { 0 } else { h };
-                    set(0, vector(std::array::from_fn(|l| plus(f16::add(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l])))));
+                    // a total of exactly nothing has no sign, one that is only rounded to nothing keeps it (seen on the stick)
+                    let last = |a: u16, b: u16| match f16::operand(a) + f16::operand(b) {
+                        0.0 => 0,
+                        t => f16::from_f32(t),
+                    };
+                    set(0, vector(std::array::from_fn(|l| last(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l]))));
                     (c.last_term, c.last_total) = (None, Some(now));
                 }
             }
             Do::Max | Do::Min => set(0, pick(&whole(c, 1)?, &whole(c, 2)?, a.what == Do::Max)),
             Do::Clamp0 => set(0, pick(&pick(&whole(c, 1)?, &[0; 16], true), &whole(c, 2)?, false)),
             Do::ClampAb => {
-                let (v, low, high) = (halves(&whole(c, 0)?), halves(&whole(c, 1)?), halves(&whole(c, 2)?));
-                let less = |a: u16, b: u16| f16::to_f32(a) < f16::to_f32(b);
-                // also right when the limits are the wrong way round
-                set(0, vector(std::array::from_fn(|k| if less(v[k], low[k]) { low[k] } else if less(high[k], v[k]) { high[k] } else { v[k] })));
+                let [v, low, high] = [0, 1, 2].map(|k| whole(c, k).map(|v| halves(&v).map(f16::operand)));
+                let (v, low, high) = (v?, low?, high?);
+                // in this order also when the limits are the wrong way round
+                set(0, vector(std::array::from_fn(|k| f16::from_f32(if v[k] < low[k] { low[k] } else if v[k] > high[k] { high[k] } else { v[k] }))));
             }
             Do::Copy => set(0, whole(c, 1)?),
             Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),

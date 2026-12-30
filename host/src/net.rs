@@ -136,6 +136,9 @@ impl Job {
             let (mut wrong, mut bytes) = (0, 0);
             for s in run::same(m, &mut model, &self.image, &f.picture(0)?)? {
                 say!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
+                if !s.first.is_empty() {
+                    say!("    {}", s.first.iter().map(|(k, x, y)| format!("value {k}: {x:04x}, model {y:04x}")).collect::<Vec<_>>().join("; "));
+                }
                 wrong += s.different;
                 bytes += s.bytes;
             }

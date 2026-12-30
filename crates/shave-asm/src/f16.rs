@@ -47,7 +47,7 @@ pub fn to_f32(h: u16) -> f32 {
 
 /// An operand of the vector unit.
 #[inline(always)]
-fn operand(h: u16) -> f32 {
+pub fn operand(h: u16) -> f32 {
     to_f32(if h & 0x7C00 == 0 { h & 0x8000 } else { h })
 }
 
