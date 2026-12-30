@@ -7,6 +7,7 @@
 //!   shave12 socket PATH PAYLOAD [..]                   the same against an emulator on a socket (tools/check_leon.py)
 //!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
 //!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         neural networks (host/src/net.rs)
+//!   shave12 trial|fuzz STREAM PAYLOAD [..]             the chip against the model, program by program (host/src/trial.rs)
 
 mod board;
 mod chip;
@@ -15,6 +16,7 @@ mod link;
 mod monitor;
 mod net;
 mod stages;
+mod trial;
 mod usb;
 
 use monitor::{to_words, Link, Monitor};
@@ -102,6 +104,19 @@ fn main() -> ExitCode {
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)))(),
         ["run", stream, payload, ..] => on_the_stick(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => on_the_stick(stream, payload, |m| lab::run(m, o.power)),
+        ["trial", "model", "-", file, ref names @ ..] => {
+            trial::trial(&mut Monitor { link: board::Board::new() }, false, file, names)
+        }
+        ["trial", stream, payload, file, ref names @ ..] => {
+            let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
+            on_the_stick(stream, payload, |m| trial::trial(m, o.power, file, &names))
+        }
+        ["fuzz", "model", "-", ref rest @ ..] => {
+            trial::Fuzz::new(rest).and_then(|f| f.run(&mut Monitor { link: board::Board::new() }, false))
+        }
+        ["fuzz", stream, payload, ref rest @ ..] => {
+            trial::Fuzz::new(rest).and_then(|f| on_the_stick(stream, payload, |m| f.run(m, o.power)))
+        }
         ["net", "model", "-", ref rest @ ..] => {
             println!("MODEL ONLY: no stick is used.\n");
             net::Job::new(rest).and_then(|job| {
@@ -145,6 +160,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | net .. | lab .. | socket .. | link .. | stream ..");
+    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | net .. | trial .. | fuzz .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }

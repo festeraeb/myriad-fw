@@ -54,6 +54,10 @@ impl Bus for Board {
             }
             Some((n, sreg::HALT_REASON)) => self.machine.cores[n].stopped.map_or(0, |r| 0x1000 | r << 13),
             Some((n, o)) if (sreg::I0..sreg::I0 + 128).contains(&o) => self.machine.cores[n].i[(o - sreg::I0) as usize / 4],
+            Some((n, o)) if (sreg::V0..sreg::V0 + 512).contains(&o) => {
+                let o = (o - sreg::V0) as usize;
+                to_words(&self.machine.cores[n].v[o / 16][o % 16..][..4])[0]
+            }
             _ if a == TIMER => self.machine.now as u32,
             _ => self.regs.get(&a).copied().unwrap_or(0),
         }
@@ -77,6 +81,10 @@ impl Bus for Board {
                 c.stopped = c.stopped.or(Some(0));
             }
             Some((n, o)) if (sreg::I0..sreg::I0 + 128).contains(&o) => self.machine.cores[n].i[(o - sreg::I0) as usize / 4] = v,
+            Some((n, o)) if (sreg::V0..sreg::V0 + 512).contains(&o) => {
+                let o = (o - sreg::V0) as usize;
+                self.machine.cores[n].v[o / 16][o % 16..][..4].copy_from_slice(&v.to_le_bytes());
+            }
             _ => {
                 self.regs.insert(a, v);
             }

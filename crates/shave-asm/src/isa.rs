@@ -184,26 +184,33 @@ impl Op {
     }
 }
 
-/// Bytes of a packet. `ops` must be sorted by unit, each unit at most once.
+/// Bytes of a packet, however long it gets. `ops` must be sorted by unit, each unit at most once.
 pub fn encode(ops: &[Op]) -> Vec<u8> {
-    let size = |o: &Op| o.form().size as u128;
-    let (mut word, mut at): (u128, u32) = match ops {
+    let size = |o: &Op| o.form().size as u64;
+    let (head, mut at): (u64, u32) = match ops {
         [one] => {
             // the table's low byte is the header of the instruction alone; the second load/store unit has its own code
-            let head = one.word as u128 & 0xFF;
+            let head = one.word & 0xFF;
             (if one.unit == Lsu1 { head & 0xF0 | 9 } else { head }, 8)
         }
         [a, b] if isa().pairs.iter().any(|p| (p.1, p.2) == (a.unit, b.unit)) => {
             let code = isa().pairs.iter().find(|p| (p.1, p.2) == (a.unit, b.unit)).map_or(0, |p| p.0);
-            (code as u128 | size(a) << 4 | size(b) << 6, 8)
+            (code as u64 | size(a) << 4 | size(b) << 6, 8)
         }
         _ => (ops.iter().fold(0xF, |h, o| h | size(o) << (4 + 2 * o.unit as u32)), 20),
     };
+    let mut out = vec![];
+    let mut put = |value: u64, at: u32, bits: u32| {
+        out.resize((at + bits).div_ceil(8) as usize, 0u8);
+        (0..bits).for_each(|b| out[((at + b) / 8) as usize] |= ((value >> b & 1) as u8) << ((at + b) % 8));
+    };
+    put(head, 0, at);
     for o in ops {
-        word |= ((o.word >> 8) as u128) << at;
-        at += o.unit.bits(o.form().size);
+        let bits = o.unit.bits(o.form().size);
+        put(o.word >> 8, at, bits);
+        at += bits;
     }
-    word.to_le_bytes()[..at.div_ceil(8) as usize].to_vec()
+    out
 }
 
 /// A packet read back from bytes, or a wait.

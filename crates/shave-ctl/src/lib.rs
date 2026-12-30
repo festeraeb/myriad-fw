@@ -44,6 +44,8 @@ pub mod sreg {
     pub const RESET2: u32 = 0x1058;
     /// i0; register i(k) is 4*k further on.
     pub const I0: u32 = 0x1180;
+    /// v0; register v(k) is 16*k further on.
+    pub const V0: u32 = 0x1300;
     pub const ICACHE_CTRL: u32 = 0x6000;
     pub const ICACHE_BUSY: u32 = 0x6010;
     pub const L2_WINDOW: u32 = 0x7000;

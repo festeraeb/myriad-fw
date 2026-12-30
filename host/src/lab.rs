@@ -21,8 +21,7 @@ use shave_asm::{Code, Insn::*};
 use shave_ctl::*;
 use std::io::{BufRead, Write};
 
-/// v0 in the register block; vector register k is 16*k further on (found by storing registers from SHAVE code).
-const V0: u32 = 0x1300;
+/// Offset in the slice of the memory the registers point to at the start.
 const SINK: u32 = 0xA000;
 
 fn hex_bytes(t: &str) -> R<Vec<u8>> {
@@ -82,11 +81,11 @@ impl<L: Link> Lab<'_, L> {
         for &(at, words) in &self.watch {
             before.push(self.m.dump(base + at, words)?);
         }
-        self.m.set_block(self.n, V0, &self.v)?;
+        self.m.set_block(self.n, sreg::V0, &self.v)?;
         self.m.set_regs(self.n, &self.i)?;
         let r = self.m.run(&[Job { shave: self.n, entry, stub: entry + stop, mark: None, arg: None }], false)?;
         let i = self.m.regs(self.n)?;
-        let v = self.m.block(self.n, V0, 128)?;
+        let v = self.m.block(self.n, sreg::V0, 128)?;
         let mut out = String::from(if r.code == OK { "ok" } else { "NOSTOP" });
         if r.code != OK {
             out += &format!(" reason={:#x} pc={:#x}", r.jobs[0].reason, r.jobs[0].pc);

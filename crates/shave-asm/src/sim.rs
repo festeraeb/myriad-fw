@@ -308,6 +308,14 @@ impl Machine {
         }
     }
 
+    /// As new, but the memory keeps what is in it.
+    pub fn reset(&mut self) {
+        self.cores.iter_mut().for_each(|c| *c = Core::new());
+        (self.now, self.traffic) = (0, [0; 16]);
+        self.decoded.truncate(1);
+        self.code.fill(0);
+    }
+
     pub fn put(&mut self, at: u32, bytes: &[u8]) {
         let a = (at - CMX) as usize;
         self.mem[a..a + bytes.len()].copy_from_slice(bytes);
