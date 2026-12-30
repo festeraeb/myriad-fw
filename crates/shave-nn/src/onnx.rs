@@ -80,6 +80,11 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// How many numbers a tensor of these sizes has, if that is a number one can work with.
+pub fn count(dims: &[usize]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).filter(|&n| n < 1 << 31)
+}
+
 fn le_f32(b: &[u8]) -> R<Vec<f32>> {
     if b.len() % 4 != 0 {
         return Err("float data of odd length".into());
@@ -167,7 +172,7 @@ fn tensor(b: &[u8]) -> R<(String, Tensor)> {
         }
     }
     t.dims = dims.iter().map(|&d| usize::try_from(d).map_err(|_| format!("tensor {name}: size {d}"))).collect::<R<_>>()?;
-    let count: usize = t.dims.iter().product();
+    let count = count(&t.dims).ok_or(format!("tensor {name}: size {:?}", t.dims))?;
     match (kind, raw) {
         (1, Some(r)) => t.data = le_f32(r)?,
         (7, Some(r)) => t.ints = r.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap_or_default())).collect(),
@@ -214,7 +219,7 @@ fn node(b: &[u8]) -> R<Node> {
     Ok(out)
 }
 
-/// Name and sizes; a size that is a name (such as the batch) counts as 1.
+/// Name and sizes; a size that is a name (such as the batch) or not a size (-1) counts as 1.
 fn value_info(b: &[u8]) -> R<(String, Vec<usize>)> {
     let (mut name, mut dims) = (String::new(), vec![]);
     let mut f = Fields(b);
@@ -235,7 +240,7 @@ fn value_info(b: &[u8]) -> R<(String, Vec<usize>)> {
                             let mut dim = Fields(bytes(&v)?);
                             while let Some((n, v)) = dim.next()? {
                                 if let (1, Value::Int(x)) = (n, v) {
-                                    d = (x as usize).max(1);
+                                    d = usize::try_from(x as i64).unwrap_or(1).max(1);
                                 }
                             }
                             dims.push(d);

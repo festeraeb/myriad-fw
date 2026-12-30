@@ -2,7 +2,7 @@
 //! Everything an ONNX file expresses in more pieces (batch norm, separate bias, relu, reshape before a matrix product) is
 //! folded into these. [`Net::run`] computes them on the CPU, which checks the reading against other programs.
 
-use crate::onnx::{Graph, Node, Tensor, R};
+use crate::onnx::{count, Graph, Node, Tensor, R};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +81,7 @@ struct Build<'a> {
 
 /// `want` of a reshape: 0 stays as it is, -1 is what is left.
 fn reshaped(from: &[usize], want: &[i64]) -> Option<Vec<usize>> {
-    let count: usize = from.iter().product();
+    let all = count(from)?;
     let mut to: Vec<usize> = vec![];
     for (k, &d) in want.iter().enumerate() {
         to.push(match d {
@@ -91,16 +91,19 @@ fn reshaped(from: &[usize], want: &[i64]) -> Option<Vec<usize>> {
         });
     }
     if let Some(k) = want.iter().position(|&d| d == -1) {
-        to[k] = count / to.iter().product::<usize>().max(1);
+        to[k] = all / count(&to)?.max(1);
     }
-    (to.iter().product::<usize>() == count).then_some(to)
+    (count(&to)? == all).then_some(to)
 }
+
+/// Largest step, border or window: more would only be a damaged file.
+const FAR: i64 = 1 << 16;
 
 fn window(n: &Node, k: (usize, usize), input: Shape) -> R<Window> {
     let two = |name: &str| -> R<(usize, usize)> {
         match n.ints(name) {
             None => Ok((1, 1)),
-            Some(&[a, b]) if a > 0 && b > 0 => Ok((a as usize, b as usize)),
+            Some(&[a, b]) if (1..FAR).contains(&a) && (1..FAR).contains(&b) => Ok((a as usize, b as usize)),
             Some(x) => Err(format!("{}: {name} {x:?}", n.name)),
         }
     };
@@ -110,7 +113,7 @@ fn window(n: &Node, k: (usize, usize), input: Shape) -> R<Window> {
     }
     let mut pad = match n.ints("pads") {
         None => [0; 4],
-        Some(&[a, b, c, d]) if a >= 0 && b >= 0 && c >= 0 && d >= 0 => [a as usize, b as usize, c as usize, d as usize],
+        Some(p) if p.len() == 4 && p.iter().all(|x| (0..FAR).contains(x)) => std::array::from_fn(|k| p[k] as usize),
         Some(x) => return Err(format!("{}: pads {x:?}", n.name)),
     };
     let same = |n: usize, k: usize, s: usize| ((n.div_ceil(s) - 1) * s + k).saturating_sub(n);
@@ -124,6 +127,7 @@ fn window(n: &Node, k: (usize, usize), input: Shape) -> R<Window> {
         }
         x => return Err(format!("{}: auto_pad {x}", n.name)),
     }
+    Window { kh: k.0, kw: k.1, sh, sw, pad }.over(input, 1).map_err(|e| format!("{}: {e}", n.name))?;
     if n.int("ceil_mode", 0) != 0 {
         // the same as padding below and to the right until the last window fits, unless it would start outside
         let more = |n: usize, k: usize, s: usize, a: usize, b: usize| {
@@ -222,7 +226,7 @@ impl<'a> Build<'a> {
 
     fn node(&mut self, n: &Node) -> R<()> {
         let kernel = |x: Option<&[i64]>| match x {
-            Some(&[a, b]) if a > 0 && b > 0 => Ok((a as usize, b as usize)),
+            Some(&[a, b]) if (1..FAR).contains(&a) && (1..FAR).contains(&b) => Ok((a as usize, b as usize)),
             _ => Err(format!("{}: window size {x:?}", n.name)),
         };
         match n.op.as_str() {
@@ -231,9 +235,9 @@ impl<'a> Build<'a> {
                 let s = self.net.tensors[input].1;
                 let w = self.constant(n, 1)?;
                 let &[o, i, kh, kw] = &w.dims[..] else { return Err(format!("{}: weights of size {:?}", n.name, w.dims)) };
-                let groups = n.int("group", 1) as usize;
+                let groups = usize::try_from(n.int("group", 1)).unwrap_or(0);
                 let depthwise = groups > 1;
-                if i * groups != s.c || (depthwise && (groups != s.c || o != s.c)) {
+                if i.checked_mul(groups) != Some(s.c) || (depthwise && (groups != s.c || o != s.c)) || kh.max(kw) >= FAR as usize {
                     return Err(format!("{}: {o} x {i} channels in {groups} groups on {} inputs is not supported", n.name, s.c));
                 }
                 let bias = if n.inputs.get(2).is_some_and(|x| !x.is_empty()) { self.constant(n, 2)?.data.clone() } else { vec![0.0; o] };
@@ -325,7 +329,7 @@ impl<'a> Build<'a> {
                 }
             }
             "Concat" => {
-                let inputs: Vec<usize> = (0..n.inputs.len()).map(|k| self.id(n, k)).collect::<R<_>>()?;
+                let inputs: Vec<usize> = (0..n.inputs.len().max(1)).map(|k| self.id(n, k)).collect::<R<_>>()?;
                 let s: Vec<Shape> = inputs.iter().map(|&i| self.net.tensors[i].1).collect();
                 let rank = self.sizes[&n.inputs[0]].len();
                 if ![1, 1 - rank as i64].contains(&n.int("axis", 1)) || s.iter().any(|x| (x.h, x.w) != (s[0].h, s[0].w)) {
@@ -390,7 +394,7 @@ impl<'a> Build<'a> {
                     }
                     _ => from.to_vec(),
                 };
-                if to.iter().product::<usize>() != self.net.tensors[id].1.count() {
+                if count(&to) != Some(self.net.tensors[id].1.count()) {
                     return Err(format!("{}: {from:?} cannot become {to:?}", n.name));
                 }
                 self.alias(n, id, Some(to));
@@ -416,6 +420,9 @@ impl<'a> Build<'a> {
 
 impl Net {
     pub fn from_onnx(g: &Graph) -> R<Net> {
+        if let Some(n) = g.nodes.iter().find(|n| n.outputs.is_empty()) {
+            return Err(format!("{} ({}): a node without an output", n.name, n.op));
+        }
         // constants that are nodes, or reshaped constants, become plain constants
         let mut g2 = Graph { nodes: vec![], constants: g.constants.clone(), inputs: g.inputs.clone(), outputs: g.outputs.clone() };
         for n in &g.nodes {
@@ -441,6 +448,8 @@ impl Net {
             [1, c, h, w] | [c, h, w] => Shape { c, h, w },
             _ => return Err(format!("input of size {dims:?} instead of 1, channels, rows, columns")),
         };
+        let size = |s: Shape| count(&[s.c, s.h, s.w]).filter(|n| *n > 0);
+        size(shape).ok_or(format!("input of size {dims:?}"))?;
         let mut uses: HashMap<String, usize> = HashMap::new();
         for x in g2.nodes.iter().flat_map(|n| &n.inputs).chain(&g2.outputs) {
             *uses.entry(x.clone()).or_default() += 1;
@@ -449,6 +458,10 @@ impl Net {
         b.net.input = b.tensor(name, shape);
         for n in &g2.nodes {
             b.node(n)?;
+            // only the newest tensor can be new, and its size was made of numbers in the file
+            if let Some((name, s)) = b.net.tensors.last().filter(|t| size(t.1).is_none()) {
+                return Err(format!("{name}: {} numbers", self::dims(*s)));
+            }
         }
         // several outputs only when they are the same numbers, before and after a softmax
         let mut outputs: Vec<usize> = vec![];
@@ -657,5 +670,78 @@ mod tests {
         assert!(build(soft, one, [1, 2, 1, 2], &["s"]).unwrap().softmax);
         assert!(run("Conv x,W c; Conv c,V y", &["y", "c"]).unwrap_err().contains("more than one output"));
         assert!(run("Conv x,W c; Conv c,V y; Flatten c f; Softmax f s", &["y"]).unwrap_err().contains("more than one output"));
+    }
+
+    /// Fields of a protobuf message: numbers, or bytes with their length in front.
+    fn number(n: u32, mut v: u64) -> Vec<u8> {
+        let mut b = vec![(n << 3) as u8];
+        while v > 0x7F {
+            b.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        b.push(v as u8);
+        b
+    }
+    fn field(n: u32, data: &[u8]) -> Vec<u8> {
+        let mut b = number(n, data.len() as u64);
+        b[0] |= 2;
+        b.extend(data);
+        b
+    }
+    fn message(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// No file may stop the program: whatever byte is wrong, there is a network to run or an error.
+    #[test]
+    fn damaged_files() {
+        let constant = |name: &str, dims: &[u64], data: &[f32]| {
+            let raw: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+            field(5, &message(&[dims.iter().flat_map(|&d| number(1, d)).collect(), number(2, 1), field(8, name.as_bytes()), field(9, &raw)]))
+        };
+        let node = |op: &str, inputs: &[&str], out: &str, ints: &[(&str, &[u64])]| {
+            let list = |&(k, v): &(&str, &[u64])| field(5, &message(&[field(1, k.as_bytes()), number(3, v[0]), v.iter().flat_map(|&x| number(8, x)).collect()]));
+            let inputs = inputs.iter().flat_map(|i| field(1, i.as_bytes())).collect();
+            field(1, &message(&[inputs, field(2, out.as_bytes()), field(4, op.as_bytes()), ints.iter().flat_map(list).collect()]))
+        };
+        let port = |n: u32, name: &str, dims: &[u64]| {
+            let shape: Vec<u8> = dims.iter().flat_map(|&d| field(1, &number(1, d))).collect();
+            field(n, &message(&[field(1, name.as_bytes()), field(2, &field(1, &message(&[number(1, 1), field(2, &shape)])))]))
+        };
+        let shape = |name: &str, to: &[u64]| field(5, &message(&[number(1, to.len() as u64), number(2, 7), to.iter().flat_map(|&d| number(7, d)).collect(), field(8, name.as_bytes())]));
+        let graph = message(&[
+            constant("W", &[2, 2, 3, 3], &[0.1; 36]), constant("Q", &[2], &[1.0, 2.0]), constant("D", &[2, 1, 1, 1], &[1.0, 2.0]), constant("M", &[16, 2], &[0.5; 32]), shape("T", &[0, 16]),
+            node("Conv", &["x", "W"], "c", &[("pads", &[1, 1, 1, 1]), ("strides", &[2, 2])]),
+            node("BatchNormalization", &["c", "Q", "Q", "Q", "Q"], "b", &[]), node("Relu", &["b"], "r", &[]),
+            node("Conv", &["r", "D"], "d", &[("group", &[2])]), node("MaxPool", &["r"], "p", &[("kernel_shape", &[3, 3]), ("pads", &[1, 1, 1, 1]), ("ceil_mode", &[1])]),
+            node("Concat", &["d", "p"], "j", &[("axis", &[1])]), node("AveragePool", &["j"], "a", &[("kernel_shape", &[2, 2]), ("strides", &[2, 2])]),
+            node("Reshape", &["a", "T"], "f", &[]), node("Gemm", &["f", "M"], "g", &[]), node("Softmax", &["g"], "y", &[("axis", &[1])]),
+            port(11, "x", &[1, 2, 8, 8]), port(12, "y", &[1, 2]),
+        ]);
+        let file = field(7, &graph);
+        let run = |b: &[u8]| -> R<usize> {
+            let n = Net::from_onnx(&crate::onnx::read(b)?)?;
+            let numbers = n.tensors[n.input].1.count();
+            // a damaged size may be large and still be one
+            if n.tensors.iter().map(|t| t.1.count()).sum::<usize>() < 100_000 {
+                n.run(&vec![0.5; numbers]);
+            }
+            Ok(n.layers.len())
+        };
+        assert_eq!(run(&file), Ok(6));
+        let (mut good, mut bad) = (0, 0);
+        let mut b = file.clone();
+        for k in 0..b.len() {
+            for new in [0, 1, 2, 4, 0x12, 0x7F, 0x80, 0xFF, file[k] ^ 1, file[k] ^ 8, file[k].wrapping_add(1), file[k].wrapping_sub(1)] {
+                b[k] = new;
+                *(if run(&b).is_ok() { &mut good } else { &mut bad }) += 1;
+            }
+            b[k] = file[k];
+            // a number of ten bytes in the place of one
+            let long = [&file[..k], &[0xFF; 9], &[1], &file[k + 1..]].concat();
+            let _ = run(&long);
+            let _ = run(&file[..k]);
+        }
+        assert!(good > 100 && bad > 1000, "{good} still a network, {bad} refused");
     }
 }

@@ -152,6 +152,10 @@ impl Folder {
             l.iter().map(|x| x.parse().map_err(|_| format!("meta.json: {name}: {x}"))).collect()
         };
         let (mean, scale) = (numbers("mean")?, numbers("scale")?);
+        let colours = float.tensors[float.input].1.c;
+        if mean.len() != colours || scale.len() != colours || !mean.iter().chain(&scale).all(|x| x.is_finite()) || scale.contains(&0.0) {
+            return Err(format!("meta.json: mean {mean:?} and scale {scale:?} for {colours} values per pixel"));
+        }
         let mut net = float.clone();
         net.take_bytes(&mean, &scale)?;
         // a network without right answers (a detector) has no such file
@@ -162,10 +166,16 @@ impl Folder {
 
     /// Input of picture `k` as the network in the file wants it.
     pub fn input(&self, k: usize) -> R<Vec<f32>> {
-        floats(self.dir.join(format!("inputs/{k:03}.f32")))
+        self.numbers(self.dir.join(format!("inputs/{k:03}.f32")), self.net.input)
     }
     pub fn output(&self, k: usize) -> R<Vec<f32>> {
-        floats(self.dir.join(format!("outputs/{k:03}.f32")))
+        self.numbers(self.dir.join(format!("outputs/{k:03}.f32")), self.net.output)
+    }
+
+    /// The file has as many numbers as the tensor.
+    fn numbers(&self, p: PathBuf, tensor: usize) -> R<Vec<f32>> {
+        let (x, n) = (floats(&p)?, self.net.tensors[tensor].1.count());
+        if x.len() == n { Ok(x) } else { Err(format!("{}: {} numbers instead of {n}", p.display(), x.len())) }
     }
 
     /// Picture `k`: 1 byte per value, colours of a pixel together.
@@ -194,7 +204,7 @@ impl Folder {
         }
         let kept = self.dir.join("calibration");
         let (dir, all) = match std::fs::read_dir(&kept) {
-            Ok(list) => (kept, list.count()),
+            Ok(list) => (kept, list.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "f32")).count()),
             Err(_) => (self.dir.join("inputs"), 4),
         };
         let mut r: Option<Ranges> = None;
@@ -203,7 +213,7 @@ impl Folder {
             let parts: Vec<Ranges> = std::thread::scope(|s| {
                 let all: Vec<_> = some.iter().map(|k| (k, &dir)).map(|(k, dir)| s.spawn(move || -> R<Ranges> {
                     let mut r = Ranges::default();
-                    r.add(&self.net, &self.net.run(&self.unit(&self.to_bytes(&floats(dir.join(format!("{k:03}.f32")))?))));
+                    r.add(&self.net, &self.net.run(&self.unit(&self.to_bytes(&self.numbers(dir.join(format!("{k:03}.f32")), self.net.input)?))));
                     Ok(r)
                 })).collect();
                 all.into_iter().map(|t| t.join().map_err(|_| "measuring the ranges failed".to_string())?).collect::<R<_>>()
