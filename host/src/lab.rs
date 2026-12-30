@@ -15,11 +15,12 @@
 //!
 //! What a run changed stays in memory; registers are set again before each run.
 
+use crate::input::{line, Ahead, Stdin};
 use crate::monitor::{name, Job, Link, Monitor};
 use crate::usb::R;
 use shave_asm::{Code, Insn::*};
 use shave_ctl::*;
-use std::io::{BufRead, Write};
+use std::io::{BufReader, Write};
 
 /// Offset in the slice of the memory the registers point to at the start.
 const SINK: u32 = 0xA000;
@@ -167,8 +168,9 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
     };
     lab.up()?;
     let mut out = std::io::stdout().lock();
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut from = BufReader::new(Stdin);
+    let lines = Ahead::new(move || line(&mut from));
+    while let Some(line) = lines.next(lab.m)?? {
         if let Some(answer) = lab.line(&line)? {
             writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|e| e.to_string())?;
         }

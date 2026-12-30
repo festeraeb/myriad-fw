@@ -149,11 +149,19 @@ impl Picture {
         };
         let left = [0, 1].map(|k| (new[k] - part[k]) / 2);
         let (across, down) = (weights(part[0], first[0], step[0], self.w), weights(part[1], first[1], step[1], self.h));
-        // rows that are needed, made narrow first
-        let (top, end) = (down[0].0, down.iter().map(|(f, w)| f + w.len()).max().unwrap_or(0));
-        let mut narrow = Vec::with_capacity(3 * part[0] * (end - top));
-        for y in top..end {
+        // every row that is needed, made narrow, goes at once into the new rows that show some of it
+        let mut sums = vec![0.0f32; 3 * part[0] * part[1]];
+        let mut narrow = Vec::with_capacity(3 * part[0]);
+        let mut done = 0;
+        for y in down[0].0..self.h {
+            while down.get(done).is_some_and(|(f, w)| f + w.len() <= y) {
+                done += 1;
+            }
+            if done == down.len() {
+                break;
+            }
             let row = &self.rgb[3 * self.w * y..][..3 * self.w];
+            narrow.clear();
             for (f, w) in &across {
                 let mut sum = [0.0f32; 3];
                 for (px, w) in row[3 * f..].chunks_exact(3).zip(w) {
@@ -161,12 +169,15 @@ impl Picture {
                 }
                 narrow.extend(sum);
             }
+            for (k, (f, w)) in down.iter().enumerate().skip(done).take_while(|(_, (f, _))| *f <= y) {
+                sums[3 * part[0] * k..].iter_mut().zip(&narrow).for_each(|(s, x)| *s += w[y - f] * x);
+            }
         }
         let grey = if let Fit::Bars(g) = how { g } else { 0 };
         let mut out = vec![grey; to.c * to.w * to.h];
-        for (y, (f, w)) in down.iter().enumerate() {
+        for y in 0..part[1] {
             for x in 0..part[0] {
-                let px: [f32; 3] = std::array::from_fn(|c| w.iter().enumerate().map(|(k, w)| w * narrow[3 * ((f - top + k) * part[0] + x) + c]).sum());
+                let px: [f32; 3] = std::array::from_fn(|c| sums[3 * (y * part[0] + x) + c]);
                 let at = to.c * ((y + left[1]) * to.w + x + left[0]);
                 if to.c == 1 {
                     out[at] = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]).round() as u8;
@@ -232,5 +243,14 @@ mod tests {
         assert_eq!(b, [255, 0, 0].repeat(4));
         assert_eq!(place.back([0.0, 0.0, 2.0, 2.0]), [2.0, 1.0, 4.0, 3.0]);
         assert_eq!(p.fit(Shape { c: 1, h: 2, w: 2 }, Fit::Crop(0.5)).0, [76; 4]);
+    }
+
+    /// Far apart in both directions: done row by row this needs no more than the picture and what comes out.
+    #[test]
+    fn a_strip_becomes_very_wide() {
+        let p = plain(1, 20_000, |_, y| [(y / 100) as u8; 3]);
+        let (b, _) = p.fit(Shape { c: 1, h: 2, w: 65_536 }, Fit::Stretch);
+        assert_eq!((b.len(), b[0], b[65_535], b[65_536]), (131_072, b[65_535], b[0], b[131_071]));
+        assert!(b[0] > 40 && b[0] < 80 && b[65_536] > 120 && b[65_536] < 160, "{} {}", b[0], b[65_536]);
     }
 }

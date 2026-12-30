@@ -28,6 +28,7 @@ macro_rules! tell {
 
 pub mod board;
 pub mod chip;
+pub mod input;
 pub mod lab;
 pub mod leon;
 pub mod link;

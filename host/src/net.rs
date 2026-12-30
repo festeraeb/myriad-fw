@@ -8,6 +8,7 @@
 //! `exact` compares what every step computes with the model byte by byte, `calibrate=N`.
 
 use crate::board::Board;
+use crate::input::Ahead;
 use crate::monitor::{name, Link, Monitor, Programs};
 use crate::usb::R;
 use shave_ctl::{LEON, OK, SHAVES, SLICES_END};
@@ -74,17 +75,19 @@ pub fn network(file: &str) -> R<Image> {
     Image::from_bytes(&crate::stick::read(file)?).map_err(|e| format!("{file}: {e}"))
 }
 
-/// Pictures from standard input, answers to standard output, until there are no more. A picture has the size the network
-/// wants, 1 byte per value, colours of a pixel together; an answer is all its numbers as 32-bit floats, low byte first, in
-/// the order channel, row, column.
-pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<()> {
+/// Pictures in, answers out, until there are no more. A picture has the size the network wants, 1 byte per value, colours of a
+/// pixel together; an answer is all its numbers as 32-bit floats, low byte first, in the order channel, row, column. Each
+/// answer goes out before the next picture is waited for.
+pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool, mut from: impl Read + Send + 'static, mut to: impl Write) -> R<()> {
     start(m, image, power)?;
-    let (mut from, mut to) = (std::io::stdin().lock(), std::io::BufWriter::new(std::io::stdout().lock()));
     let (mut n, t) = (0, Instant::now());
-    loop {
+    let size = image.input.shape.count();
+    let pictures = Ahead::new(move || {
         let mut picture = vec![];
-        let size = image.input.shape.count();
-        from.by_ref().take(size as u64).read_to_end(&mut picture).map_err(|e| e.to_string())?;
+        from.by_ref().take(size as u64).read_to_end(&mut picture).map(|_| picture).map_err(|e| e.to_string())
+    });
+    loop {
+        let picture = pictures.next(m)??;
         if picture.is_empty() {
             break;
         }
@@ -92,10 +95,10 @@ pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<()> {
             return Err(format!("picture {n} is cut off: {} bytes of {size}", picture.len()));
         }
         let (y, _) = run::run(m, image, &picture)?;
-        y.iter().try_for_each(|v| to.write_all(&v.to_le_bytes())).map_err(|e| e.to_string())?;
+        let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+        to.write_all(&bytes).and_then(|()| to.flush()).map_err(|e| e.to_string())?;
         n += 1;
     }
-    to.flush().map_err(|e| e.to_string())?;
     tell!("{n} pictures in {:.1} s", t.elapsed().as_secs_f64());
     Ok(())
 }

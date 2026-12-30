@@ -20,7 +20,7 @@
 use shave12::monitor::{to_words, AnyLink, Monitor};
 use shave12::stick::{read, Stick};
 use shave12::usb::R;
-use shave12::{chip, lab, leon, link, look, net, say, speed, stages, tell, trial};
+use shave12::{chip, input, lab, leon, link, look, net, say, speed, stages, tell, trial};
 use std::process::ExitCode;
 
 fn write(path: &str, data: &[u8]) -> R<()> {
@@ -84,7 +84,7 @@ fn main() -> ExitCode {
         ["look", stream, payload, ref rest @ ..] => look::Job::new(rest)
             .and_then(|job| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| job.run(m, o.power))),
         ["raw", stream, payload, file, ..] => net::network(file)
-            .and_then(|image| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| net::raw(m, &image, o.power))),
+            .and_then(|image| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| net::raw(m, &image, o.power, input::Stdin, std::io::stdout()))),
         ["socket", path, payload, ..] => {
             say!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));

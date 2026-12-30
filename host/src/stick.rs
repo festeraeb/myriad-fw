@@ -3,6 +3,7 @@
 use crate::monitor::{to_words, AnyLink, Link, Monitor};
 use crate::usb::{self, Usb, OURS, R, ROM, STOCK};
 use crate::{board, leon};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
@@ -11,8 +12,13 @@ pub struct Stick {
     say: fn(String),
 }
 
+/// Longest file that is read: a network with 512 MB of weights and some more.
+const FILE: u64 = 600 << 20;
+
 pub fn read(path: &str) -> R<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    let mut b = vec![];
+    let n = std::fs::File::open(path).and_then(|f| f.take(FILE + 1).read_to_end(&mut b)).map_err(|e| format!("{path}: {e}"))?;
+    if n as u64 > FILE { Err(format!("{path}: longer than the {} MB of anything that belongs here", FILE >> 20)) } else { Ok(b) }
 }
 
 /// `ask` a stick that runs our monitor for a reset until it is `back` in its boot ROM, 15 times in half a minute or a little
@@ -58,7 +64,7 @@ fn firmware(stream: &[u8], payload: &[u8]) -> R<()> {
         return Err("the first file is not a boot stream (usbmon.mvcmd)".into());
     }
     // the longest one that leaves its parameters and its stack alone, in both layouts
-    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > 0x5000 || payload.starts_with(b"MA2x") {
+    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > 0x5000 || payload.starts_with(b"MA2x") || payload.starts_with(b"\x7FELF") {
         return Err("the second file is not a LEON program (leon.bin)".into());
     }
     Ok(())
@@ -173,7 +179,7 @@ mod tests {
     fn mixed_up_files_are_noticed() {
         let (stream, program) = (b"MA2x\xA8 and so on".as_slice(), [1u8; 64].as_slice());
         assert!(firmware(stream, program).is_ok());
-        for (a, b) in [(program, stream), (stream, stream), (program, program), (stream, &[]), (stream, &program[..63]), (&[], program), (stream, &[0; 0x5004])] {
+        for (a, b) in [(program, stream), (stream, stream), (program, program), (stream, &[]), (stream, &program[..63]), (&[], program), (stream, &[0; 0x5004]), (stream, b"\x7FELF\x01\x01\x01\x00")] {
             assert!(firmware(a, b).is_err());
         }
     }

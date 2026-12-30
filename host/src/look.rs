@@ -12,6 +12,7 @@
 //! instead: what its cycles are at 600 MHz, without transfers. The box is left, top, right, bottom in pixels of the picture
 //! and is missing when the network names whole pictures. save=FOLDER keeps every picture with its boxes drawn.
 
+use crate::input::{Ahead, Stdin};
 use crate::monitor::{Link, Monitor};
 use crate::net;
 use crate::usb::R;
@@ -22,8 +23,7 @@ use shave_nn::run;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// A network with everything needed between a picture and names.
 pub struct Eye {
@@ -135,7 +135,7 @@ impl Job {
         net::start(m, &self.eye.image, power)?;
         let mut all = Sum { pictures: 0, ms: 0.0, names: vec![0; self.eye.reader.classes.len()] };
         if self.files.is_empty() {
-            self.stream(m, None, std::io::stdin(), &mut all)?;
+            self.stream(m, None, Stdin, &mut all)?;
         }
         for f in &self.files {
             let mut c = Command::new("ffmpeg");
@@ -143,7 +143,7 @@ impl Job {
             if let Some(fps) = &self.fps {
                 c.args(["-vf", fps]);
             }
-            let mut c = c.args(["-f", "image2pipe", "-c:v", "ppm", "-"]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+            let mut c = c.args(["-f", "image2pipe", "-pix_fmt", "rgb24", "-c:v", "ppm", "-"]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
             let r = self.stream(m, Some(f), BufReader::new(c.stdout.take().ok_or("ffmpeg gives no pictures")?), &mut all);
             // on an error above ffmpeg may still be writing
             if r.is_err() {
@@ -162,10 +162,9 @@ impl Job {
     }
 
     fn stream<L: Link>(&self, m: &mut Monitor<L>, file: Option<&str>, mut from: impl Read + Send + 'static, all: &mut Sum) -> R<()> {
-        let (give, pictures) = mpsc::sync_channel(0);
-        std::thread::spawn(move || while give.send(Picture::read(&mut from)).is_ok() {});
+        let pictures = Ahead::new(move || Picture::read(&mut from));
         let mut n = 0;
-        while let Some(p) = next(m, &pictures)? {
+        while let Some(p) = pictures.next(m)?? {
             let (found, ms) = self.eye.see(m, &p)?;
             let (name, clock) = (file.map(|f| format!("\"file\":{},", json(f))).unwrap_or_default(), if m.link.model() { "model_ms" } else { "ms" });
             say!("{{{name}\"picture\":{n},\"{clock}\":{ms:.2},\"found\":{}}}", self.eye.list(&found));
@@ -185,17 +184,6 @@ impl Job {
             (n, all.pictures, all.ms) = (n + 1, all.pictures + 1, all.ms + ms);
         }
         if n == 0 { Err("no picture".into()) } else { Ok(()) }
-    }
-}
-
-/// The next picture, however long it takes: a stick that hears nothing for some seconds resets itself.
-fn next<L: Link>(m: &mut Monitor<L>, pictures: &mpsc::Receiver<R<Option<Picture>>>) -> R<Option<Picture>> {
-    loop {
-        match pictures.recv_timeout(Duration::from_secs(2)) {
-            Ok(p) => return p,
-            Err(mpsc::RecvTimeoutError::Timeout) => m.echo()?,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("reading the pictures broke off".into()),
-        }
     }
 }
 
