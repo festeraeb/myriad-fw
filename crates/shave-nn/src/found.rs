@@ -133,7 +133,7 @@ mod tests {
     fn image(notes: &[(&str, &str)], c: usize, h: usize, w: usize) -> Image {
         let port = |c, h, w| Port { view: View { at: 0, pixel: 0, row: 0, bytes: false }, shape: Shape { c, h, w }, factor: 1.0, memory: (0, 0) };
         let notes = notes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Image { parts: vec![], input: port(3, 32, 64), output: port(c, h, w), code: [0; 12], start: 0, next: 0, stop: 0, flags: 0, list: 0, steps: vec![], notes }
+        Image { parts: vec![], input: port(3, 32, 64), output: port(c, h, w), code: [0; 12], start: 0, next: 0, stop: 0, flags: 0, list: 0, end: 0, steps: vec![], notes }
     }
 
     #[test]

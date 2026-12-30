@@ -251,7 +251,7 @@ mod tests {
             stop: 32,
             flags: CMX + 0x400,
             list: CMX + 0x500,
-            end: CMX + 0x1000,
+            end: CMX + 0x18_0000,
             steps: vec![Stop { name: "all of it".into(), work: 5 << 33, made: None }],
             notes: vec![("class".into(), "a cat, or \"two\"".into())],
         }
@@ -269,7 +269,6 @@ mod tests {
             assert!(Image::from_bytes(&b).is_err(), "bit {k}");
             b[k / 8] ^= 1 << (k % 8);
         }
-        assert_eq!(i.end(), CMX + 0x380);
         // cut off anywhere: refused
         for n in 0..b.len() {
             assert!(Image::from_bytes(&b[..n]).is_err(), "{n} of {} bytes", b.len());
@@ -285,7 +284,7 @@ mod tests {
                 b[end..].copy_from_slice(&sum);
                 if let Ok(i) = Image::from_bytes(&b) {
                     i.check(END).unwrap();
-                    assert!(i.end() <= END);
+                    assert!(i.end <= END);
                     // what the host does with the two tensors
                     i.input.picture(&vec![0; i.input.shape.count()]).ok();
                     i.output.values(&vec![0; i.output.span()]);
@@ -293,6 +292,8 @@ mod tests {
             }
             b[4 * k..4 * k + 4].copy_from_slice(&old);
         }
-        assert!(i.check(CMX + 0x37F).is_err(), "the output does not fit below this end");
+        assert!(i.check(i.end).is_ok() && i.check(i.end - 1).is_err());
+        // the last program begins at 0x160000 and its stop 32 bytes behind: an end below that is a lie
+        assert!(Image { end: CMX + 0x16_0030, ..small() }.check(END).is_ok() && Image { end: CMX + 0x16_002F, ..small() }.check(END).is_err());
     }
 }
