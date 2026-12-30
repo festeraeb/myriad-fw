@@ -31,9 +31,22 @@ fn in_rom(say: fn(String)) -> R<std::path::PathBuf> {
     usb::find(ROM).pop().ok_or("no Movidius stick on this machine".into())
 }
 
+/// A mix-up of files has to show before anything goes to the stick: the boot ROM and the LEON run whatever they are given.
+fn firmware(stream: &[u8], payload: &[u8]) -> R<()> {
+    if !stream.starts_with(b"MA2x") {
+        return Err("the first file is not a boot stream (usbmon.mvcmd)".into());
+    }
+    // the longest one that leaves its parameters and its stack alone, in both layouts
+    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > 0x5000 || payload.starts_with(b"MA2x") {
+        return Err("the second file is not a LEON program (leon.bin)".into());
+    }
+    Ok(())
+}
+
 impl Stick {
     /// `stream` is the monitor as a boot stream, `payload` the LEON program. Progress goes to `say`.
     pub fn boot(stream: &[u8], payload: &[u8], say: fn(String)) -> R<Stick> {
+        firmware(stream, payload)?;
         let rom = in_rom(say)?;
         say(format!("stick in its boot ROM: {}", rom.display()));
         Usb::open(&rom)?.send(stream)?;
@@ -95,5 +108,19 @@ impl Drop for Stick {
             Ok(p) => format!("chip reset, the stick is back in its boot ROM: {}", p.display()),
             Err(e) => format!("AFTER THE RESET: {e}. Unplug the stick and plug it in again."),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_up_files_are_noticed() {
+        let (stream, program) = (b"MA2x\xA8 and so on".as_slice(), [1u8; 64].as_slice());
+        assert!(firmware(stream, program).is_ok());
+        for (a, b) in [(program, stream), (stream, stream), (program, program), (stream, &[]), (stream, &program[..63]), (&[], program), (stream, &[0; 0x5004])] {
+            assert!(firmware(a, b).is_err());
+        }
     }
 }
