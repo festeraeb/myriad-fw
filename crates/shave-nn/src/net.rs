@@ -29,7 +29,7 @@ pub struct Window {
 }
 
 impl Window {
-    fn over(&self, s: Shape, c: usize) -> R<Shape> {
+    pub(crate) fn over(&self, s: Shape, c: usize) -> R<Shape> {
         let size = |n: usize, k: usize, st: usize, a: usize, b: usize| {
             (n + a + b).checked_sub(k).map(|x| x / st + 1).ok_or(format!("window {k} is larger than its input {n}"))
         };

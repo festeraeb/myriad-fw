@@ -29,11 +29,13 @@ pub struct Options {
     pub strips: Vec<(String, String, usize)>,
     /// Tensors kept with 1 byte per value (names).
     pub bytes: Vec<String>,
+    /// Use only so many bytes of memory for tensors: tests small networks in strips.
+    pub(crate) room: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { small: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![] }
+        Options { small: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![], room: u32::MAX }
     }
 }
 
@@ -275,37 +277,51 @@ pub(crate) fn shapes(net: &Net, stores: &mut [Store], steps: &[Step]) -> R<()> {
             *b = (*b).max(x);
         }
     }
-    // a picture of up to 4 colours takes 4 bytes per pixel, if all windows begin at multiples of 8 bytes; otherwise 8
+    // a picture of up to 4 colours takes 4 bytes per pixel, if all windows begin at multiples of 8 bytes; otherwise 8. For windows
+    // that begin at odd columns the picture itself lies 4 bytes aside.
     let c = stores[0].shape.c;
-    let even = steps.iter().filter(|s| s.src == 0).all(|s| s.win.sw % 2 == 0 && s.win.left % 2 == 0);
+    let windows = || steps.iter().filter(|s| s.src == 0).map(|s| s.win);
+    let odd = windows().any(|w| w.left % 2 != 0);
+    let small = c <= 4 && windows().all(|w| w.sw % 2 == 0 && (w.left % 2 != 0) == odd);
+    if small && (stores[0].border[1] % 2 != 0) != odd {
+        stores[0].border[1] += 1;
+    }
     stores[0].bytes = true;
     for (k, t) in stores.iter_mut().enumerate() {
-        let values = if k == 0 && c <= 4 && even { 4 } else { t.shape.c.next_multiple_of(8) };
+        let values = if k == 0 && small { 4 } else { t.shape.c.next_multiple_of(8) };
         let pixel = (values * if t.bytes { 1 } else { 2 }) as u32;
         let [above, left, below, right] = t.border.map(|b| b as u32);
         let row = ((t.shape.w as u32 + left.max(right)) * pixel).next_multiple_of(8);
         t.view = View { at: 0, pixel, row, bytes: t.bytes };
-        t.inner = (above * row + left * pixel).next_multiple_of(16);
-        // a vector may reach a little behind the last pixel of a picture
-        t.size = (t.inner + (t.shape.h as u32 - 1 + below) * row + (t.shape.w as u32 + right) * pixel + 8).next_multiple_of(16);
+        t.inner = above * row + left * pixel;
+        if k > 0 || !small {
+            t.inner = t.inner.next_multiple_of(16);
+        }
+        // the last row has room for both sides like the others (`border` writes them together), and a vector may reach a little
+        // behind the last pixel of a picture
+        t.size = (t.inner + (t.shape.h as u32 - 1 + below) * row + (t.shape.w as u32 + left.max(right)) * pixel + 8).next_multiple_of(16);
     }
-    if steps.iter().any(|s| stores[s.src].border != [0; 4] && matches!(net.layers[s.layer].op, Op::MaxPool(_)) && !never_negative(net, s.layer)) {
+    if steps.iter().any(|s| stores[s.src].border != [0; 4] && matches!(net.layers[s.layer].op, Op::MaxPool(_)) && !never_negative(net, net.layers[s.layer].inputs[0])) {
         return Err("a max pool over a border needs an input without negative values".into());
     }
     Ok(())
 }
 
-fn never_negative(net: &Net, layer: usize) -> bool {
-    let input = net.layers[layer].inputs[0];
-    input == net.input || net.layers.iter().filter(|l| l.output == input).all(|l| match &l.op {
+/// Whether a tensor holds only numbers from 0 on.
+pub(crate) fn never_negative(net: &Net, tensor: usize) -> bool {
+    tensor == net.input || net.layers.iter().filter(|l| l.output == tensor).all(|l| match &l.op {
         Op::Conv { lo, .. } => *lo >= 0.0,
-        Op::Concat => false,
-        _ => false,
+        _ => l.inputs.iter().all(|&t| never_negative(net, t)),
     })
 }
 
+/// The store that found no place.
+pub(crate) struct NoRoom {
+    pub why: String,
+}
+
 /// Addresses for the stores: large ones first, each in the first place that is free while it is needed.
-pub(crate) fn place(stores: &mut [Store], rooms: &[(u32, u32)]) -> R<()> {
+pub(crate) fn place(stores: &mut [Store], rooms: &[(u32, u32)]) -> Result<(), NoRoom> {
     let mut order: Vec<usize> = (0..stores.len()).filter(|&k| stores[k].life.0 != usize::MAX).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(stores[k].size), k));
     let mut done: Vec<usize> = vec![];
@@ -330,7 +346,8 @@ pub(crate) fn place(stores: &mut [Store], rooms: &[(u32, u32)]) -> R<()> {
         let at = found.ok_or_else(|| {
             let others: Vec<String> = done.iter().map(|&d| &stores[d]).filter(|d| d.life.0 <= life.1 && life.0 <= d.life.1)
                 .map(|d| format!("{} {:#x} {} bytes", d.name, d.begin(), d.size)).collect();
-            format!("no room for {} ({size} bytes, steps {} to {}) in {rooms:x?} beside {}", stores[k].name, life.0, life.1, others.join(", "))
+            let why = format!("no room for {} ({size} bytes, steps {} to {}) in {rooms:x?} beside {}", stores[k].name, life.0, life.1, others.join(", "));
+            NoRoom { why }
         })?;
         stores[k].view.at = at + stores[k].inner;
         done.push(k);
@@ -369,8 +386,11 @@ pub(crate) fn arrange(net: &Net, ranges: &Ranges, o: &Options) -> R<(Vec<Store>,
     let (mut stores, mut steps) = lower(net)?;
     let layer = |name: &str| net.layers.iter().position(|l| l.name == name).ok_or(format!("no layer {name}"));
     for name in &o.bytes {
-        let t = stores.iter_mut().find(|t| t.name == *name).ok_or(format!("no tensor {name}"))?;
-        t.bytes = true;
+        let k = stores.iter().position(|t| t.name == *name).ok_or(format!("no tensor {name}"))?;
+        if net.tensors.iter().position(|t| t.0 == *name).is_none_or(|t| !never_negative(net, t)) {
+            return Err(format!("{name} may hold numbers below zero, bytes cannot"));
+        }
+        stores[k].bytes = true;
     }
     let largest: Vec<f32> = stores.iter().map(|s| net.tensors.iter().position(|t| t.0 == s.name).map_or(0.0, |k| ranges.tensors[k])).collect();
     scale(net, &mut stores, &steps, ranges, &largest);
@@ -405,7 +425,7 @@ pub(crate) struct Layout {
     code: Arc<Code>,
     flags: u32,
     tables: Room,
-    list: u32,
+    list: Room,
     placed: HashMap<usize, Vec<u32>>,
     /// Memory for tensors.
     pub rooms: Vec<(u32, u32)>,
@@ -429,7 +449,8 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
     // stores read and written since the SHAVEs last waited for each other
     let mut open: Vec<(usize, bool)> = vec![];
     for (k, s) in steps.iter().enumerate() {
-        let hit = open.iter().any(|&(t, written)| {
+        // without addresses: as many waits as there can be
+        let hit = !last || open.iter().any(|&(t, written)| {
             (written && t == s.src) || (!written && t == s.dst) || (t != s.dst && stores[t].overlaps(&stores[s.dst]))
         });
         if (hit || o.timing) && !open.is_empty() {
@@ -497,6 +518,20 @@ pub(crate) fn work(net: &Net, s: &Step) -> u64 {
     }
 }
 
+/// Cycles of a step on 12 SHAVEs, from the lengths of the loops in the kernels.
+pub(crate) fn cycles(net: &Net, s: &Step) -> u64 {
+    let pixels = s.out.h * s.out.w;
+    let c = s.out.c.div_ceil(8);
+    let n = match &net.layers[s.layer].op {
+        Op::Conv { depthwise: false, weights, bias, .. } => 92 * (weights.len() / bias.len()).div_ceil(16) * c * pixels.div_ceil(4),
+        Op::Conv { .. } => 17 * c * pixels,
+        Op::MaxPool(_) => 14 * c * pixels,
+        Op::AvgPool(w) => 8 * c * w.kh * w.kw * pixels,
+        _ => 0,
+    };
+    n as u64 / SHAVES as u64
+}
+
 /// Room for programs, tables, work list and weights, and what is left for tensors: the programs at both ends of the
 /// slices ([`Code`]), tables and list in slice 0, then the weights, and the tensors above them.
 pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Store], steps: &[Step]) -> R<Layout> {
@@ -517,8 +552,13 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
     let flags = tables.take(4 * SHAVES, 16, "flags")?;
     let mut behind = tables;
     behind.take((w.tables.from - row.from) as usize, 16, "the tables")?;
-    let list = behind.take(w.records.len(), 16, "the work list")?;
+    tables.to = behind.from;
     first.0 = behind.from.next_multiple_of(16);
+    // the work list behind the tables, or in the next piece that has room for it
+    let bytes = w.records.len() as u32;
+    let at = free.iter_mut().find(|f| f.0 + bytes <= f.1).ok_or_else(|| format!("no room for the work list: {bytes} bytes"))?;
+    let list = Room { from: at.0, to: at.0 + bytes };
+    at.0 = list.to.next_multiple_of(16);
 
     // weights in as few slices as they can be packed into, and those as full as they get
     let mut slices: Vec<(u32, u32)> = vec![];
@@ -560,6 +600,12 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
         _ => {}
     }
     rooms.extend(left.into_iter().filter(|l| l.1 > l.0));
+    let mut most = o.room;
+    for r in &mut rooms {
+        r.1 = r.1.min(r.0.saturating_add(most));
+        most -= r.1 - r.0;
+    }
+    rooms.retain(|r| r.1 > r.0);
     let mut note: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
     note.push(format!("code 12 x {}, work list {}, weights {all} up to {end:#x}", code.size, w.records.len()));
     Ok(Layout { code, flags, tables, list, placed: w.placed, rooms, note: note.join(", ") })
@@ -573,18 +619,18 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     } else {
         let (mut stores, steps) = arrange(net, ranges, o)?;
         let l = layout(net, o, &programs, &stores, &steps)?;
-        place(&mut stores, &l.rooms).map_err(|e| format!("{e}; besides: {}", l.note))?;
+        place(&mut stores, &l.rooms).map_err(|e| format!("{}; besides: {}", e.why, l.note))?;
         (o.clone(), stores, steps, l)
     };
     let output = steps.last().map(|s| s.dst).ok_or("the network computes nothing")?;
     let mut w = Writer::new(Some(&l.code), l.tables);
     w.placed = l.placed;
     let stops = pass(net, &o, &stores, &steps, &mut w, l.flags, true)?;
-    if w.tables.from > l.list {
-        return Err("the tables grew while they were written".into());
-    }
     w.parts.extend(l.code.copies()?);
-    w.parts.push((l.list, std::mem::take(&mut w.records)));
+    if w.records.len() as u32 > l.list.to - l.list.from {
+        return Err("the work list grew while it was written".into());
+    }
+    w.parts.push((l.list.from, std::mem::take(&mut w.records)));
     let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
     let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
     notes.extend(o.strips.iter().map(|(a, b, n)| ("strips".into(), format!("{a} to {b}: {n}"))));
@@ -598,8 +644,157 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
         next: l.code.label("next")?,
         stop: l.code.label("stop")?,
         flags: l.flags,
-        list: l.list,
+        list: l.list.from,
         steps: stops,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Layer;
+    use crate::plan::tests::Random;
+    use crate::run::{load, run};
+    use shave_asm::sim::Machine;
+
+    fn add(net: &mut Net, op: Op, inputs: &[usize], c: usize) -> usize {
+        let s = net.tensors[inputs[0]].1;
+        let out = match &op {
+            Op::Conv { win, .. } | Op::MaxPool(win) | Op::AvgPool(win) => win.over(s, c).unwrap(),
+            Op::Concat => Shape { c, ..s },
+        };
+        let k = net.layers.len();
+        net.tensors.push((format!("tensor {k}"), out));
+        net.output = net.tensors.len() - 1;
+        net.layers.push(Layer { name: format!("layer{k}"), op, inputs: inputs.to_vec(), output: net.output });
+        net.output
+    }
+
+    fn conv(r: &mut Random, s: Shape, outs: usize, win: Window, depthwise: bool, relu: bool) -> Op {
+        let ins = if depthwise { 1 } else { s.c };
+        let n = ins * win.kh * win.kw;
+        let weights = (0..outs * n).map(|_| r.float() * 1.7 / (n as f32).sqrt()).collect();
+        let bias = (0..outs).map(|_| r.float() * 0.2).collect();
+        Op::Conv { win, depthwise, weights, bias, lo: if relu { 0.0 } else { f32::NEG_INFINITY }, hi: f32::INFINITY }
+    }
+
+    /// Up to 8 layers of all kinds behind a small picture, with windows, steps and borders at random.
+    fn network(r: &mut Random) -> Net {
+        let mut net = Net::default();
+        net.tensors.push(("picture".into(), Shape { c: [1, 3, 4, 8][r.pick(0, 3)], h: r.pick(12, 48), w: r.pick(12, 48) }));
+        let mut t = 0;
+        // values below zero may not go into a pool with a border
+        let mut positive = true;
+        for _ in 0..r.pick(2, 8) {
+            let s = net.tensors[t].1;
+            let side = |r: &mut Random, n: usize, k: usize| if n < 6 { (1, k / 2) } else { (r.pick(1, 2), r.pick(0, k - 1)) };
+            let (kh, kw) = [(1, 1), (3, 3), (3, 3), (1, 3), (2, 2)][r.pick(0, 4)];
+            let ((sh, top), (sw, left)) = (side(r, s.h, kh), side(r, s.w, kw));
+            let win = Window { kh, kw, sh, sw, pad: [top, left, r.pick(top, kh - 1), r.pick(left, kw - 1)] };
+            let one = Window { kh: 1, kw: 1, sh: 1, sw: 1, pad: [0; 4] };
+            let relu = r.pick(0, 3) > 0;
+            t = match r.pick(0, 7) {
+                0 | 1 if t != 0 => {
+                    let op = conv(r, s, s.c, win, true, relu);
+                    positive = relu;
+                    add(&mut net, op, &[t], s.c)
+                }
+                2 if t != 0 && (positive || win.pad == [0; 4]) => add(&mut net, Op::MaxPool(win), &[t], s.c),
+                3 | 4 if t != 0 => {
+                    let (a, b) = (8 * r.pick(1, 3), 8 * r.pick(1, 3));
+                    let three = Window { kh: 3, kw: 3, pad: [1; 4], ..one };
+                    let (x, y) = (conv(r, s, a, one, false, relu), conv(r, s, b, three, false, relu));
+                    positive = relu;
+                    let (x, y) = (add(&mut net, x, &[t], a), add(&mut net, y, &[t], b));
+                    add(&mut net, Op::Concat, &[x, y], a + b)
+                }
+                _ => {
+                    let outs = 8 * r.pick(1, 4);
+                    let op = conv(r, s, outs, win, false, relu);
+                    positive = relu;
+                    add(&mut net, op, &[t], outs)
+                }
+            };
+        }
+        let outs = r.pick(1, 13);
+        let op = conv(r, net.tensors[t].1, outs, Window { kh: 1, kw: 1, sh: 1, sw: 1, pad: [0; 4] }, false, false);
+        add(&mut net, op, &[t], outs);
+        net
+    }
+
+    /// Networks nobody thought of. Without strips the model of the chip gives what 32-bit floats give, with strips the same to
+    /// the last bit; also for a second picture, so nothing that stays in the memory is destroyed. NETWORKS=FROM,TO tries others.
+    #[test]
+    fn random_networks() {
+        let one = |seed: u64| -> (usize, usize, f32) {
+            let mut r = Random(seed * 0x9E37_79B9 + 1);
+            let net = network(&mut r);
+            let pictures: Vec<Vec<u8>> = (0..2).map(|_| (0..net.tensors[0].1.count()).map(|_| r.next() as u8).collect()).collect();
+            // colours of a pixel together: for the stick; one plane after the other: for the floats
+            let s = net.tensors[0].1;
+            let planes = |p: &[u8]| -> Vec<f32> { (0..s.count()).map(|n| p[n % (s.h * s.w) * s.c + n / (s.h * s.w)] as f32 / 255.0).collect() };
+            let mut ranges = Ranges::default();
+            let want: Vec<Vec<f32>> = pictures.iter().map(|p| {
+                let all = net.run(&planes(p));
+                ranges.add(&net, &all);
+                all[net.output].clone()
+            }).collect();
+            let answers = |o: &Options, order: [usize; 2]| -> R<(Vec<(String, String)>, [Vec<f32>; 2])> {
+                let image = compile(&net, &ranges, o)?;
+                let mut m = Machine::new(SHAVES);
+                load(&mut m, &image)?;
+                let mut y = [vec![], vec![]];
+                for k in order {
+                    y[k] = run(&mut m, &image, &pictures[k])?.0;
+                }
+                Ok((image.notes.into_iter().filter(|n| n.0 == "strips" || n.0 == "bytes").collect(), y))
+            };
+            let whole = Options { small: false, ..Options::default() };
+            // one strip is the whole layer, and the compiler chooses nothing else
+            let (_, y) = answers(&Options { strips: vec![("layer0".into(), "layer0".into(), 1)], ..whole.clone() }, [0, 1]).unwrap_or_else(|e| panic!("network {seed}: {e}"));
+            let mut far = 0f32;
+            for (y, want) in y.iter().zip(&want) {
+                let top = want.iter().fold(0.1f32, |m, x| m.max(x.abs()));
+                far = y.iter().zip(want).fold(far, |m, (a, b)| m.max((a - b).abs() / top));
+            }
+            assert!(far < 0.02, "network {seed}: {far}\n{:?}", net.layers.iter().map(|l| (&l.name, &l.inputs, net.tensors[l.output].1)).collect::<Vec<_>>());
+            // less and less memory, until nothing helps any more
+            let largest = net.tensors.iter().map(|t| 2 * t.1.count() as u32).max().unwrap_or(0) + 4096;
+            let (mut tried, mut strips) = (0, 0);
+            for part in [16, 12, 9, 7, 5, 4] {
+                let o = Options { room: largest / 8 * part, ..whole.clone() };
+                let Ok((n, z)) = answers(&o, [1, 0]) else { continue };
+                tried += 1;
+                strips += n.iter().filter(|n| n.0 == "strips").count();
+                let numbers = || y.iter().flatten().zip(z.iter().flatten());
+                let off = numbers().fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / want.iter().flatten().fold(0.1f32, |m, x| m.max(x.abs()));
+                // tensors of 1 byte per value are less exact
+                if off > if n.iter().any(|n| n.0 == "bytes") { 0.02 } else { 0.0 } {
+                    let layers: Vec<_> = net.layers.iter().map(|l| (&l.name, match &l.op { Op::Conv { win, depthwise, .. } => format!("conv {depthwise} {win:?}"), Op::MaxPool(w) => format!("pool {w:?}"), _ => "join".into() }, &l.inputs, net.tensors[l.output].1)).collect();
+                    panic!("network {seed} with {} bytes of memory: {n:?} change {} of {} numbers by up to {off}\npicture {:?}\n{layers:#?}", o.room, numbers().filter(|n| n.0 != n.1).count(), numbers().count(), net.tensors[0].1);
+                }
+            }
+            (tried, strips, far)
+        };
+        let numbers = std::env::var("NETWORKS").unwrap_or("0,60".into());
+        let (from, to) = numbers.split_once(',').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
+        let next = std::sync::atomic::AtomicU64::new(from);
+        let all: Vec<_> = std::thread::scope(|s| {
+            let started: Vec<_> = (0..12).map(|_| s.spawn(|| {
+                let mut done = vec![];
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= to {
+                        return done;
+                    }
+                    done.push(one(k));
+                }
+            })).collect();
+            started.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let strips: usize = all.iter().map(|a| a.1).sum();
+        println!("{} networks, {} times with little memory, {strips} groups of strips, largest difference {:.4}", all.len(), all.iter().map(|a| a.0).sum::<usize>(), all.iter().fold(0.0f32, |m, a| m.max(a.2)));
+        assert!(strips > all.len());
+    }
 }

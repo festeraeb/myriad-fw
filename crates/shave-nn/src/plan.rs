@@ -449,7 +449,7 @@ pub fn join(mut parts: Vec<(u32, Vec<u8>)>) -> R<Vec<(u32, Vec<u8>)>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::kernels::Programs;
     use shave_asm::sim::Machine;
@@ -466,6 +466,9 @@ mod tests {
         /// Between -1 and 1.
         pub fn float(&mut self) -> f32 {
             (self.next() % 20001) as f32 / 10000.0 - 1.0
+        }
+        pub fn pick(&mut self, from: usize, to: usize) -> usize {
+            from + (self.next() >> 8) as usize % (to - from + 1)
         }
     }
 

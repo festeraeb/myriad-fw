@@ -2,11 +2,12 @@
 //! again; what lies between them needs room for one strip only. Neighbouring strips overlap by the rows the windows need,
 //! and that work is done twice. [`choose`] looks for the strips with the least of it.
 
-use crate::compile::{arrange, layout, lives, place, shapes, work, Layout, Options, Ranges, Step, Store};
+use crate::compile::{arrange, cycles, layout, lives, never_negative, place, shapes, Layout, NoRoom, Options, Ranges, Step, Store};
 use crate::kernels::Programs;
 use crate::net::{Net, Op};
 use crate::plan::R;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Rows of the input that rows `r` of the output need.
 fn rows_needed(s: &Step, r: (i64, i64), height: usize) -> (i64, i64) {
@@ -20,8 +21,8 @@ pub(crate) fn cut(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: u
     let last = steps[b].dst;
     let height = stores[last].shape.h;
     let inside = |s: usize| s != last && steps[a..=b].iter().any(|x| x.dst == s);
-    if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src)) {
-        return Err("a tensor inside the strips is read behind them".into());
+    if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src) || k < a && inside(x.dst)) {
+        return Err("a tensor inside the strips is read behind them, or a part of it was computed before them".into());
     }
     let mut new = vec![];
     for k in 0..n {
@@ -57,60 +58,116 @@ pub(crate) fn cut(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: u
     Ok(())
 }
 
-/// Work a record costs besides its multiply-adds (starting 12 SHAVEs, waiting for the last), in multiply-adds.
-const PER_STEP: u64 = 50_000;
+/// Cycles a step costs besides its loops: 12 SHAVEs start and wait for the last.
+const PER_STEP: u64 = 600;
 /// Most strips tried for a group.
 const MOST: usize = 48;
 
-/// Memory for tensors: all of it, and its longest piece.
-#[derive(Clone, Copy)]
+/// Memory for tensors: its pieces, all of it, and the longest piece.
 struct Space {
+    rooms: Vec<(u32, u32)>,
     all: u64,
     piece: u64,
 }
 
-/// Bytes of all tensors that must be there at every step; more than there can be where one of them is longer than any piece
-/// of the memory.
-fn need(stores: &[Store], steps: &[Step], piece: u64) -> Vec<u64> {
-    (0..steps.len()).map(|k| {
-        let there = || stores.iter().filter(|s| s.life.0 <= k && k <= s.life.1 && s.life.0 != usize::MAX).map(|s| s.size as u64);
-        if there().any(|n| n > piece) { u64::MAX } else { there().sum() }
-    }).collect()
+impl Space {
+    /// `rooms` without their first `less` bytes.
+    fn new(rooms: &[(u32, u32)], less: u64) -> Space {
+        let mut rooms = rooms.to_vec();
+        let mut less = less as u32;
+        for r in &mut rooms {
+            let n = less.min(r.1 - r.0);
+            r.0 += n;
+            less -= n;
+        }
+        rooms.retain(|r| r.1 > r.0);
+        let sizes = || rooms.iter().map(|r| (r.1 - r.0) as u64);
+        Space { all: sizes().sum(), piece: sizes().max().unwrap_or(0), rooms }
+    }
+
+    /// Whether everything that is there during `steps` finds a place.
+    fn holds(&self, mut stores: Vec<Store>, steps: Range<usize>) -> Result<(), NoRoom> {
+        stores.retain(|s| s.life.0 != usize::MAX && s.life.0 < steps.end && s.life.1 >= steps.start);
+        for k in steps {
+            let there = || stores.iter().filter(|s| s.life.0 <= k && k <= s.life.1).map(|s| s.size as u64);
+            if there().any(|n| n > self.piece) || there().sum::<u64>() > self.all {
+                let (n, all, piece) = (there().sum::<u64>(), self.all, self.piece);
+                return Err(NoRoom { why: format!("{n} bytes of tensors, {all} bytes of memory, {piece} of them in one piece") });
+            }
+        }
+        place(&mut stores, &self.rooms)
+    }
 }
 
 fn cost(net: &Net, steps: &[Step]) -> u64 {
-    steps.iter().map(|s| work(net, s) + PER_STEP).sum()
+    steps.iter().map(|s| cycles(net, s) + PER_STEP).sum()
 }
 
-/// The cheapest strips that cover steps `a..=b` and need no more than `room`: first and last step, number, cost.
-fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), room: Space) -> Option<(usize, usize, usize, u64)> {
-    let mut found: Option<(usize, usize, usize, u64)> = None;
-    for from in (0..=a).rev() {
-        for to in b..steps.len() {
-            let height = steps[to].out.h;
-            for n in 2..=height.min(MOST) {
-                let (mut t, mut s) = (stores.to_vec(), steps.to_vec());
-                if cut(&mut t, &mut s, from, to, n).is_err() {
-                    break;
+/// Steps computed together: first and last, and the number of strips; with 1 it is one step over a whole tensor.
+type Group = (usize, usize, usize);
+
+/// Cycles of the steps `from..=to` in `n` strips, if they fit into `space` by themselves.
+fn try_group(net: &Net, stores: &[Store], steps: &[Step], (from, to, n): Group, space: &Space) -> R<u64> {
+    let (mut t, mut s) = (stores.to_vec(), steps.to_vec());
+    if n > 1 {
+        cut(&mut t, &mut s, from, to, n)?;
+        // strips need other borders than the whole tensors
+        t.iter_mut().for_each(|t| t.border = [0; 4]);
+        shapes(net, &mut t, &s)?;
+        lives(&mut t, &s);
+    }
+    let all = from..from + n * (to - from + 1);
+    let c = cost(net, &s[all.clone()]);
+    space.holds(t, all).map(|_| c).map_err(|e| e.why)
+}
+
+/// The groups that cover all steps for the least cycles, where each fits into `space` by itself.
+fn groups(net: &Net, stores: &[Store], steps: &[Step], space: &Space) -> R<Vec<Group>> {
+    // for the first k steps: cycles, and the group they end with
+    let mut best: Vec<Option<(u64, Group)>> = vec![None; steps.len() + 1];
+    best[0] = Some((0, (0, 0, 0)));
+    let mut why = String::new();
+    for from in 0..steps.len() {
+        let Some((before, _)) = best[from] else { continue };
+        for to in from..steps.len() {
+            let mut found = None;
+            let one = if from == to { try_group(net, stores, steps, (from, to, 1), space) } else { Err(String::new()) };
+            if let Ok(c) = one {
+                found = Some((before + c, (from, to, 1)));
+            } else {
+                // the more strips, the less memory, and the more is computed twice
+                let (mut low, mut high) = (1, steps[to].out.h.min(MOST));
+                if high > 1 {
+                    match try_group(net, stores, steps, (from, to, high), space) {
+                        Ok(c) => found = Some((before + c, (from, to, high))),
+                        Err(e) => {
+                            why = format!("{} to {}: {e}", net.layers[steps[from].layer].name, net.layers[steps[to].layer].name);
+                            continue;
+                        }
+                    }
                 }
-                let c = cost(net, &s);
-                // more strips only cost more
-                if found.is_some_and(|f| f.3 <= c) {
-                    break;
+                while high > low + 1 {
+                    let n = (low + high) / 2;
+                    match try_group(net, stores, steps, (from, to, n), space) {
+                        Ok(c) => (high, found) = (n, Some((before + c, (from, to, n)))),
+                        Err(_) => low = n,
+                    }
                 }
-                if shapes(net, &mut t, &s).is_err() {
-                    break;
-                }
-                lives(&mut t, &s);
-                let inside = from..from + n * (to - from + 1);
-                if need(&t, &s, room.piece)[inside].iter().all(|x| *x <= room.all) {
-                    found = Some((from, to, n, c));
-                    break;
-                }
+            }
+            if let Some(f) = found.filter(|f| best[to + 1].is_none_or(|b| f.0 < b.0)) {
+                best[to + 1] = Some(f);
             }
         }
     }
-    found
+    let mut list = vec![];
+    let mut k = steps.len();
+    while k > 0 {
+        let (_, g) = best[k].ok_or_else(|| format!("no strips help, {why}"))?;
+        list.push(g);
+        k = g.0;
+    }
+    list.reverse();
+    Ok(list)
 }
 
 /// The options with what was chosen, and the plan they lead to.
@@ -118,28 +175,19 @@ type Found = (Options, Vec<Store>, Vec<Step>, Layout);
 
 /// Strips (and tensors of 1 byte per value) with which everything fits, for the least work.
 pub(crate) fn choose(net: &Net, ranges: &Ranges, programs: &Programs, o: &Options) -> R<Found> {
-    // only a max pool writes bytes, and only convolutions read them
+    // only a max pool writes bytes, and only convolutions read them; nothing in them is below zero
     let (whole, plain) = arrange(net, ranges, o)?;
-    let small: Vec<String> = plain.iter().filter(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_))).map(|s| s.dst).filter(|&t| {
+    let small: Vec<String> = plain.iter().filter(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_)) && never_negative(net, net.layers[s.layer].inputs[0])).map(|s| s.dst).filter(|&t| {
         whole[t].border == [0; 4] && plain.iter().filter(|s| s.src == t).all(|s| matches!(net.layers[s.layer].op, Op::Conv { depthwise: false, .. }))
     }).map(|t| whole[t].name.clone()).collect();
     // one set of such tensors: what it costs, and all that belongs to it
     let with = |set: u32| -> R<(u64, Found)> {
         let bytes: Vec<String> = small.iter().enumerate().filter(|(k, _)| set >> k & 1 != 0).map(|(_, t)| t.clone()).collect();
-        let mut why = String::new();
-        // less room than there is, when the pieces do not fit into each other
-        for less in 0..8 {
-            let mut p = Options { bytes: bytes.clone(), ..o.clone() };
-            match try_with(net, ranges, programs, &mut p, less) {
-                Ok(r) => {
-                    // values of 1 byte are less exact: they must save a twentieth of the work
-                    let c = cost(net, &r.1) + cost(net, &r.1) / 20 * bytes.len() as u64;
-                    return Ok((c, (p, r.0, r.1, r.2)));
-                }
-                Err(e) => why = e,
-            }
-        }
-        Err(why)
+        let mut p = Options { bytes, ..o.clone() };
+        let (stores, steps, l) = try_with(net, ranges, programs, &mut p)?;
+        // values of 1 byte are less exact: they must save a twentieth of the work
+        let c = cost(net, &steps);
+        Ok((c + c / 20 * p.bytes.len() as u64, (p, stores, steps, l)))
     };
     let none = with(0);
     if none.as_ref().is_ok_and(|f| f.1 .0.strips.is_empty()) {
@@ -159,33 +207,24 @@ pub(crate) fn choose(net: &Net, ranges: &Ranges, programs: &Programs, o: &Option
     best.map(|f| f.1).ok_or(format!("the network does not fit: {why}"))
 }
 
-/// Add strips to `o` wherever more than the room is needed; they leave `less` + 1 thirty-seconds of it aside.
-fn try_with(net: &Net, ranges: &Ranges, programs: &Programs, o: &mut Options, less: u64) -> R<(Vec<Store>, Vec<Step>, Layout)> {
-    loop {
+/// Strips for `o`, and the plan they lead to.
+fn try_with(net: &Net, ranges: &Ranges, programs: &Programs, o: &mut Options) -> R<(Vec<Store>, Vec<Step>, Layout)> {
+    let (stores, steps) = arrange(net, ranges, o)?;
+    let mut rooms = layout(net, o, programs, &stores, &steps)?.rooms;
+    let mut why = String::new();
+    for round in 0..12 {
+        let space = Space::new(&rooms, rooms.iter().map(|r| (r.1 - r.0) as u64).sum::<u64>() * round / 64);
+        let list = groups(net, &stores, &steps, &space).map_err(|e| if why.is_empty() { e } else { why.clone() })?;
+        let name = |k: usize| net.layers[steps[k].layer].name.clone();
+        o.strips = list.iter().filter(|g| g.2 > 1).map(|&(a, b, n)| (name(a), name(b), n)).collect();
         let (mut stores, steps) = arrange(net, ranges, o)?;
         let l = layout(net, o, programs, &stores, &steps)?;
-        let room: u64 = l.rooms.iter().map(|r| (r.1 - r.0) as u64).sum();
-        let piece = l.rooms.iter().map(|r| (r.1 - r.0) as u64).max().unwrap_or(0);
-        let much = need(&stores, &steps, piece);
-        let Some(a) = much.iter().position(|x| *x > room) else {
-            place(&mut stores, &l.rooms)?;
-            return Ok((stores, steps, l));
-        };
-        let b = a + much[a..].iter().take_while(|x| **x > room).count() - 1;
-        let name = |k: usize| net.layers[steps[k].layer].name.clone();
-        let taken = |k: usize| o.strips.iter().any(|(x, y, _)| {
-            let at = |n: &str| net.layers.iter().position(|l| l.name == n).unwrap_or(0);
-            (at(x)..=at(y)).contains(&steps[k].layer)
-        });
-        if taken(a) || taken(b) {
-            return Err(format!("{} does not fit into {room} bytes with {piece} in one piece", name(a)));
+        match place(&mut stores, &l.rooms) {
+            Ok(()) => return Ok((stores, steps, l)),
+            Err(e) => why = e.why,
         }
-        // the work list of the strips takes room too
-        let space = Space { all: room - room * (1 + less) / 32, piece };
-        let (from, to, n, _) = best(net, &stores, &steps, (a, b), space).ok_or_else(|| format!("no strips help {} to {}", name(a), name(b)))?;
-        if (from..=to).any(taken) {
-            return Err(format!("strips around {} would overlap others", name(a)));
-        }
-        o.strips.push((name(from), name(to), n));
+        // the work list of the strips takes room too; and where the groups do not fit to each other, less room helps
+        rooms = l.rooms;
     }
+    Err(why)
 }
