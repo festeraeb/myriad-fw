@@ -1,6 +1,6 @@
 //! From a network to an [`Image`]: strips, factors, addresses, and from them the tables and the work list.
 
-use crate::image::{Image, Port, Stop};
+use crate::image::{Image, Port, Stop, END, STOPS};
 use crate::kernels::{Code, Programs};
 use crate::net::{Net, Op, Shape, Window};
 use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, CMX, R, SHAVES, SLICE};
@@ -60,6 +60,7 @@ impl Options {
                     let (Some(Ok(a)), Some(Ok(b)), None) = (e.next(), e.next(), e.next()) else { return Err(bad()) };
                     o.more.push((a, b));
                 }
+                ("half" | "timing", _) => return Err(bad()),
                 _ => {}
             }
         }
@@ -260,6 +261,13 @@ fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, large
     for k in (1..stores.len()).filter(|&k| stores[k].bytes) {
         top[same[k]] = top[same[k]].min(1.0 / largest[k].max(1e-6));
     }
+    // the factor of an average, out / in / pixels, must stay a normal 16-bit float (above 2^-14)
+    for s in steps.iter().rev() {
+        if let Op::AvgPool(w) = &net.layers[s.layer].op {
+            let most = top[same[s.dst]] * 16384.0 / (w.kh * w.kw).next_power_of_two() as f32;
+            top[same[s.src]] = top[same[s.src]].min(most);
+        }
+    }
     for (k, s) in stores.iter_mut().enumerate() {
         s.factor = if k == 0 { 1.0 } else { top[same[k]] };
     }
@@ -294,19 +302,44 @@ pub(crate) fn shapes(net: &Net, stores: &mut [Store], steps: &[Step]) -> R<()> {
         let pixel = (values * if t.bytes { 1 } else { 2 }) as u32;
         let [above, left, below, right] = t.border.map(|b| b as u32);
         let row = ((t.shape.w as u32 + left.max(right)) * pixel).next_multiple_of(8);
+        if row as u64 * (t.shape.h as u64 + above as u64 + below as u64) >= 1 << 31 {
+            return Err(format!("{} is too large", t.name));
+        }
         t.view = View { at: 0, pixel, row, bytes: t.bytes };
         t.inner = above * row + left * pixel;
         if k > 0 || !small {
             t.inner = t.inner.next_multiple_of(16);
         }
+        // until `place` finds its address
+        t.view.at = CMX + t.inner;
         // the last row has room for both sides like the others (`border` writes them together), and a vector may reach a little
         // behind the last pixel of a picture
         t.size = (t.inner + (t.shape.h as u32 - 1 + below) * row + (t.shape.w as u32 + left.max(right)) * pixel + 8).next_multiple_of(16);
     }
-    if steps.iter().any(|s| stores[s.src].border != [0; 4] && matches!(net.layers[s.layer].op, Op::MaxPool(_)) && !never_negative(net, net.layers[s.layer].inputs[0])) {
+    // the border may be there for another layer
+    let outside = |s: &Step| {
+        let over = |first: i64, n: usize, step: usize, k: usize, size: usize| first < 0 || first + ((n - 1) * step + k) as i64 > size as i64;
+        let t = &stores[s.src].shape;
+        over(s.win.top, s.out.h, s.win.sh, s.win.kh, t.h) || over(s.win.left, s.out.w, s.win.sw, s.win.kw, t.w)
+    };
+    if steps.iter().any(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_)) && outside(s) && !never_negative(net, net.layers[s.layer].inputs[0])) {
         return Err("a max pool over a border needs an input without negative values".into());
     }
+    // the first or the last window of a max pool, up and down or across
+    let empty = |s: &Step| {
+        let none = |first: i64, n: usize, step: usize, k: usize, size: usize| first + k as i64 <= 0 || first + ((n - 1) * step) as i64 >= size as i64;
+        let t = &stores[s.src].shape;
+        none(s.win.top, s.out.h, s.win.sh, s.win.kh, t.h) || none(s.win.left, s.out.w, s.win.sw, s.win.kw, t.w)
+    };
+    if let Some(s) = steps.iter().find(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_)) && empty(s)) {
+        return Err(format!("{}: a window of a max pool lies in the border", net.layers[s.layer].name));
+    }
     Ok(())
+}
+
+/// Whether all parts of a store come from max pools.
+pub(crate) fn from_pools(net: &Net, steps: &[Step], store: usize) -> bool {
+    steps.iter().filter(|s| s.dst == store).all(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_)))
 }
 
 /// Whether a tensor holds only numbers from 0 on.
@@ -392,6 +425,9 @@ pub(crate) fn arrange(net: &Net, ranges: &Ranges, o: &Options) -> R<(Vec<Store>,
         if net.tensors.iter().position(|t| t.0 == *name).is_none_or(|t| !never_negative(net, t)) {
             return Err(format!("{name} may hold numbers below zero, bytes cannot"));
         }
+        if !from_pools(net, &steps, k) {
+            return Err(format!("{name} is not made by max pools alone, and only they write bytes"));
+        }
         stores[k].bytes = true;
     }
     let largest: Vec<f32> = stores.iter().map(|s| net.tensors.iter().position(|t| t.0 == s.name).map_or(0.0, |k| ranges.tensors[k])).collect();
@@ -400,6 +436,9 @@ pub(crate) fn arrange(net: &Net, ranges: &Ranges, o: &Options) -> R<(Vec<Store>,
         let (a, b) = (layer(a)?, layer(b)?);
         let first = steps.iter().position(|s| s.layer == a).ok_or("strips begin at a layer that computes nothing")?;
         let last = steps.iter().rposition(|s| s.layer == b).ok_or("strips end at a layer that computes nothing")?;
+        if last < first {
+            return Err("strips end before they begin".into());
+        }
         cut(&mut stores, &mut steps, first, last, *n)?;
     }
     shapes(net, &mut stores, &steps)?;
@@ -440,8 +479,9 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
     let mut stops: Vec<Stop> = vec![];
     // zeros around stores whose memory nothing else uses are written once, by the host
     let used = |t: &Store| t.life.0 != usize::MAX;
+    // without addresses: all of them
     let shared: Vec<bool> = (0..stores.len()).map(|k| {
-        stores.iter().enumerate().any(|(j, t)| j != k && used(t) && used(&stores[k]) && t.overlaps(&stores[k]))
+        !last || stores.iter().enumerate().any(|(j, t)| j != k && used(t) && used(&stores[k]) && t.overlaps(&stores[k]))
     }).collect();
     if last {
         for (_, t) in stores.iter().enumerate().filter(|(k, t)| *k != 0 && used(t) && !shared[*k] && t.border != [0; 4]) {
@@ -461,7 +501,7 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
         }
         open.extend([(s.src, false), (s.dst, true)]);
         let (src, dst) = (&stores[s.src], &stores[s.dst]);
-        if dst.life.0 == k && (shared[s.dst] || !last) && dst.border != [0; 4] {
+        if dst.life.0 == k && shared[s.dst] && dst.border != [0; 4] {
             border(w, dst)?;
         }
         let shift = |t: &Store, c: usize, r: usize| View { at: t.view.at + r as u32 * t.view.row + c as u32 * t.view.size(), ..t.view };
@@ -615,6 +655,16 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
 
 /// Without strips in the options they are chosen here, where a network needs them.
 pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
+    if (ranges.tensors.len(), ranges.sums.len()) != (net.tensors.len(), net.layers.len()) {
+        let (a, b) = ((ranges.tensors.len(), ranges.sums.len()), (net.tensors.len(), net.layers.len()));
+        return Err(format!("ranges for another network: {} tensors and {} sums instead of {} and {}", a.0, a.1, b.0, b.1));
+    }
+    if let Some(k) = ranges.tensors.iter().position(|x| !x.is_finite()) {
+        return Err(format!("{}: its largest value is not finite", net.tensors[k].0));
+    }
+    if ranges.sums.iter().any(|x| !x.is_finite()) {
+        return Err("ranges: a sum is not finite".into());
+    }
     let programs = Programs::default();
     let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
         choose(net, ranges, &programs, o)?
@@ -640,7 +690,10 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
     notes.extend(o.strips.iter().map(|(a, b, n)| ("strips".into(), format!("{a} to {b}: {n}"))));
     notes.extend(o.bytes.iter().map(|t| ("bytes".into(), t.clone())));
-    Ok(Image {
+    if stops.len() > STOPS {
+        return Err(format!("{} stops, but {STOPS} are the most", stops.len()));
+    }
+    let image = Image {
         parts,
         input: port(&stores[0]),
         output: port(&stores[output]),
@@ -653,7 +706,9 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
         end,
         steps: stops,
         notes,
-    })
+    };
+    // what the loader would refuse is said here
+    image.check(END).map(|()| image)
 }
 
 #[cfg(test)]

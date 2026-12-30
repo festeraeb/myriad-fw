@@ -95,9 +95,9 @@ pub struct Image {
 }
 
 /// End of the chip's memory.
-const END: u32 = CMX + 0x20_0000;
+pub(crate) const END: u32 = CMX + 0x20_0000;
 /// Most stops of one run, as in the program of the LEON.
-const STOPS: usize = 250;
+pub(crate) const STOPS: usize = 250;
 const MAGIC: u32 = u32::from_le_bytes(*b"SHVN");
 const VERSION: u32 = 4;
 /// Words before the lists of parts and stops.

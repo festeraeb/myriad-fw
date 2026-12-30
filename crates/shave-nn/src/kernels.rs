@@ -351,7 +351,7 @@ fn average() -> String {
     let outer = enter("mean")
         + &words(&[("i4", 2), ("i6", 3), ("i5", 4), ("i7", 5), ("i8", 6), ("i9", 7)])
         // S0, D0, step from pixel to pixel, step from row to row less the pixels in it, pixels in a row, rows
-        + "iau.shli i0 i31 4\niau.add i4 i4 i0\niau.add i6 i6 i0\nvau.xor v1 v1 v1\n"
+        + "iau.shli i0 i31 4\niau.add i4 i4 i0\niau.add i6 i6 i0\nvau.xor v1 v1 v1\nvau.xor v5 v5 v5\n"
         + "mean_row:\niau.subi i23 i8 1\n";
     let (low, high) = g.passes();
     t += &pack(&outer);
@@ -359,11 +359,13 @@ fn average() -> String {
         t += &join_waits(&g.lines(0, |p| p <= j));
     }
     t += &format!("mean_loop:\n{}", join_waits(&g.lines(1, |_| true)));
+    // every row has a sum of its own: one sum over thousands of pixels would stop growing. Its last addition takes a moment.
+    t += "    nop 2\n";
     // the loop may have gone on to pixels behind the row
     let back = "iau.sub i4 i4 i5\n".repeat((high - low) as usize);
-    t += &pack(&(back + "iau.add i4 i4 i7\niau.subi i9 i9 1\ncmu.cmz.i32 i9\npeu.pc1c neq | bru.bra mean_row\n"
+    t += &pack(&(back + "vau.add.f16 v5 v5 v1\nvau.xor v1 v1 v1\niau.add i4 i4 i7\niau.subi i9 i9 1\ncmu.cmz.i32 i9\npeu.pc1c neq | bru.bra mean_row\n"
         + &words(&[("i10", 8)]) + &load_vector(2, "i10", 0) + &load_vector(3, "i10", 16) + &load_vector(4, "i10", 32)
-        + "vau.mul.f16 v1 v1 v4\ncmu.clampab.f16 v1 v2 v3\nlsu.sti.64.l v1 i6\nlsu.st.64.h v1 i6\n\
+        + "vau.mul.f16 v1 v5 v4\ncmu.clampab.f16 v1 v2 v3\nlsu.sti.64.l v1 i6\nlsu.st.64.h v1 i6\n\
            iau.addi i31 i31 1\niau.subi i18 i18 1\ncmu.cmz.i32 i18\npeu.pc1c neq | bru.bra mean_piece\nmean_done:\n" + &leave()));
     t
 }

@@ -129,6 +129,7 @@ fn cover(h: usize, w: usize, per: usize) -> Vec<Cover> {
     let least = (1..=per).find(|r| r * w % per == 0).unwrap_or(per);
     let most = (LIST_PIXELS / w / least).max(1);
     let rows = (1..=most).rev().map(|k| k * least).find(|r| h % r == 0).filter(|r| r * w * 2 >= LIST_PIXELS).unwrap_or(most * least);
+    let rows = rows.min(h);
     let pieces = h / rows;
     let mut c = vec![Cover { first: 0, rows, pieces }];
     if pieces * rows < h {
@@ -179,6 +180,8 @@ impl<'a> Writer<'a> {
         free.iter_mut().for_each(|f| f.0 = f.0.next_multiple_of(16));
         let mut order: Vec<(usize, usize, usize)> = self.sizes.iter().map(|(l, s)| (s.1, *l, s.0)).collect();
         order.sort_by_key(|&(bytes, layer, _)| (std::cmp::Reverse(bytes), layer));
+        // only a try in which all fit counts
+        let mut placed = HashMap::new();
         for (bytes, layer, blocks) in order {
             let bytes = bytes.next_multiple_of(16) as u32;
             let mut at = vec![];
@@ -190,8 +193,9 @@ impl<'a> Writer<'a> {
                 at.push(free[s].0);
                 free[s].0 += bytes;
             }
-            self.placed.insert(layer, at);
+            placed.insert(layer, at);
         }
+        self.placed = placed;
         Ok(free)
     }
 
@@ -719,7 +723,8 @@ pub(crate) mod tests {
             wr.mean(&src, &dst, c, h, w, 0.5).unwrap();
             let cycles = finish(wr, &mut m);
             for o in 0..c {
-                let sum = (0..h * w).fold(0, |s, p| f16::add(s, half(&m, src.at + (p / w) as u32 * src.row + (p % w) as u32 * src.pixel + 2 * o as u32)));
+                let row = |y: usize| (0..w).fold(0, |s, x| f16::add(s, half(&m, src.at + y as u32 * src.row + x as u32 * src.pixel + 2 * o as u32)));
+                let sum = (0..h).fold(0, |s, y| f16::add(s, row(y)));
                 let want = f16::mul(sum, f16::from_f32(0.5 / (h * w) as f32));
                 assert_eq!(f16::to_f64(half(&m, dst.at + 2 * o as u32)), f16::to_f64(want), "{c} {h} {w} channel {o}");
             }
@@ -740,7 +745,7 @@ pub(crate) mod tests {
 
     #[test]
     fn covers_are_complete() {
-        for (h, w) in [(1, 1), (13, 13), (28, 28), (48, 48), (55, 55), (111, 111), (96, 96), (3, 1000)] {
+        for (h, w) in [(1, 1), (13, 13), (28, 28), (48, 48), (55, 55), (111, 111), (96, 96), (3, 1000), (1, 257)] {
             for per in [1, 4] {
                 let mut next = 0;
                 for c in cover(h, w, per) {

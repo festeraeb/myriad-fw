@@ -329,7 +329,10 @@ impl<'a> Build<'a> {
                 }
             }
             "Concat" => {
-                let inputs: Vec<usize> = (0..n.inputs.len().max(1)).map(|k| self.id(n, k)).collect::<R<_>>()?;
+                if n.inputs.is_empty() {
+                    return Err(format!("{}: nothing to join", n.name));
+                }
+                let inputs: Vec<usize> = (0..n.inputs.len()).map(|k| self.id(n, k)).collect::<R<_>>()?;
                 let s: Vec<Shape> = inputs.iter().map(|&i| self.net.tensors[i].1).collect();
                 let rank = self.sizes[&n.inputs[0]].len();
                 if ![1, 1 - rank as i64].contains(&n.int("axis", 1)) || s.iter().any(|x| (x.h, x.w) != (s[0].h, s[0].w)) {
@@ -470,6 +473,10 @@ impl Net {
             outputs.push(id.ok_or(format!("output {out} is not computed"))?);
         }
         b.net.output = *outputs.first().ok_or("the network has no output")?;
+        // the chip's answer is what the last layer computes
+        if b.net.layers.last().map(|l| l.output) != Some(b.net.output) {
+            return Err(format!("the output {} is not what the last layer computes", g2.outputs.join(", ")));
+        }
         if outputs.iter().chain(&b.soft).any(|&o| o != b.net.output) {
             return Err(format!("the network has more than one output ({}); only one is supported", g2.outputs.join(", ")));
         }
