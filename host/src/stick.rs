@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
 pub struct Stick {
     pub m: Monitor<AnyLink>,
+    /// Switch the SHAVEs off, not only halt them, before the chip is reset. NOT TRIED ON THE CHIP YET.
+    pub power_off: bool,
+    /// The LEON program is there and can be called.
+    installed: bool,
     say: fn(String),
 }
 
@@ -81,9 +85,10 @@ impl Stick {
         let ours = usb::wait_for(OURS, Duration::from_secs(15))?;
         say(format!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display()));
         std::thread::sleep(Duration::from_millis(1500));
-        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, say };
+        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, power_off: false, installed: false, say };
         s.echo()?;
         s.m.install(&to_words(payload))?;
+        s.installed = true;
         say("LEON program loaded and answering\n".into());
         Ok(s)
     }
@@ -96,16 +101,31 @@ impl Stick {
         }
         say("MODEL ONLY: no stick is used.\n".into());
         if payload == "-" {
-            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, say });
+            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, power_off: false, installed: true, say });
         }
-        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, say };
+        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, power_off: false, installed: false, say };
         s.m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
+        s.installed = true;
         Ok(s)
     }
 
     /// See [`Monitor::echo`].
     pub fn echo(&mut self) -> R<()> {
         self.m.echo()
+    }
+
+    /// Halt the SHAVEs while the monitor still listens, so that the reset for the next network finds a quiet chip. Called once, at
+    /// the end; one that does not listen any more is only reset.
+    pub fn quiet(&mut self) -> R<()> {
+        if !std::mem::take(&mut self.installed) {
+            return Ok(());
+        }
+        self.echo()?;
+        let n = self.m.shut_down(self.power_off)?.count_ones();
+        if n > 0 {
+            (self.say)(format!("{n} SHAVEs halted{}", if self.power_off { " and switched off" } else { "" }));
+        }
+        Ok(())
     }
 
     /// What a model saw that a real chip would have done wrong with our programs.
@@ -119,6 +139,9 @@ impl Stick {
 
 impl Drop for Stick {
     fn drop(&mut self) {
+        if let Err(e) = self.quiet() {
+            (self.say)(format!("the SHAVEs were not halted before the reset: {e}"));
+        }
         if self.m.link.model() {
             return;
         }

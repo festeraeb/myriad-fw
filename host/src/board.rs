@@ -18,7 +18,7 @@ pub struct Board {
 
 impl Board {
     pub fn new() -> Board {
-        Board { machine: Machine::new(SHAVES as usize), regs: HashMap::from([(PWR + 0x2C, 0xFFFF_FFFF)]), faults: vec![] }
+        Board { machine: Machine::new(SHAVES as usize), regs: HashMap::from([(PWR + 0x24, 0xF_FFFF), (PWR + 0x28, 0xF_FFFF), (CPR, CPR_UPA), (CPR + 0x10, CPR_UPA), (SCK + 0x48, 0xFFF), (SCK + 0x50, 0xFFFF_FFFF)]), faults: vec![] }
     }
 
     fn in_memory(&mut self, a: u32, n: usize) -> bool {
@@ -71,6 +71,7 @@ impl Bus for Board {
                 to_words(&self.machine.cores[n].v[o / 16][o % 16..][..4])[0]
             }
             _ if a == TIMER => self.machine.now as u32,
+            _ if a == PWR + 0x2C => self.rd(PWR + 0x24) & self.rd(PWR + 0x28),
             _ => self.regs.get(&a).copied().unwrap_or(0),
         }
     }

@@ -551,6 +551,17 @@ decides); whether a SHAVE that stopped by itself starts again without having bee
 One run of 2026-12-30 says a little about the first two: SHAVE 0 stopped as it should, and the program after that hung in the 8-byte packet it was in. The halt reason was 0 then, not that of the
 stop before, and the program counter stood right behind this packet. A hung core is not a running one, though, and how soon after a start the old reason goes was not seen.
 
+### 18.5 Quiet before the reset
+
+The next network should find the chip as after its boot, so the host ends every run with operation 11 of the LEON program while the monitor still listens, and only then
+sends `R`. The operation looks at the power islands, the isolation, the clocks and the resets, and touches only SHAVEs that have all four: a register block without a clock might not answer the bus.
+
+* It writes 0x804 to each of them and waits until its instruction cache is idle. Both are part of the bring-up that runs on our stick.
+* With `--power-off` each of them then goes through the bring-up backwards: clock off (+0x58), isolation on (0x20EF0020), reset held (0x20FC0050), requests off (0x20EF0024, then 0x20EF0028, 130 us after each), wait until
+  0x20EF002C says so. **M**: this order is ours; no source has one, and it has NOT run on the chip.
+
+A stick that hangs already hears neither of them.
+
 ## 19. Neural networks: how the work lies in memory
 
 `crates/shave-nn` turns an ONNX file into one image (`.shvn`): programs, weights, tables, and a list of records. The LEON starts the 12 SHAVEs once per picture and looks again when they stop.

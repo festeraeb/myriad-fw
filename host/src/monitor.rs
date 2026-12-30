@@ -207,6 +207,13 @@ impl<L: Link> Monitor<L> {
         self.call(OP_BRING_UP, n)
     }
 
+    /// Halt the SHAVEs, with `power` also switch them off: which of them were running or ready to, one bit each. The chip is as
+    /// quiet then as after its boot, and can be reset for another network.
+    pub fn shut_down(&mut self, power: bool) -> R<u32> {
+        self.call_with(&[if power { POWER_KEY } else { 0 }], OP_SHUT_DOWN, 0)?;
+        Ok(self.dump(RESULT, 1)?[0])
+    }
+
     /// Write words into a SHAVE slice and read them back.
     pub fn place(&mut self, at: u32, words: &[u32]) -> R<()> {
         for (i, piece) in words.chunks(STAGE_WORDS).enumerate() {
@@ -348,6 +355,7 @@ pub fn name(code: u32) -> String {
         E_ICACHE => "the instruction cache stays busy",
         E_REGFILE => "the register file does not hold a written value",
         E_TIMEOUT => "did not stop in time",
+        E_STILL_ON => "the power island still reports on after it was switched off",
         0xBAD0_BAD0 => "refused by the monitor",
         _ => return format!("unknown answer {code:#010x}"),
     };

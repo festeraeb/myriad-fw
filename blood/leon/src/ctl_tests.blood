@@ -16,6 +16,8 @@ priv enum Defect {
     None
     /// The island of this SHAVE never reports "on".
     DeadIsland(u32)
+    /// The island of this SHAVE reports "on" for ever.
+    LiveIsland(u32)
     /// The instruction caches stay busy.
     BusyCache
     /// The registers of the SHAVEs lose their lowest bit.
@@ -39,7 +41,8 @@ priv fn Model.get(m: Model, at: u32) -> u32 { m.words.lookup(at) ?? 0 }
 
 priv fn Model.powered(m: Model) -> u32 {
     let dead: u32 = if m.defect is .DeadIsland(n) { 8 << n } else { 0 }
-    m.get(0x20EF_0024) & m.get(0x20EF_0028) & ~dead
+    let live: u32 = if m.defect is .LiveIsland(n) { 8 << n } else { 0 }
+    (m.get(0x20EF_0024) & m.get(0x20EF_0028) & ~dead) | live
 }
 
 /// The register block of SHAVE `n` answers.
@@ -169,7 +172,7 @@ priv fn put_job(k: u32, n: u32, reads: u32) needs { Hands } {
 test "hello, and an operation that does not exist" {
     provide { Sim(false, .None) } {
         assert dispatch(0, 0) == 0x5348_5631
-        assert dispatch(11, 0) == 0xE001
+        assert dispatch(12, 0) == 0xE001
         assert Hands.reads() == 0
         assert Hands.log() == []
     }
@@ -250,6 +253,34 @@ test "a chip with a defect is noticed" {
             // it looks 20001 times before it gives up
             assert want == 0xE006 || (Hands.reads() > 20_000 && Hands.reads() < 20_020)
         }
+    }
+}
+
+test "SHAVEs are halted, and with the key switched off, before the reset" {
+    provide { Sim(false, .None) } {
+        Hands.set(P, 0x504F_5752)
+        assert dispatch(11, 0) == 0x600D && Hands.get(R) == 0
+        assert Hands.log() == [(0, 20)]
+        for n in [0u32, 3, 11] { assert dispatch(1, n) == 0x600D }
+        let before = Hands.log().len()
+        Hands.set(P, 0)
+        assert dispatch(11, 0) == 0x600D && Hands.get(R) == 0x809
+        let halted = Hands.log()
+        assert halted.len() == before + 4
+        assert halted[before] == (0x20F0_1000, 0x804) && halted[before + 1] == (0x20F3_1000, 0x804)
+        assert halted[before + 2] == (0x20FB_1000, 0x804) && halted[before + 3] == (0, 20)
+        Hands.set(P, 0x504F_5752)
+        assert dispatch(11, 0) == 0x600D && Hands.get(R) == 0x809
+        // the power controller as it was after the boot ROM
+        assert Hands.get(0x20EF_0020) == 0x7FF8 && Hands.get(0x20EF_0024) == 0xF_8007 && Hands.get(0x20EF_0028) == 0xF_8007
+        assert dispatch(11, 0) == 0x600D && Hands.get(R) == 0
+        for n in 0..12u32 { assert dispatch(1, n) == 0x600D }
+        assert dispatch(11, 0) == 0x600D && Hands.get(R) == 0xFFF
+    }
+    provide { Sim(true, .LiveIsland(3)) } {
+        up(12)
+        Hands.set(P, 0x504F_5752)
+        assert dispatch(11, 0) == 0xE008
     }
 }
 
