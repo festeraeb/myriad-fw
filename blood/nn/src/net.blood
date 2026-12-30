@@ -1,0 +1,720 @@
+/// A network as a short list of layers: convolutions (with bias and clamp folded in), pools and joins.
+/// Everything an ONNX file expresses in more pieces (batch norm, separate bias, relu, reshape before a matrix product) is
+/// folded into these. `Net.run` computes them on the CPU, which checks the reading against other programs.
+namespace net
+
+/// Channels, rows and columns of a tensor. Its numbers lie in this order: channel by channel, row by row.
+@derive(Copy, Eq, Show)
+pub struct Shape { pub c: u64, pub h: u64, pub w: u64 }
+
+pub fn Shape.count(s: Shape) -> u64 { s.c * s.h * s.w }
+
+/// Window of a convolution or pool: rows and columns, steps down and across; pad is top, left, bottom, right.
+@derive(Copy, Eq, Show)
+pub struct Window { pub kh: u64, pub kw: u64, pub sh: u64, pub sw: u64, pub pad: [u64; 4] = [0; 4] }
+
+/// Every output value is a sum over a window: weight times input, plus the bias of its channel, kept between `lo` and `hi`.
+pub struct Conv {
+    pub win: Window
+    /// Each output channel looks at the one input channel with its number, not at all of them.
+    pub depthwise: bool
+    /// In the order output channel, input channel, row, column; depthwise has one input channel per output.
+    pub weights: Vec<f32>
+    pub bias: Vec<f32>
+    pub lo: f32 = std.f32.NEG_INFINITY
+    pub hi: f32 = std.f32.INFINITY
+}
+
+pub enum Op { Conv(Conv), MaxPool(Window), AvgPool(Window), Concat }
+
+/// The window that goes over the input; joining channels has none.
+pub fn Op.window(op: Op) -> Option<Window> {
+    match op {
+        .Conv(c) => .Some(c.win)
+        .MaxPool(w) | .AvgPool(w) => .Some(w)
+        .Concat => .None
+    }
+}
+
+/// `inputs` and `output` are numbers of tensors.
+pub struct Layer { pub name: str, pub op: Op, pub inputs: Vec<u64>, pub output: u64 }
+
+/// Lets `f` change the convolution of a layer. An enum cannot be changed in its place: it is taken out and put back.
+fn Layer.change(mut l: Layer, f: (mut Conv) -> () fails E) fails E {
+    match std.mem.replace(mut l.op, .Concat) {
+        .Conv(c) => {
+            f(mut c)?
+            l.op = .Conv(c)
+        }
+        op => { l.op = op }
+    }
+}
+
+pub struct Net {
+    /// Name and size of every tensor.
+    pub tensors: Vec<(str, Shape)> = []
+    pub layers: Vec<Layer> = []
+    pub input: u64 = 0
+    pub output: u64 = 0
+    /// The file ends with a softmax; the host computes it.
+    pub softmax: bool = false
+}
+
+// ---- from the nodes of the file to layers
+
+struct Build {
+    net: Net = Net {}
+    /// ONNX name to tensor; several names may mean the same one.
+    ids: Map<str, u64> = Map.new()
+    /// Sizes of a name in the file: those of its tensor, or others after a reshape.
+    sizes: Map<str, Vec<u64>> = Map.new()
+    /// How many nodes read the numbers behind a name.
+    uses: Map<str, u64> = Map.new()
+    /// The tensor that goes into the softmax, and the names of what comes out.
+    soft: Option<u64> = .None
+    behind: Vec<str> = []
+}
+
+/// Steps, borders and windows from here on would only be a damaged file.
+const FAR: i64 = 1 << 16
+
+/// How often a window of size `k` fits into `n` values and their border when it goes on by `step`.
+fn steps(n: u64, k: u64, step: u64, border: u64) -> u64 fails { text.Trouble } {
+    if n + border < k { fail text.Trouble { text: "window $k is larger than its input $n" } }
+    (n + border - k) / step + 1
+}
+
+/// Size of the output when the window goes over an input of size `s`; it has `c` channels.
+pub fn Window.over(w: Window, s: Shape, c: u64) -> Shape fails { text.Trouble } {
+    Shape { c: c, h: steps(s.h, w.kh, w.sh, w.pad[0] + w.pad[2])?, w: steps(s.w, w.kw, w.sw, w.pad[1] + w.pad[3])? }
+}
+
+/// Two numbers for down and across.
+fn two(n: onnx.Node, name: str) -> (u64, u64) fails { text.Trouble } {
+    let .Some(x) = n.ints(name) else { return (1, 1) }
+    if x.len() != 2 || x.any({ v => v < 1 || v >= FAR }) { fail text.Trouble { text: "${n.name}: $name ${x.to_vec()}" } }
+    (x[0].to_u64(), x[1].to_u64())
+}
+
+/// Border that makes the output as large as the input divided by the step (rounded up).
+fn same(n: u64, k: u64, step: u64) -> u64 {
+    ((n + step - 1) / step * step - step + k).saturating_sub(n)
+}
+
+/// More border at the end until the last window fits, unless it would start outside: what `ceil_mode` means.
+fn more(n: u64, k: u64, step: u64, before: u64, behind: u64) -> u64 {
+    let room = n + before + behind - k
+    let rest = room % step
+    if rest == 0 || room / step * step + step >= n + before { 0 } else { step - rest }
+}
+
+fn window(n: onnx.Node, kh: u64, kw: u64, input: Shape) -> Window fails { text.Trouble } {
+    let (sh, sw) = two(n, "strides")?
+    if two(n, "dilations")? != (1, 1) {
+        fail text.Trouble { text: "${n.name}: spread-out windows (dilations) are not supported" }
+    }
+    let pad: [u64; 4] = [0; 4]
+    if n.ints("pads") is .Some(x) {
+        if x.len() != 4 || x.any({ v => v < 0 || v >= FAR }) { fail text.Trouble { text: "${n.name}: pads ${x.to_vec()}" } }
+        for k in 0..4 { pad[k] = x[k].to_u64() }
+    }
+    match n.text("auto_pad") {
+        "" | "NOTSET" => {}
+        "VALID" => { pad = [0; 4] }
+        "SAME_UPPER" | "SAME_LOWER" => {
+            // an odd one goes below and right for UPPER, above and left for LOWER
+            let (h, w) = (same(input.h, kh, sh), same(input.w, kw, sw))
+            pad = [h / 2, w / 2, h - h / 2, w - w / 2]
+            if n.text("auto_pad") == "SAME_LOWER" { pad = [pad[2], pad[3], pad[0], pad[1]] }
+        }
+        kind => fail text.Trouble { text: "${n.name}: auto_pad $kind" }
+    }
+    let _ = Window { kh, kw, sh, sw, pad }.over(input, 1) catch { t => fail text.Trouble { text: "${n.name}: ${t.text}" } }
+    if n.int("ceil_mode", 0) != 0 {
+        pad[2] += more(input.h, kh, sh, pad[0], pad[2])
+        pad[3] += more(input.w, kw, sw, pad[1], pad[3])
+    }
+    Window { kh: kh, kw: kw, sh: sh, sw: sw, pad: pad }
+}
+
+/// `want` of a reshape: 0 stays as it is, -1 is what is left. Nothing when that gives another count of numbers.
+fn reshaped(from: [u64], want: [i64]) -> Option<Vec<u64>> {
+    let all = onnx.count(from)?
+    let to: Vec<u64> = []
+    for k in 0..want.len() {
+        if want[k] < -1 || (want[k] == 0 && k >= from.len()) { return .None }
+        to.push(if want[k] == 0 { from[k] } else if want[k] == -1 { 1 } else { want[k].to_u64() })
+    }
+    if want.find_index({ d => d == -1 }) is .Some(k) { to[k] = all / std.num.max(onnx.count(to)?, 1) }
+    if onnx.count(to)? == all { .Some(to) } else { .None }
+}
+
+/// Place of an axis among `rank`; negative ones count from the end.
+fn place(axis: i64, rank: u64) -> Option<u64> {
+    let a = if axis < 0 { axis + rank.to_i64() } else { axis }
+    if a >= 0 && a < rank.to_i64() { .Some(a.to_u64()) } else { .None }
+}
+
+fn input_name(n: onnx.Node, k: u64) -> view str fails { text.Trouble } {
+    if k >= n.inputs.len() { fail text.Trouble { text: "${n.name}: input $k is missing" } }
+    n.inputs[k]
+}
+
+/// Whether the node has an input `k`; one that is left out may be there with an empty name.
+fn given(n: onnx.Node, k: u64) -> bool { k < n.inputs.len() && !n.inputs[k].is_empty() }
+
+fn is_constant(g: onnx.Graph, n: onnx.Node, k: u64) -> bool { k < n.inputs.len() && g.constants.contains(n.inputs[k]) }
+
+fn constant(g: onnx.Graph, n: onnx.Node, k: u64) -> view onnx.Tensor fails { text.Trouble } {
+    let name = input_name(n, k)?
+    g.constants.get_view(name) ?? fail text.Trouble { text: "${n.name} (${n.op}): $name is not a constant" }
+}
+
+/// Attribute `axes`, or input 1 (where newer files have them), as places among `rank`.
+fn axes(g: onnx.Graph, n: onnx.Node, rank: u64) -> Option<Vec<u64>> fails { text.Trouble } {
+    let all: Vec<i64> = if n.ints("axes") is .Some(a) { a.to_vec() }
+        else if given(n, 1) { constant(g, n, 1)?.ints.clone() }
+        else { return .None }
+    .Some([place(a, rank) ?? fail text.Trouble { text: "${n.name}: axes $all of $rank" } for a in all])
+}
+
+fn Build.tensor(mut b: Build, name: str, s: Shape) -> u64 {
+    let id = b.net.tensors.len()
+    b.net.tensors.push((name.clone(), s))
+    b.ids.insert(name.clone(), id)
+    b.sizes.insert(name.clone(), [1, s.c, s.h, s.w])
+    id
+}
+
+/// Input `k` as a list of numbers: its tensor, and its sizes in the file.
+fn Build.list(b: Build, n: onnx.Node, k: u64) -> (u64, Vec<u64>) fails { text.Trouble } {
+    let name = input_name(n, k)?
+    let who = "${n.name} (${n.op})"
+    if b.behind.contains(name) { fail text.Trouble { text: "$who: nothing can follow a softmax" } }
+    let id = b.ids.lookup(name) ?? fail text.Trouble { text: "$who: its input $name is not computed by a layer we know" }
+    (id, b.sizes.lookup(name) ?? [])
+}
+
+/// Input `k` as channels, rows and columns: its tensor and their numbers.
+fn Build.input(b: Build, n: onnx.Node, k: u64) -> (u64, Shape) fails { text.Trouble } {
+    let (id, sizes) = b.list(n, k)?
+    let s = b.net.tensors[id].1
+    if sizes != [1, s.c, s.h, s.w] && (s.h * s.w != 1 || sizes != [1, s.c]) {
+        let what = "its input was reshaped from ${s.describe()} to $sizes; only a matrix product or a softmax can follow"
+        fail text.Trouble { text: "${n.name} (${n.op}): $what" }
+    }
+    (id, s)
+}
+
+fn Build.layer(mut b: Build, n: onnx.Node, move op: Op, move inputs: Vec<u64>, out: Shape) {
+    let name = n.output()
+    let output = b.tensor(name, out)
+    b.net.layers.push(Layer { name: if n.name.is_empty() { name } else { n.name.clone() }, op, inputs, output })
+}
+
+/// Output of `n` is the tensor `id`, which its input 0 names, with these sizes in the file.
+fn Build.alias(mut b: Build, n: onnx.Node, id: u64, move sizes: Vec<u64>) {
+    let name = n.output()
+    let others = (b.uses.lookup(n.inputs[0]) ?? 0).saturating_sub(1)
+    b.uses.insert(name.clone(), (b.uses.lookup(name) ?? 0) + others)
+    b.sizes.insert(name.clone(), sizes)
+    b.ids.insert(name, id)
+}
+
+/// Folds `n` into the convolution that made its input 0, if nothing else reads that: `change` changes the convolution, and
+/// what comes out of it is then the output of `n` as well.
+fn Build.fold(mut b: Build, n: onnx.Node, change: (mut Conv) -> () fails E) fails { text.Trouble, E } {
+    let (id, _) = b.input(n, 0)?
+    let who = "${n.name} (${n.op})"
+    if (b.uses.lookup(n.inputs[0]) ?? 0) != 1 { fail text.Trouble { text: "$who: its input is read by other nodes too" } }
+    let k = b.net.layers.find_index({ l => l.output == id && l.op is .Conv(_) }) ??
+        fail text.Trouble { text: "$who does not follow a convolution" }
+    b.net.layers[k].change(change)?
+    b.alias(n, id, b.sizes.lookup(n.inputs[0]) ?? [])
+}
+
+/// Weights and bias can only take in `n` as long as nothing is done to the sums.
+fn Conv.still_sums(c: Conv, n: onnx.Node) fails { text.Trouble } {
+    if c.lo != std.f32.NEG_INFINITY || c.hi != std.f32.INFINITY {
+        fail text.Trouble { text: "${n.name} (${n.op}): after an activation it is not supported" }
+    }
+}
+
+fn Build.conv(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (input, s) = b.input(n, 0)?
+    let w = constant(g, n, 1)?
+    if w.dims.len() != 4 { fail text.Trouble { text: "${n.name}: weights of size ${w.dims}" } }
+    let (outs, ins, groups) = (w.dims[0], w.dims[1], std.num.max(n.int("group", 1), 0).to_u64())
+    let depthwise = groups > 1
+    let (kh, kw) = (w.dims[2], w.dims[3])
+    if ins.saturating_mul(groups) != s.c || (depthwise && (groups != s.c || outs != s.c)) || std.num.max(kh, kw) >= FAR.to_u64() {
+        fail text.Trouble { text: "${n.name}: $outs x $ins channels in $groups groups on ${s.c} inputs is not supported" }
+    }
+    let bias = if given(n, 2) { constant(g, n, 2)?.data.clone() } else { Vec.filled(outs, 0.0f32) }
+    if outs > 0 && w.data.is_empty() { fail text.Trouble { text: "${n.name}: weights of size ${w.dims}" } }
+    if bias.len() != outs || onnx.count(w.dims) != .Some(w.data.len()) {
+        fail text.Trouble { text: "${n.name}: ${w.data.len()} weights and ${bias.len()} numbers to add for $outs channels" }
+    }
+    let win = window(n, kh, kw, s)?
+    b.layer(n, .Conv(Conv { win, depthwise, weights: w.data.clone(), bias }), [input], win.over(s, outs)?)
+}
+
+/// Batch norm: every channel times one number plus another one, from what the training measured.
+fn Build.norm(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (scale, shift) = (constant(g, n, 1)?, constant(g, n, 2)?)
+    let (mean, variance) = (constant(g, n, 3)?, constant(g, n, 4)?)
+    let eps = n.float("epsilon", 1e-5)
+    b.fold(n) { c =>
+        c.still_sums(n)?
+        let count = c.bias.len()
+        if [scale, shift, mean, variance].any({ t => t.data.len() != count }) {
+            fail text.Trouble { text: "${n.name}: not one number for each of $count channels" }
+        }
+        let per = c.weights.len() / count
+        for o in 0..count {
+            let k = scale.data[o] / (variance.data[o] + eps).sqrt()
+            let own = c.weights.slice_mut(o * per, (o + 1) * per)
+            for w in mut own { w *= k }
+            c.bias[o] = (c.bias[o] - mean.data[o]) * k + shift.data[o]
+        }
+    }?
+}
+
+/// Adds the constant of `n` (input 1) to the bias.
+fn Build.add(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (_, s) = b.input(n, 0)?
+    let t = constant(g, n, 1)?
+    // the sizes count from the last one: a list of c numbers belongs to the columns, unless there are only channels
+    let each: Vec<u64> = if (b.sizes.lookup(n.inputs[0]) ?? []).len() == 2 { [s.c] } else { [s.c, 1, 1] }
+    let ones = t.dims.find_index({ d => d != 1 }) ?? t.dims.len()
+    if t.data.is_empty() || (t.data.len() != 1 && t.dims.view_of()[ones..] != each.view_of()[..]) {
+        fail text.Trouble { text: "${n.name}: adds numbers of size ${t.dims} to ${s.c} channels" }
+    }
+    b.fold(n) { c =>
+        c.still_sums(n)?
+        for o in 0..c.bias.len() { c.bias[o] += t.data[o % t.data.len()] }
+    }?
+}
+
+/// A bound of Clip: input `k`, or the attribute `name` in older files.
+fn bound(g: onnx.Graph, n: onnx.Node, k: u64, name: str, none: f32) -> f32 fails { text.Trouble } {
+    if !given(n, k) { return n.float(name, none) }
+    let t = constant(g, n, k)?
+    if t.data.is_empty() { fail text.Trouble { text: "${n.name}: empty bound" } }
+    t.data[0]
+}
+
+/// `x`, or the bound it is beyond.
+pub fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn Build.clamp(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (lo, hi) = if n.op == "Relu" { (0.0f32, std.f32.INFINITY) } else {
+        (bound(g, n, 1, "min", std.f32.NEG_INFINITY)?, bound(g, n, 2, "max", std.f32.INFINITY)?)
+    }
+    if !(lo <= hi) { fail text.Trouble { text: "${n.name}: from ${text.number(lo)} to ${text.number(hi)}" } }
+    // right for a second clamp too, also when the two have nothing in common
+    b.fold(n) { c =>
+        c.lo = within(c.lo, lo, hi)
+        c.hi = within(c.hi, lo, hi)
+    }?
+}
+
+fn Build.pool(mut b: Build, n: onnx.Node) fails { text.Trouble } {
+    let (input, s) = b.input(n, 0)?
+    let .Some(k) = n.ints("kernel_shape") else { fail text.Trouble { text: "${n.name}: window size None" } }
+    if k.len() != 2 || k.any({ v => v < 1 || v >= FAR }) { fail text.Trouble { text: "${n.name}: window size Some(${k.to_vec()})" } }
+    let win = window(n, k[0].to_u64(), k[1].to_u64(), s)?
+    let average = n.op == "AveragePool"
+    if average && win.pad != [0; 4] { fail text.Trouble { text: "${n.name}: average over a border is not supported" } }
+    b.layer(n, if average { .AvgPool(win) } else { .MaxPool(win) }, [input], win.over(s, s.c)?)
+}
+
+/// Average of every channel.
+fn Build.mean(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (input, s) = b.input(n, 0)?
+    if n.op == "ReduceMean" {
+        let axes = axes(g, n, (b.sizes.lookup(n.inputs[0]) ?? []).len())? ?? []
+        axes.sort()
+        if axes != [2, 3] {
+            fail text.Trouble { text: "${n.name}: only an average of rows and columns is supported, not of $axes" }
+        }
+    }
+    b.layer(n, .AvgPool(whole(s)), [input], Shape { c: s.c, h: 1, w: 1 })
+    if n.op == "ReduceMean" && n.int("keepdims", 1) == 0 { b.sizes.insert(n.output(), [1, s.c]) }
+}
+
+/// A window as large as the input.
+fn whole(s: Shape) -> Window { Window { kh: s.h, kw: s.w, sh: 1, sw: 1 } }
+
+fn Build.concat(mut b: Build, n: onnx.Node) fails { text.Trouble } {
+    if n.inputs.is_empty() { fail text.Trouble { text: "${n.name}: nothing to join" } }
+    let inputs: Vec<u64> = []
+    let sizes: Vec<Shape> = []
+    for k in 0..n.inputs.len() {
+        let (id, s) = b.input(n, k)?
+        inputs.push(id)
+        sizes.push(s)
+    }
+    let rank = (b.sizes.lookup(n.inputs[0]) ?? []).len()
+    if place(n.int("axis", 1), rank) != .Some(1) || sizes.any({ s => s.h != sizes[0].h || s.w != sizes[0].w }) {
+        fail text.Trouble { text: "${n.name}: only channels can be joined" }
+    }
+    let c: u64 = 0
+    for s in sizes { c += s.c }
+    b.layer(n, .Concat, inputs, Shape { c: c, ..sizes[0] })
+    if rank == 2 { b.sizes.insert(n.output(), [1, c]) }
+}
+
+/// A matrix product: a convolution over the whole input.
+fn Build.product(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    let (input, sizes) = b.list(n, 0)?
+    let s = b.net.tensors[input].1
+    let count = if sizes.is_empty() { 0 } else { sizes[sizes.len() - 1] }
+    if count != s.count() {
+        fail text.Trouble { text: "${n.name}: a matrix product with inputs of size $sizes; only with one list of numbers" }
+    }
+    let w = constant(g, n, 1)?
+    if w.dims.len() != 2 { fail text.Trouble { text: "${n.name}: matrix of size ${w.dims}" } }
+    let turned = n.int("transB", 0) != 0
+    let (ins, outs) = if turned { (w.dims[1], w.dims[0]) } else { (w.dims[0], w.dims[1]) }
+    if ins != count || n.int("transA", 0) != 0 {
+        fail text.Trouble { text: "${n.name}: $ins inputs, but the layer before gives $count" }
+    }
+    let (alpha, beta) = (n.float("alpha", 1.0), n.float("beta", 1.0))
+    let c: Vec<f32> = if given(n, 2) { constant(g, n, 2)?.data.clone() } else { [0.0] }
+    if w.data.len() != ins * outs || (c.len() != 1 && c.len() != outs) {
+        fail text.Trouble { text: "${n.name}: ${w.data.len()} weights and ${c.len()} numbers to add for $outs outputs" }
+    }
+    let bias = [beta * c[o % c.len()] for o in 0..outs]
+    let weights = [alpha * w.data[if turned { k } else { k % ins * outs + k / ins }] for k in 0..ins * outs]
+    b.layer(n, .Conv(Conv { win: whole(s), depthwise: false, weights, bias }), [input], Shape { c: outs, h: 1, w: 1 })
+    b.sizes.insert(n.output(), [1, outs])
+}
+
+/// Operations that keep the order channel, row, column only give the tensor another name and other sizes.
+fn Build.rename(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    if !n.inputs.is_empty() && b.behind.contains(n.inputs[0]) {
+        b.behind.push(n.output())
+        return
+    }
+    let (id, from) = b.list(n, 0)?
+    let to: Vec<u64> = match n.op {
+        "Reshape" => {
+            let want = constant(g, n, 1)?.ints
+            reshaped(from, want) ?? fail text.Trouble { text: "${n.name}: $from cannot become $want" }
+        }
+        "Flatten" => {
+            let a = n.int("axis", 1)
+            let a = place(a, from.len()) ?? if a < 0 { 0 } else { from.len() }
+            [product(from.view_of()[..a]), product(from.view_of()[a..])]
+        }
+        "Squeeze" => {
+            let gone = axes(g, n, from.len())? ?? [k for k in 0..from.len() if from[k] == 1]
+            [from[k] for k in 0..from.len() if !gone.contains(k)]
+        }
+        "Unsqueeze" => {
+            let more = if n.ints("axes") is .Some(a) { a.len() } else { constant(g, n, 1)?.ints.len() }
+            let new = axes(g, n, from.len() + more)? ?? []
+            let to: Vec<u64> = []
+            let old: u64 = 0
+            for k in 0..from.len() + more {
+                if new.contains(k) || old == from.len() { to.push(1) } else {
+                    to.push(from[old])
+                    old += 1
+                }
+            }
+            to
+        }
+        _ => from.clone()
+    }
+    if onnx.count(to) != .Some(b.net.tensors[id].1.count()) { fail text.Trouble { text: "${n.name}: $from cannot become $to" } }
+    b.alias(n, id, to)
+}
+
+fn product(sizes: [u64]) -> u64 {
+    let n: u64 = 1
+    for s in sizes { n *= s }
+    n
+}
+
+/// A softmax over all numbers there are, which must lie along one axis.
+fn Build.softmax(mut b: Build, n: onnx.Node) fails { text.Trouble } {
+    let (id, sizes) = b.list(n, 0)?
+    let count = b.net.tensors[id].1.count()
+    let list = [k for k in 0..sizes.len() if sizes[k] == count]
+    let axes: Vec<i64> = if n.attributes.contains("axis") { [n.int("axis", 0)] } else { [1, -1] }
+    if !axes.any({ a => if place(a, sizes.len()) is .Some(k) { list.contains(k) } else { false } }) {
+        fail text.Trouble { text: "${n.name}: a softmax of $sizes along one axis; only of one list of numbers" }
+    }
+    if b.soft.is_some() { fail text.Trouble { text: "${n.name}: a second softmax" } }
+    b.soft = .Some(id)
+    b.behind.push(n.output())
+}
+
+fn Build.node(mut b: Build, g: onnx.Graph, n: onnx.Node) fails { text.Trouble } {
+    match n.op {
+        "Conv" => b.conv(g, n)?
+        "BatchNormalization" => b.norm(g, n)?
+        "Add" if n.inputs.len() == 2 && is_constant(g, n, 0) => {
+            b.add(g, onnx.Node { inputs: [n.inputs[1].clone(), n.inputs[0].clone()], ..n.clone() })?
+        }
+        "Add" if n.inputs.len() == 2 && is_constant(g, n, 1) => b.add(g, n)?
+        "Relu" | "Clip" => b.clamp(g, n)?
+        "MaxPool" | "AveragePool" => b.pool(n)?
+        "GlobalAveragePool" | "ReduceMean" => b.mean(g, n)?
+        "Concat" => b.concat(n)?
+        "Gemm" | "MatMul" => b.product(g, n)?
+        "Reshape" | "Flatten" | "Dropout" | "Identity" | "Squeeze" | "Unsqueeze" => b.rename(g, n)?
+        "Softmax" => b.softmax(n)?
+        op => fail text.Trouble { text: "${n.name}: operation $op is not supported" }
+    }
+}
+
+/// True when `n` only makes a constant (a `Constant`, or another shape or name for one); it is then kept with the others.
+fn keep(mut g: onnx.Graph, n: onnx.Node) -> bool fails { text.Trouble } {
+    let known = !n.inputs.is_empty() && g.constants.contains(n.inputs[0])
+    let t = match n.op {
+        "Constant" => {
+            let t: Option<onnx.Tensor> = if n.attributes.get_view("value") is .Some(a) { a.t.clone() } else { .None }
+            t ?? fail text.Trouble { text: "${n.name}: constant without a value" }
+        }
+        "Identity" if known => g.constants.get(n.inputs[0]) ?? return false
+        "Reshape" if known => {
+            if !is_constant(g, n, 1) { fail text.Trouble { text: "reshape without a size" } }
+            let t = g.constants.get(n.inputs[0]) ?? return false
+            let want = constant(g, n, 1)?.ints
+            t.dims = reshaped(t.dims, want) ?? fail text.Trouble { text: "${n.name}: ${t.dims} cannot become $want" }
+            t
+        }
+        _ => return false
+    }
+    g.constants.insert(n.output(), t)
+    true
+}
+
+/// The network in an ONNX file.
+pub fn Net.from_onnx(move g: onnx.Graph) -> Net fails { text.Trouble } {
+    for n in g.nodes { if n.outputs.is_empty() { fail text.Trouble { text: "${n.name} (${n.op}): a node without an output" } } }
+    let nodes = std.mem.take(mut g.nodes)
+    for n in move nodes { if !keep(mut g, n)? { g.nodes.push(n) } }
+    if g.inputs.len() != 1 { fail text.Trouble { text: "${g.inputs.len()} inputs instead of one" } }
+    let dims = g.inputs[0].1.clone()
+    let k = dims.len()
+    if k != 3 && (k != 4 || dims[0] != 1) {
+        fail text.Trouble { text: "input of size $dims instead of 1, channels, rows, columns" }
+    }
+    let shape = Shape { c: dims[k - 3], h: dims[k - 2], w: dims[k - 1] }
+    if !shape.can_be() { fail text.Trouble { text: "input of size $dims" } }
+    let b = Build {}
+    for n in g.nodes { for x in n.inputs { b.use(x) } }
+    for x in g.outputs { b.use(x) }
+    b.net.input = b.tensor(g.inputs[0].0, shape)
+    for n in g.nodes {
+        b.node(g, n)?
+        // only the newest tensor can be new, and its size was made of numbers in the file
+        let (name, s) = b.net.tensors[b.net.tensors.len() - 1]
+        if !s.can_be() { fail text.Trouble { text: "$name: ${s.describe()} numbers" } }
+    }
+    b.finish(g.outputs)?
+}
+
+/// Whether a tensor has numbers, and not more than one can work with.
+fn Shape.can_be(s: Shape) -> bool { (onnx.count([s.c, s.h, s.w]) ?? 0) > 0 }
+
+fn Build.use(mut b: Build, name: str) { b.uses.insert(name.clone(), (b.uses.lookup(name) ?? 0) + 1) }
+
+/// Finds the output. Several outputs only when they are the same numbers, before and after a softmax.
+fn Build.finish(move b: Build, names: [str]) -> Net fails { text.Trouble } {
+    let outputs: Vec<u64> = []
+    for x in names {
+        let id = if b.behind.contains(x) { b.soft } else { b.ids.lookup(x) }
+        outputs.push(id ?? fail text.Trouble { text: "output $x is not computed" })
+    }
+    if outputs.is_empty() { fail text.Trouble { text: "the network has no output" } }
+    b.net.output = outputs[0]
+    // the chip's answer is what the last layer computes
+    let last = b.net.layers.len()
+    if last == 0 || b.net.layers[last - 1].output != outputs[0] {
+        fail text.Trouble { text: "the output ${std.text.join(names.to_vec(), ", ")} is not what the last layer computes" }
+    }
+    if b.soft is .Some(id) { outputs.push(id) }
+    if outputs.any({ o => o != outputs[0] }) {
+        fail text.Trouble { text: "the network has more than one output (${std.text.join(names.to_vec(), ", ")}); only one is supported" }
+    }
+    b.net.softmax = b.soft.is_some()
+    b.net
+}
+
+// ---- the calculation on the CPU
+
+/// The larger number. If they are equal the second one, which only matters for 0 and -0; if one is not a number the other.
+pub fn larger(a: f32, b: f32) -> f32 { if a > b || b != b { a } else { b } }
+
+/// The smaller number, the same way.
+pub fn smaller(a: f32, b: f32) -> f32 { if a < b || b != b { a } else { b } }
+
+/// A piece of a row of the output, and the place in the input that goes into its first value.
+@derive(Copy)
+struct Piece { to: u64, from: u64, count: u64 }
+
+/// How many of `n` output values have the value at place `k` of their window (row or column) before place `end` of the input.
+fn before(end: u64, k: u64, step: u64, pad: u64, n: u64) -> u64 {
+    std.num.min(((end + pad).saturating_sub(k) + step - 1) / step, n)
+}
+
+/// For every value of the window, row by row: the pieces of a plane of the output for which it lies inside the picture.
+fn Window.pieces(w: Window, s: Shape, d: Shape) -> Vec<Vec<Piece>> {
+    let all: Vec<Vec<Piece>> = []
+    for ky in 0..w.kh {
+        for kx in 0..w.kw {
+            let left = before(0, kx, w.sw, w.pad[1], d.w)
+            let count = before(s.w, kx, w.sw, w.pad[1], d.w) - left
+            let rows = if count == 0 { 0..0 } else { before(0, ky, w.sh, w.pad[0], d.h)..before(s.h, ky, w.sh, w.pad[0], d.h) }
+            all.push([Piece {
+                to: y * d.w + left
+                from: (y * w.sh + ky - w.pad[0]) * s.w + left * w.sw + kx - w.pad[1]
+                count: count
+            } for y in rows])
+        }
+    }
+    all
+}
+
+/// Adds `weight` times every `step`-th number of `from` to the numbers of `to`.
+fn add(mut to: [f32], from: [f32], step: u64, weight: f32) {
+    if step == 1 {
+        // cut to the same length first: then the compiler makes vector instructions from the loop
+        let x = from[..to.len()]
+        for k in 0..to.len() { to[k] += weight * x[k] }
+    } else {
+        for k in 0..to.len() { to[k] += weight * from[k * step] }
+    }
+}
+
+/// Puts every `step`-th number of `from` into `to` where it is larger.
+fn top(mut to: [f32], from: [f32], step: u64) {
+    for k in 0..to.len() { to[k] = larger(to[k], from[k * step]) }
+}
+
+/// One layer: input `x` of size `s`, output of size `d`. The parts of a sum are added in the order input channel, row, column
+/// of the window. The Rust program does the same, so both give the same bits; but this one takes all output values with
+/// one weight after the other, which is much faster.
+pub fn compute(op: Op, x: [f32], s: Shape, d: Shape) -> Vec<f32> {
+    let out = Vec.filled(d.count(), 0.0f32)
+    let win = op.window() ?? return out
+    let pieces = win.pieces(s, d)
+    let (values, plane) = (pieces.len(), s.h * s.w)
+    for o in 0..d.c {
+        let y = out.slice_mut(o * d.h * d.w, (o + 1) * d.h * d.w)
+        match op {
+            .Conv(c) => {
+                let ins = if c.depthwise { 1 } else { s.c }
+                for v in mut y { v = c.bias[o] }
+                for k in 0..ins * values {
+                    let i = if c.depthwise { o } else { k / values }
+                    let weight = c.weights[o * ins * values + k]
+                    for p in pieces[k % values] { add(mut y[p.to..p.to + p.count], x[i * plane + p.from..], win.sw, weight) }
+                }
+                for v in mut y { v = smaller(larger(v, c.lo), c.hi) }
+            }
+            .MaxPool(_) => {
+                for v in mut y { v = std.f32.NEG_INFINITY }
+                for all in pieces { for p in all { top(mut y[p.to..p.to + p.count], x[o * plane + p.from..], win.sw) } }
+            }
+            _ => {
+                for all in pieces { for p in all { add(mut y[p.to..p.to + p.count], x[o * plane + p.from..], win.sw, 1.0) } }
+                for v in mut y { v /= values.to_f32() }
+            }
+        }
+    }
+    out
+}
+
+/// Everything on the CPU in f32, order channel, row, column. Returns every tensor.
+pub fn Net.run(net: Net, input: [f32]) -> Vec<Vec<f32>> fails { text.Trouble } {
+    let want = net.tensors[net.input].1.count()
+    if input.len() < want { fail text.Trouble { text: "${input.len()} numbers for an input of $want" } }
+    let t: Vec<Vec<f32>> = [[] for _ in net.tensors]
+    t[net.input] = input.to_vec()
+    for l in net.layers {
+        let y: Vec<f32> = []
+        if l.op is .Concat { for i in l.inputs { y.append_copy(t[i]) } }
+        else { y = compute(l.op, t[l.inputs[0]], net.tensors[l.inputs[0]].1, net.tensors[l.output].1) }
+        t[l.output] = y
+    }
+    t
+}
+
+/// The same network for pictures given as byte / 255, when it was trained on (byte - mean) * scale per colour.
+pub fn Net.take_bytes(mut net: Net, mean: [f32], scale: [f32]) fails { text.Trouble } {
+    for l in mut net.layers {
+        if !l.inputs.contains(net.input) { continue }
+        let name = l.name.clone()
+        if !(l.op is .Conv(c) && !c.depthwise) { fail text.Trouble { text: "$name: the picture must go into a convolution" } }
+        l.change() { c =>
+            if c.win.pad != [0; 4] && mean.any({ m => m != 0.0 }) {
+                fail text.Trouble { text: "$name: a border around a picture whose zero is not black" }
+            }
+            let area = c.win.kh * c.win.kw
+            let ins = c.weights.len() / c.bias.len() / area
+            if mean.len() != ins || scale.len() != ins {
+                fail text.Trouble { text: "$name: ${mean.len()} means and ${scale.len()} scales for $ins colours" }
+            }
+            for o in 0..c.bias.len() {
+                for i in 0..ins {
+                    let w = c.weights.slice_mut((o * ins + i) * area, (o * ins + i + 1) * area)
+                    c.bias[o] -= sum(w) * mean[i] * scale[i]
+                    for x in mut w { x *= 255.0 * scale[i] }
+                }
+            }
+        }?
+    }
+}
+
+fn Shape.describe(s: Shape) -> str { "${s.c}x${s.h}x${s.w}" }
+
+fn Window.describe(w: Window) -> str {
+    "${w.kh}x${w.kw} step ${w.sh}x${w.sw} pad ${w.pad[0]} ${w.pad[1]} ${w.pad[2]} ${w.pad[3]}"
+}
+
+fn Op.describe(op: Op) -> str {
+    match op {
+        .Conv(c) => {
+            let kind = if c.depthwise { "depthwise" } else { "conv" }
+            "$kind ${c.win.describe()} weights ${c.weights.len()} clamp ${text.number(c.lo)} ${text.number(c.hi)}"
+        }
+        .MaxPool(w) => "maxpool ${w.describe()}"
+        .AvgPool(w) => "avgpool ${w.describe()}"
+        .Concat => "concat"
+    }
+}
+
+/// The layers as text, one per line.
+pub fn Net.describe(net: Net) -> str {
+    let t = "input ${net.tensors[net.input].1.describe()}\n"
+    for l in net.layers {
+        let from = std.text.join(["$i" for i in l.inputs], " ")
+        t.push("${l.output} = ${l.op.describe()} of $from -> ${net.tensors[l.output].1.describe()}\n")
+    }
+    t.push("output ${net.output}${if net.softmax { " softmax" } else { "" }}\n")
+    t
+}
+
+/// From the C library, which Rust uses too: Blood's own `std.f32.exp` may differ from it in the last bit.
+pub extern service Libm { fn expf(x: f32) -> f32 = "expf" }
+
+/// Numbers that add up to 1, from the last layer of a network that names one thing out of many.
+pub fn softmax(x: [f32]) -> Vec<f32> needs { Libm } {
+    let most = std.f32.NEG_INFINITY
+    for v in x { most = larger(most, v) }
+    let e = [Libm.expf(v - most) for v in x]
+    let sum = sum(e)
+    [v / sum for v in e]
+}
+
+/// Rust's sums start at -0, not at 0.
+fn sum(x: [f32]) -> f32 {
+    let sum: f32 = -0.0
+    for v in x { sum += v }
+    sum
+}

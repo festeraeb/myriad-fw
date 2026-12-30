@@ -1,0 +1,70 @@
+/// The programs of the SHAVEs. Their texts are in `kernels/`: a Rust generator writes them (`cargo run --example kernels`
+/// in the Rust tree) with the latencies of the instruction table; `data.KERNELS` holds them.
+///
+/// How the work is laid out in memory is described in spec section 19. In short: pixels hold all their channels, 8 per
+/// vector; a *record* describes one piece of a layer for all SHAVEs, with a part for each saying where it starts and
+/// how many units it does; the *driver* walks through the records. Every SHAVE runs its own copy of the programs, see
+/// `Code`.
+namespace kernels
+
+/// Byte offset of the own parts in a record, one after another for all SHAVEs. Each has two words with two numbers of
+/// 16 bits: block and piece, unit in the piece and number of units (the first of each pair in the upper half).
+pub const OWN: u64 = 80
+/// Bytes of a record that describes work.
+pub const RECORD_BYTES: u64 = OWN + 8 * plan.SHAVES
+
+/// The programs a network needs. Every SHAVE has a copy in its own slice: that is how SHAVEs are known to run their code,
+/// and 12 of them would wait for each other at a single one. The copies of SHAVEs 1 and 2, 3 and 4 and so on have the
+/// memory of both slices between them, so that it is in as few pieces as possible.
+pub struct Code {
+    text: str
+    /// The text assembled for the start of the memory, for its labels.
+    first: asm.Program
+    /// Bytes of a copy, a multiple of 16.
+    pub size: u64
+}
+
+fn Code.new(move text: str) -> Code fails { text.Trouble } {
+    let first = asm.assemble(text, plan.CMX.to_u32())?
+    let size = plan.up(first.bytes.len(), 16)
+    Code { text, first, size }
+}
+
+/// Distance of a label from the beginning of the copy it is in.
+pub fn Code.label(c: Code, name: str) -> u64 fails { text.Trouble } { c.first.label(name)?.to_u64() - plan.CMX }
+
+/// Where the copy of a SHAVE begins: at the end of the slice, or at its start if the number is odd.
+pub fn Code.base(c: Code, shave: u64) -> u64 {
+    let slice = plan.CMX + plan.SLICE * shave
+    if shave % 2 == 0 { slice + plan.SLICE - c.size } else { slice }
+}
+
+/// Address and bytes of all copies.
+pub fn Code.copies(c: Code) -> Vec<(u64, Vec<u8>)> fails { text.Trouble } {
+    [(c.base(n), asm.assemble(c.text, c.base(n).to_u32())?.bytes) for n in 0..plan.SHAVES]
+}
+
+/// The memory of the 12 slices without the copies: first address, end.
+pub fn Code.free(c: Code) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = plan.CMX
+    for n in 0..plan.SHAVES {
+        out.push((from, c.base(n)))
+        from = c.base(n) + c.size
+    }
+    out.push((from, plan.CMX + plan.SHAVES * plan.SLICE))
+    out.retain({ r => r.1 > r.0 })
+    out
+}
+
+/// Every selection of the programs that was asked for: each is assembled once.
+pub struct Programs { known: Map<str, Code> = Map.new() }
+
+/// The driver and the kernels with these names; other names (parts of the driver) are left out.
+pub fn Programs.code(mut p: Programs, names: [str]) -> Code fails { text.Trouble } {
+    let text = ""
+    for (name, source) in data.KERNELS {
+        if name == "driver" || names.any({ n => n == name }) { text.push(source) }
+    }
+    p.known.get_or_insert_with(text.clone(), { => Code.new(text.clone())? })?
+}

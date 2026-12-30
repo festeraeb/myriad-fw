@@ -1,0 +1,141 @@
+namespace plan
+
+fn room() -> Writer { Writer.new(.None, Room { from: 0, to: 1 << 20 }) }
+
+fn words(b: [u8]) -> Vec<u64> { [std.bytes.load_u32_le(b, 4 * k).to_u64() for k in 0..b.len() / 4] }
+
+/// The refusal, or nothing.
+fn said(r: Result<(), text.Trouble>) -> str { if r is .Err(t) { t.text.clone() } else { "" } }
+
+test "covers are complete" {
+    // also flat ones, wider than a list, with less rows than a whole group of pixels needs
+    for (h, w) in [(1u64, 1u64), (13, 13), (28, 28), (48, 48), (55, 55), (111, 111), (96, 96), (3, 1000), (1, 257), (3, 87), (2, 130)] {
+        for per in [1u64, 4] {
+            let next: u64 = 0
+            for c in cover(h, w, per) {
+                assert c.first == next && c.rows > 0 && c.pieces > 0
+                assert c.pieces == 1 || c.rows * w % per == 0
+                next += c.rows * c.pieces
+            }
+            assert next == h
+        }
+    }
+}
+
+test "a cover without a rest is taken if its lists are at least half full" {
+    assert cover(24, 24, 4) == [Cover { first: 0, rows: 8, pieces: 3 }]
+    // 23 rows can only be divided into 23 lists of 24 pixels
+    assert cover(23, 24, 4) == [Cover { first: 0, rows: 10, pieces: 2 }, Cover { first: 20, rows: 3, pieces: 1 }]
+    // exactly half full
+    assert cover(136, 16, 4) == [Cover { first: 0, rows: 8, pieces: 17 }]
+    // 4 rows of 65 pixels are the least that is a multiple of 4
+    assert cover(9, 65, 4) == [Cover { first: 0, rows: 4, pieces: 2 }, Cover { first: 8, rows: 1, pieces: 1 }]
+}
+
+test "the largest weight becomes 127, and a dead channel follows its bias" {
+    assert unit([0.5, -2.54], 0.0) == 2.54 / 127.0
+    assert unit([0.0, 0.0], 0.0) == 1.0
+    assert unit([1e-9], -65536.0) == 2.0
+}
+
+test "weights lie by input, those of 8 outputs together, halves rounded to even" {
+    let win = net.Window { kh: 1, kw: 1, sh: 1, sw: 1 }
+    let k = net.Conv { win, depthwise: false, weights: [2.5, 127.0, -0.75, 1.75], bias: [0.0, 0.0] }
+    // 2 outputs with 2 inputs each; the second lane of the vector has no input
+    let lanes: Vec<Option<u64>> = [.Some(0), .None, .Some(1)]
+    let small = [b.to_i8() for b in block(lanes, k, [1.0, 0.5], 0, true)]
+    assert small == [2, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 4, 0, 0, 0, 0, 0, 0]
+    // 16-bit floats: the first 4 outputs of all lanes, then the others
+    let b = block(lanes, k, [1.0, 0.5], 0, false)
+    let floats = [f16.to_f32(std.bytes.load_u16_le(b, 2 * n)) for n in 0..b.len() / 2]
+    assert floats == [2.5, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 127.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+test "units go to the SHAVE with the least work, the first of equal ones" {
+    let w = room()
+    let a = w.share("x", 14, 10)?
+    assert a[0] == (0, 2) && a[1] == (2, 2) && a[2] == (4, 1) && a[11] == (13, 1)
+    // 0 and 1 have 20 cycles to do, the others 10
+    let b = w.share("x", 10, 5)?
+    assert b[0] == (0, 0) && b[1] == (0, 0) && b[2] == (0, 1) && b[11] == (9, 1)
+    w.wait(0)?
+    assert w.share("x", 1, 5)?[0] == (0, 1)
+    assert (try w.share("fill", 12 * 0xFFFF + 1, 1)) is .Err(_)
+}
+
+test "weights: the largest blocks first, each into the piece with the most room" {
+    let w = room()
+    w.sizes.insert(0, (3, 100))
+    w.sizes.insert(1, (2, 256))
+    assert w.all_weights() == 3 * 112 + 2 * 256
+    let left = w.place_weights([(8, 1000), (2000, 2600)])?
+    assert w.placed.lookup(1) == .Some([16, 272])
+    assert w.placed.lookup(0) == .Some([2000, 2112, 528])
+    assert left == [(640, 1000), (2224, 2600)]
+    assert (try w.place_weights([(0, 300), (1000, 1400)])) is .Err(t) && t.text == "no room for 848 bytes of weights in 2 slices"
+    // a try in which not all fit changes nothing
+    assert w.placed.lookup(1) == .Some([16, 272]) && w.placed.lookup(0) == .Some([2000, 2112, 528])
+}
+
+test "a table that is there already is used again" {
+    let w = room()
+    assert w.table([1, 2, 3], "a")? == 0 && w.table([1, 2], "a")? == 16 && w.table([1, 2, 3], "b")? == 0
+    assert w.used.lookup("a") == .Some(5) && w.used.lookup("b").is_none() && w.parts.len() == 2
+}
+
+test "the last group of pixels is filled up with its last pixel" {
+    let w = room()
+    let v = View { at: 0x1000, pixel: 16, row: 100 }
+    let win = Windows { kh: 1, kw: 1, sh: 2, sw: 1, top: 0, left: 0 }
+    let p = w.positions(Cover { first: 0, rows: 2, pieces: 1 }, 3, 4, 2, win, v, v)?
+    assert p.groups == 2
+    // two more in the first list, because the kernels read a little past its end
+    assert words(w.parts[0].1) == [0, 16, 32, 200, 216, 232, 232, 232, 232, 232]
+    assert words(w.parts[1].1) == [0, 16, 32, 100, 116, 132, 132, 132]
+}
+
+test "zeros in steps of 8 bytes, 16 at a time" {
+    let w = room()
+    for (at, step, bytes) in [(4i64, 8u64, 16u64), (8, 12, 16), (8, 8, 24)] { assert (try w.fill(at, step, bytes, 1)) is .Err(_) }
+    w.fill(0x7000_0008, 120, 48, 30)?
+    assert w.records.len() == kernels.RECORD_BYTES
+    let r = words(w.records)
+    assert r[2] == 0x7000_0008 && r[3] == 120 && r[4] == 3
+    // 30 rows for 12 SHAVEs: 3 for the first 6, then 2; every SHAVE has two words, the second is its first row and how many
+    let own = r.view_of()[kernels.OWN / 4..]
+    assert own[1] == 3 && own[3] == 3 << 16 | 3 && own[23] == 28 << 16 | 2
+}
+
+test "parts are joined where they touch, and never lie over each other" {
+    assert join([(20, [3]), (10, [1]), (11, [2, 2])])? == [(10, [1, 2, 2]), (20, [3])]
+    assert (try join([(10, [1, 1]), (11, [2])])) is .Err(_)
+}
+
+test "what does not fit into a record is refused" {
+    let w = room()
+    let v = View { at: 0, pixel: 16, row: 0x10_0000 }
+    let win = Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 }
+    assert said(try w.largest(v, v, 8, 0xFFFF * 13, 1, win)) == "max9: a layer is too large for one record"
+    assert said(try w.largest(v, v, 8, 1, 1, Windows { kh: 5, kw: 3, ..win })) == "a window of 5x3 is too large for max9"
+}
+
+/// Three 16-bit floats of the first table, from place `n` on.
+fn three(w: Writer, n: u64) -> Vec<f32> { [f16.to_f32(std.bytes.load_u16_le(w.parts[0].1, 2 * (n + l))) for l in 0u64..3] }
+
+test "a factor above the largest 16-bit float becomes that" {
+    let v = View { at: 0, pixel: 16, row: 16 }
+    let win = net.Window { kh: 1, kw: 1, sh: 1, sw: 1 }
+    let one = Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 }
+    let scale = Scale { input: 1.0 / 1048576.0, output: 1.0 }
+    // 2^20 times the weights; the table with them comes before that with the limits
+    let w = room()
+    w.depthwise(v, v, 1, 1, one, net.Conv { win, depthwise: true, weights: [1.0, -1.0, 0.0078125], bias: [0.0, 0.0, 0.0] }, scale)?
+    assert three(w, 0) == [65504.0, -65504.0, 8192.0]
+    // the third vector of the limits is the number of the program
+    let w = room()
+    w.mean(View { row: 32, ..v }, v, 8, 1, 2, 1048576.0)?
+    assert three(w, 16) == [65504.0, 65504.0, 65504.0]
+    let w = room()
+    w.mean(View { row: 32, ..v }, v, 8, 1, 2, 8192.0)?
+    assert three(w, 16) == [4096.0, 4096.0, 4096.0]
+}

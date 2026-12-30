@@ -1,0 +1,373 @@
+/// A folder with a network and pictures to try it on: `model.onnx`, `meta.json` ("mean" and "scale" of the colours, value =
+/// (byte - mean) * scale; optional "classes", and for a network that finds things "bars", "stride", "box_function",
+/// "box_unit", "overlap"; "fit" says how a picture is made to fit), `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit
+/// floats, the answers of another program), `labels.csv` (number, class, ...), `ranges.txt` (measured when it is missing, with
+/// the pictures in `calibration/` if there are any, otherwise with those in `inputs/`).
+namespace folder
+
+pub struct Folder {
+    dir: str
+    /// The network as it is in the file, and one that takes the bytes of a picture.
+    pub float: net.Net
+    pub net: net.Net
+    mean: Vec<f32>
+    scale: Vec<f32>
+    pub labels: Vec<u64>
+    pub classes: Vec<str>
+    /// What goes along with the compiled network for whoever reads its answers.
+    pub notes: Vec<(str, str)>
+}
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { text.Trouble } {
+    std.sys.Fs.read(path) catch { e => fail text.Trouble { text: "$path: ${e.kind.message()}" } }
+}
+
+pub fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { text.Trouble } {
+    let b = read(path)?
+    [std.f32.from_bits(std.bytes.load_u32_le(b, 4 * k)) for k in 0..b.len() / 4]
+}
+
+// ---- meta.json. As in Rust, and like there not more than needed: it is not a check of every detail of the format. In all
+// these functions `at` is a place in the text, which goes on behind what was read.
+
+/// Whether the text has byte `b` at `at`.
+fn is(t: str, at: u64, b: u8) -> bool { at < t.len() && t.byte(at) == b }
+
+/// Goes on behind white space, and behind the bytes of `also`.
+fn skip(t: str, mut at: u64, also: [u8] = "") {
+    while at < t.len() {
+        let c = std.text.Chars { s: t, at }
+        let now = c.next() ?? return
+        if !std.text.is_whitespace(now) && !also.any({ b => b.to_u32() == now }) { return }
+        at = c.at
+    }
+}
+
+/// Whether a character of white space begins at `at`.
+fn is_space(t: str, at: u64) -> bool {
+    let end = at
+    if std.text.is_char_boundary(t, at) { skip(t, mut end) }
+    end > at
+}
+
+/// Without the white space at both ends.
+fn trim(t: str) -> str {
+    let from: u64 = 0
+    skip(t, mut from)
+    let (end, at) = (from, from)
+    while at < t.len() {
+        let c = std.text.Chars { s: t, at }
+        let now = c.next() ?? break
+        at = c.at
+        if !std.text.is_whitespace(now) { end = at }
+    }
+    t[from..end].clone()
+}
+
+/// Place of the first of the bytes `ends`.
+fn first(t: str, at: u64, ends: [u8]) -> Option<u64> { std.text.find_byte_from(t, at, { b => ends.any({ e => e == b }) }) }
+
+/// A text from behind its first quote.
+fn quoted(t: str, mut at: u64) -> Option<str> {
+    let out = ""
+    loop {
+        let n = first(t, at, "\"\\")?
+        out.push(t[at..n])
+        at = n + 1
+        if t.byte(n) == '"' { return .Some(out) }
+        if at == t.len() { return .None }
+        at += 1
+        let c: std.text.Char = match t.byte(at - 1) {
+            'n' => 10
+            't' => 9
+            'r' => 13
+            'b' => 8
+            'f' => 12
+            'u' => character(t, mut at)?
+            '"' => 34
+            '\\' => 92
+            '/' => 47
+            _ => return .None
+        }
+        std.text.push_char(mut out, c)
+    }
+}
+
+/// What stands behind `\u`: four digits, or twice that with another `\u` between them for the characters beyond the first 65536.
+fn character(t: str, mut at: u64) -> Option<std.text.Char> {
+    let high = four(t, mut at)?
+    if high < 0xD800 || high >= 0xE000 { return .Some(std.text.Char(high)) }
+    if high >= 0xDC00 || !is(t, at, '\\') || !is(t, at + 1, 'u') { return .None }
+    at += 2
+    let low = four(t, mut at)?
+    if low < 0xDC00 || low >= 0xE000 { return .None }
+    let c = 0x1_0000 + (high - 0xD800 << 10) + (low - 0xDC00)
+    .Some(std.text.Char(c))
+}
+
+fn four(t: str, mut at: u64) -> Option<u32> {
+    if at + 4 > t.len() || !std.text.is_char_boundary(t, at + 4) { return .None }
+    at += 4
+    .Some((std.num.parse_u64_radix(t[at - 4..at], 16) ?? return .None).to_u32())
+}
+
+/// Goes on behind a value, however deep that is.
+fn behind(t: str, mut at: u64) -> bool {
+    let depth: i64 = 0
+    loop {
+        skip(t, mut at, if depth > 0 { ",:" } else { "" })
+        if at == t.len() { return false }
+        match t.byte(at) {
+            '"' => {
+                at += 1
+                if quoted(t, mut at).is_none() { return false }
+            }
+            '[' | '{' => {
+                depth += 1
+                at += 1
+            }
+            ']' | '}' => {
+                depth -= 1
+                at += 1
+            }
+            _ => {
+                // a number or a word goes on to white space or one of these
+                while !is(t, at, ',') && !is(t, at, ']') && !is(t, at, '}') && !is_space(t, at) {
+                    at += 1
+                    if at == t.len() { return false }
+                }
+            }
+        }
+        if depth <= 0 { return true }
+    }
+}
+
+/// Goes to the value of a key of the outermost object.
+fn find(json: str, name: str) -> Option<u64> {
+    let at: u64 = 0
+    skip(json, mut at)
+    if !is(json, at, '{') { return .None }
+    at += 1
+    loop {
+        skip(json, mut at, ",")
+        if !is(json, at, '"') { return .None }
+        at += 1
+        let key = quoted(json, mut at)?
+        skip(json, mut at)
+        if !is(json, at, ':') { return .None }
+        at += 1
+        skip(json, mut at)
+        if key == name { return .Some(at) }
+        if !behind(json, mut at) { return .None }
+    }
+}
+
+/// The list `"name": [..]`, item by item; items are numbers or texts.
+fn list(json: str, name: str) -> Option<Vec<str>> {
+    let at = find(json, name)?
+    if !is(json, at, '[') { return .None }
+    at += 1
+    let out: Vec<str> = []
+    loop {
+        skip(json, mut at, ",")
+        if is(json, at, ']') { return .Some(out) }
+        if is(json, at, '"') {
+            at += 1
+            out.push(quoted(json, mut at)?)
+        } else {
+            let end = first(json, at, ",]")?
+            out.push(trim(json[at..end]))
+            at = end
+        }
+    }
+}
+
+/// The number or text `"name": ..`.
+fn item(json: str, name: str) -> Option<str> {
+    let at = find(json, name)?
+    if !is(json, at, '"') { return .Some(trim(json[at..first(json, at, ",}\n")?])) }
+    at += 1
+    quoted(json, mut at)
+}
+
+/// With a space for every control character.
+fn one_line(t: str) -> str {
+    let out = ""
+    for c in t.chars() { std.text.push_char(mut out, if c < 32 || (c >= 127 && c < 160) { std.text.Char(32) } else { c }) }
+    out
+}
+
+/// Numbers as Rust lists them.
+fn described(x: [f32]) -> str {
+    let all: Vec<str> = []
+    for v in x {
+        let short = text.number(v)
+        let far = v != 0.0 && (v.abs() < 1e-4 || v.abs() >= 1e16)
+        all.push(if far { "$v" } else if v.is_finite() && !short.contains(".") { "$short.0" } else { short })
+    }
+    "[${std.text.join(all, ", ")}]"
+}
+
+/// The facts for whoever reads the answers, one to a line of the compiled network's text (so none has a line break in it).
+fn notes(meta: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if item(meta, "fit") is .Some(f) { out.push(("fit", f.clone())) }
+    for (from, to) in [("classes", "class"), ("bars", "bar")] {
+        for x in list(meta, from) ?? [] { out.push((to.clone(), x.clone())) }
+    }
+    if item(meta, "box_function") is .Some(function) {
+        out.push(("stride", item(meta, "stride") ?? ""))
+        out.push(("box", "$function ${item(meta, "box_unit") ?? ""}"))
+        out.push(("overlap", item(meta, "overlap") ?? ""))
+    }
+    [(k.clone(), one_line(v)) for (k, v) in out]
+}
+
+fn numbers(meta: str, name: str) -> Vec<f32> fails { text.Trouble } {
+    let l = list(meta, name) ?? fail text.Trouble { text: "meta.json: no $name" }
+    [std.num.parse_f32(x) ?? fail text.Trouble { text: "meta.json: $name: $x" } for x in l]
+}
+
+/// The right class of every picture, from a table with a line of names on top; the class is the second column.
+fn labels(table: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lines = table.lines()
+    for k in 1..lines.len() {
+        let w = lines[k].split(",")
+        if w.len() > 1 { out.push(std.num.parse_u64(w[1]) ?? continue) }
+    }
+    out
+}
+
+pub fn Folder.open(dir: str) -> Folder needs { std.sys.Fs } fails { text.Trouble } {
+    let float = net.Net.from_onnx(onnx.read(read("$dir/model.onnx")?)?)?
+    let file = read("$dir/meta.json")?
+    let meta = std.bytes.to_str(file) catch { _ => fail text.Trouble { text: "meta.json is not text" } }
+    let end: u64 = 0
+    let whole = behind(meta, mut end)
+    skip(meta, mut end)
+    if !whole || end < meta.len() { fail text.Trouble { text: "meta.json is not JSON" } }
+    let (mean, scale) = (numbers(meta, "mean")?, numbers(meta, "scale")?)
+    let colours = float.tensors[float.input].1.c
+    if mean.len() != colours || scale.len() != colours || !mean.all({ x => x.is_finite() }) || !scale.all({ x => x.is_finite() && x != 0.0 }) {
+        fail text.Trouble { text: "meta.json: mean ${described(mean)} and scale ${described(scale)} for $colours values per pixel" }
+    }
+    let own = float.clone()
+    own.take_bytes(mean, scale)?
+    // a network without right answers (one that finds things) has no such file
+    let table = std.sys.Fs.read_text("$dir/labels.csv") catch { _ => "" }
+    Folder {
+        dir: dir.clone(), float, net: own, mean, scale
+        labels: labels(table), classes: list(meta, "classes") ?? [], notes: notes(meta)
+    }
+}
+
+/// `FOLDER/WHERE/007.f32` for picture 7.
+fn numbered(dir: str, k: u64) -> str { "$dir/${k / 100}${k / 10 % 10}${k % 10}.f32" }
+
+/// Input of picture `k` as the network in the file wants it.
+pub fn Folder.input(f: Folder, k: u64) -> Vec<f32> needs { std.sys.Fs } fails { text.Trouble } {
+    f.numbers(numbered("${f.dir}/inputs", k), f.net.input)?
+}
+
+/// The answer of another program to picture `k`.
+pub fn Folder.output(f: Folder, k: u64) -> Vec<f32> needs { std.sys.Fs } fails { text.Trouble } {
+    f.numbers(numbered("${f.dir}/outputs", k), f.net.output)?
+}
+
+/// A file that has as many numbers as the tensor.
+fn Folder.numbers(f: Folder, path: str, tensor: u64) -> Vec<f32> needs { std.sys.Fs } fails { text.Trouble } {
+    let (x, n) = (floats(path)?, f.net.tensors[tensor].1.count())
+    if x.len() != n { fail text.Trouble { text: "$path: ${x.len()} numbers instead of $n" } }
+    x
+}
+
+/// Picture `k`: 1 byte per value, colours of a pixel together.
+pub fn Folder.picture(f: Folder, k: u64) -> Vec<u8> needs { std.sys.Fs } fails { text.Trouble } { f.to_bytes(f.input(k)?) }
+
+fn Folder.to_bytes(f: Folder, x: [f32]) -> Vec<u8> {
+    let c = f.mean.len()
+    let area = x.len() / c
+    [std.f32.round(x[i % c * area + i / c] / f.scale[i % c] + f.mean[i % c]).to_u8() for i in 0..x.len()]
+}
+
+/// What `net` wants: byte / 255, colour after colour.
+pub fn Folder.unit(f: Folder, picture: [u8]) -> Vec<f32> {
+    let c = f.mean.len()
+    let area = picture.len() / c
+    [picture[i % area * c + i / area].to_f32() / 255.0 for i in 0..picture.len()]
+}
+
+/// Largest values with the first `n` pictures; without `n` those in `ranges.txt`, or of 4 pictures, or of all the pictures
+/// kept for this.
+pub fn Folder.ranges(f: Folder, n: Option<u64>) -> compile.Ranges needs { std.sys.Fs } fails { text.Trouble } {
+    let kept: Option<str> = try std.sys.Fs.read_text("${f.dir}/ranges.txt")
+    if n.is_none() && kept is .Some(t) { return compile.Ranges.read(t)? }
+    let dir = "${f.dir}/calibration"
+    let all: u64 = 4
+    if (try std.sys.Fs.list(dir)) is .Ok(files) { all = files.count({ e => e.name.len() > 4 && e.name.ends_with(".f32") }) } else { dir = "${f.dir}/inputs" }
+    let r = compile.Ranges {}
+    for k in 0..n ?? all { r.add(f.net, f.net.run(f.unit(f.to_bytes(f.numbers(numbered(dir, k), f.net.input)?)))?) }
+    if r.tensors.is_empty() { fail text.Trouble { text: "ranges need a picture" } }
+    r
+}
+
+/// The network for the chip, with the facts for whoever reads its answers.
+pub fn Folder.compile(f: Folder, r: compile.Ranges, o: compile.Options) -> image.Image fails { text.Trouble } {
+    let (names, numbers) = (f.classes.len(), f.net.tensors[f.net.output].1.count())
+    if names > 0 && names != numbers && !f.notes.any({ n => n.0 == "box" }) {
+        fail text.Trouble { text: "meta.json: $names classes for a network that gives $numbers numbers" }
+    }
+    let i = compile.compile(f.net, r, o)?
+    i.notes.append_cloned(f.notes)
+    i
+}
+
+/// Writes the ranges into the folder, so that they are the same next time.
+pub fn Folder.keep(f: Folder, r: compile.Ranges) needs { std.sys.Fs } fails { text.Trouble } {
+    write("${f.dir}/ranges.txt", std.bytes.of_str(r.text(f.net)))?
+}
+
+/// Writes into the file itself: `Fs.write` would put a new file, readable by its owner only, in place of the old one or of
+/// a link.
+pub fn write(path: str, data: [u8]) needs { std.sys.Fs } fails { text.Trouble } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch { e => fail text.Trouble { text: "$path: ${e.kind.message()}" } }
+}
+
+/// Number of the largest value, the last one if there are several.
+pub fn top(x: [f32]) -> u64 {
+    let best: u64 = 0
+    for k in 1..x.len() { if order(x[k]) >= order(x[best]) { best = k } }
+    best
+}
+
+/// A number that grows with `x`, for every bit pattern: -0 comes before 0, and what is not a number at the ends.
+fn order(x: f32) -> i32 {
+    let b = x.to_bits()
+    (if b >> 31 == 1 { b ^ 0x7FFF_FFFF } else { b }).to_i32()
+}
+
+/// Comparison of answers with those of another program.
+@derive(Copy, Show)
+pub struct Score { pub pictures: u64 = 0, pub largest_difference: f32 = 0.0, pub same_class: u64 = 0, pub right_class: u64 = 0 }
+
+/// The larger difference. An answer that is no number is the worst of all; `net.larger` would forget it.
+fn worse(a: f32, b: f32) -> f32 { if a.is_nan() || b.is_nan() { std.f32.NAN } else { net.larger(a, b) } }
+
+pub fn Score.add(mut s: Score, got: [f32], want: [f32], label: Option<u64>) {
+    s.pictures += 1
+    for k in 0..std.num.min(got.len(), want.len()) { s.largest_difference = worse(s.largest_difference, (got[k] - want[k]).abs()) }
+    if top(got) == top(want) { s.same_class += 1 }
+    if label == .Some(top(got)) { s.right_class += 1 }
+}
+
+pub fn Score.join(mut s: Score, o: Score) {
+    s.pictures += o.pictures
+    s.largest_difference = worse(s.largest_difference, o.largest_difference)
+    s.same_class += o.same_class
+    s.right_class += o.right_class
+}

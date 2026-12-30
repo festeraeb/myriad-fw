@@ -1,0 +1,97 @@
+/// The compiler for the open firmware of the Movidius NCS1 stick (chip Myriad 2 MA2450). It also shows the layers of a
+/// network, computes it on the CPU, and assembles single programs for the vector cores, the SHAVEs.
+namespace shave_nn
+
+const USAGE: str = "compile FOLDER OUT.shvn [options]   the network in a folder for the stick
+    more=70180000,701f4000          also use the memory above the slices; the firmware variant for large networks has it free
+    timing                          stop after every step, to measure it
+    calibrate=N                     measure the ranges of all tensors with N pictures instead of reading ranges.txt
+    only to try something else than what is chosen: weights=SLICES strips=LAYER,LAYER,N bytes=TENSOR half (16-bit weights)
+net FILE.onnx                       the layers of a network
+net FILE.onnx INPUT.f32             its answer on the CPU, one number per line
+ranges FOLDER [N]                   largest values of all tensors and sums as in ranges.txt; with N measured with the first
+                                    N pictures
+asm FILE.shv [ADDRESS] [OUT.bin]    a kernel as bytes for an address (hexadecimal, default 70000000):
+                                    labels, sizes and cycles; the bytes go to OUT.bin"
+
+@derive(Copy)
+struct Usage {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run(std.os.args()) }
+}
+
+/// Gives the exit code: 0 done, 1 failed, 64 not understood.
+fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (code, what): (u8, str) = try {
+        act(args)?
+        return 0
+    } catch {
+        Usage {} => (64, USAGE.clone())
+        text.Trouble { text } => (1, "Error: $text")
+        e => (1, "Error: ${e.path}: ${e.kind.message()}")
+    }
+    std.sys.Stdio.eprintln(what)
+    code
+}
+
+fn act(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { text.Trouble, std.sys.IoError, Usage } {
+    match (if args.is_empty() { "" } else { args[0] }, args.len()) {
+        ("compile", n) if n > 2 => compile_folder(args[1], args[2], args[3..])?
+        ("net", 2) => std.sys.Stdio.write_out(network(args[1])?.describe())?
+        ("net", 3) => {
+            let n = network(args[1])?
+            let all = n.run(folder.floats(args[2])?)?
+            let out = std.bytes.Bytes.new()
+            for v in all[n.output] { out.push_str("${text.number(v)}\n") }
+            std.sys.Stdio.write_out(out)?
+        }
+        ("ranges", 2) => print_ranges(args[1], .None)?
+        ("ranges", 3) => print_ranges(args[1], .Some(std.num.parse_u64(args[2]) ?? fail Usage {}))?
+        ("asm", n) if n > 1 && n < 5 => assemble(args[1..])?
+        _ => fail Usage {}
+    }
+}
+
+fn compile_folder(dir: str, out: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { text.Trouble, std.sys.IoError } {
+    let measure: Option<u64> = .None
+    for w in words {
+        let name = w.split("=")[0]
+        if name == "calibrate" { measure = .Some(std.num.parse_u64(w[name.len() + 1..]) ?? fail text.Trouble { text: w.clone() }) }
+        else if !["half", "timing", "weights", "strips", "bytes", "more"].any({ o => o == name }) {
+            fail text.Trouble { text: "unknown option $w" }
+        }
+    }
+    let f = folder.Folder.open(dir)?
+    let o = compile.Options.from_words(words)?
+    let i = f.compile(f.ranges(measure)?, o)?
+    let bytes: u64 = 0
+    for (_, b) in i.parts { bytes += b.len() }
+    folder.write(out, i.to_bytes())?
+    std.sys.Stdio.write_out("image: $bytes bytes in ${i.parts.len()} parts\n")?
+    for (k, v) in i.notes { if ["memory", "strips", "bytes"].any({ x => x == k }) { std.sys.Stdio.write_out("$k: $v\n")? } }
+}
+
+fn network(file: str) -> net.Net needs { std.sys.Fs } fails { text.Trouble } { net.Net.from_onnx(onnx.read(folder.read(file)?)?)? }
+
+fn print_ranges(dir: str, n: Option<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { text.Trouble, std.sys.IoError } {
+    let f = folder.Folder.open(dir)?
+    std.sys.Stdio.write_out(f.ranges(n)?.text(f.net))?
+}
+
+/// FILE.shv [ADDRESS] [OUT.bin]
+fn assemble(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { text.Trouble, std.sys.IoError } {
+    let source = std.sys.Fs.read_text(args[0]) catch {
+        std.Malformed { .. } => fail text.Trouble { text: "${args[0]}: not a text" }
+        e => fail e
+    }
+    let p = asm.assemble(source, if args.len() > 1 { address(args[1])? } else { plan.CMX.to_u32() })?
+    std.sys.Stdio.write_out(listing.of(p)?)?
+    if args.len() > 2 { folder.write(args[2], p.bytes)? }
+}
+
+fn address(t: str) -> u32 fails { text.Trouble } {
+    let a = std.num.parse_u64_radix(std.text.strip_prefix(t, "0x") ?? t.clone(), 16) ?? std.u64.MAX
+    if a > 0xFFFF_FFFF { fail text.Trouble { text: "$t: not an address" } }
+    a.to_u32()
+}

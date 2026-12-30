@@ -1,0 +1,752 @@
+/// From a network to an `Image`: strips, factors, addresses, and from them the tables and the work list.
+namespace compile
+
+/// Sums inside the kernels are kept below this (the largest 16-bit float is 65504).
+const LARGEST_SUM: f32 = 16000.0
+/// Values are stored at most this much larger than they are, unless all of a tensor are below 1: then its largest becomes this.
+const LARGEST_FACTOR: f32 = 16.0
+
+pub struct Options {
+    /// Weights of 1 byte for convolutions.
+    pub small: bool = true
+    /// Slices that hold weights, from slice 0 on: how many. Without a number as few as possible; the last of them is then
+    /// shared with tensors.
+    pub weights: Option<u64> = .None
+    /// Memory for tensors besides what is left in slices 0 to 11: (from, to).
+    pub more: Vec<(u64, u64)> = []
+    /// Stop after every step, to measure it.
+    pub timing: bool = false
+    /// Compute the steps from the first layer to the second in this many strips of rows (names of layers). Without these
+    /// and without `bytes` the compiler chooses both.
+    pub strips: Vec<(str, str, u64)> = []
+    /// Tensors kept with 1 byte per value (names).
+    pub bytes: Vec<str> = []
+    /// Use only so many bytes of memory for tensors: tests small networks in strips.
+    room: u64 = 0xFFFF_FFFF
+}
+
+/// From words like `half`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
+/// something else is left alone.
+pub fn Options.from_words(words: [str]) -> Options fails { text.Trouble } {
+    let o = Options {}
+    for w in words {
+        let bad = text.Trouble { text: "cannot read $w" }
+        let at = w.find("=") ?? w.len()
+        let value = if at < w.len() { w[at + 1..].clone() } else { "" }
+        let list = value.split(",")
+        match w[..at] {
+            "half" if value == "" => { o.small = false }
+            "timing" if value == "" => { o.timing = true }
+            "weights" => { o.weights = .Some(std.num.parse_u64(value) ?? fail bad) }
+            "bytes" => o.bytes.push(value)
+            "strips" if list.len() == 3 => o.strips.push((list[0].clone(), list[1].clone(), std.num.parse_u64(list[2]) ?? fail bad))
+            "more" if list.len() == 2 => o.more.push((address(list[0]) ?? fail bad, address(list[1]) ?? fail bad))
+            "strips" | "more" | "half" | "timing" => fail bad
+            _ => {}
+        }
+    }
+    o
+}
+
+/// 32 bits in hexadecimal, without 0x.
+fn address(t: str) -> Option<u64> {
+    let a = std.num.parse_u64_radix(t, 16) ?? return .None
+    if a <= 0xFFFF_FFFF { .Some(a) } else { .None }
+}
+
+/// What a network computes with real pictures: largest value of every tensor, and the largest sum inside every
+/// convolution when nothing cancels; for one that is not depthwise with the units of `plan.unit`. Measured once, kept in a
+/// file.
+@derive(Eq)
+pub struct Ranges { pub tensors: Vec<f32> = [], pub sums: Vec<f32> = [] }
+
+/// `all`: every tensor of one picture, as `Net.run` gives them.
+pub fn Ranges.add(mut r: Ranges, n: net.Net, all: [Vec<f32>]) {
+    while r.tensors.len() < n.tensors.len() { r.tensors.push(0.0) }
+    while r.sums.len() < n.layers.len() { r.sums.push(0.0) }
+    for k in 0..all.len() { for x in all[k] { r.tensors[k] = net.larger(r.tensors[k], x.abs()) } }
+    for k in 0..n.layers.len() {
+        let l = n.layers[k]
+        let .Conv(c) = l.op else { continue }
+        let per = c.weights.len() / c.bias.len()
+        let (weights, bias) = (c.weights.clone(), c.bias.clone())
+        for o in 0..bias.len() {
+            let own = weights.slice_mut(o * per, (o + 1) * per)
+            let u = if c.depthwise { 1.0 } else { plan.unit(own, bias[o]) }
+            for w in mut own { w = w.abs() / u }
+            bias[o] = bias[o].abs() / u
+        }
+        let op = net.Op.Conv(net.Conv { win: c.win, depthwise: c.depthwise, weights, bias })
+        let x = [v.abs() for v in all[l.inputs[0]]]
+        for y in net.compute(op, x, n.tensors[l.inputs[0]].1, n.tensors[l.output].1) { r.sums[k] = net.larger(r.sums[k], y) }
+    }
+}
+
+/// One line per tensor and layer: the number as the bits of a 32-bit float, readable behind it.
+pub fn Ranges.text(r: Ranges, n: net.Net) -> str {
+    let t = ""
+    for k in 0..r.tensors.len() { t.push(line("tensor", k, r.tensors[k], n.tensors[k].0)) }
+    for k in 0..r.sums.len() { t.push(line("sum", k, r.sums[k], n.layers[k].name)) }
+    t
+}
+
+fn line(kind: str, k: u64, x: f32, name: str) -> str {
+    "$kind $k ${std.text.fmt_hex_u64(x.to_bits().to_u64(), 8)} # ${text.number(x)} $name\n"
+}
+
+pub fn Ranges.read(t: str) -> Ranges fails { text.Trouble } {
+    let r = Ranges {}
+    for l in t.lines() {
+        let w = std.text.split_whitespace(text.plain(l))
+        if w.len() < 3 { continue }
+        let bad = text.Trouble { text: "ranges: $l" }
+        let k = std.num.parse_u64(w[1]) ?? fail bad
+        let bits = std.num.parse_u64_radix(w[2], 16) ?? fail bad
+        if (w[0] != "tensor" && w[0] != "sum") || bits > 0xFFFF_FFFF { fail bad }
+        let have = if w[0] == "tensor" { r.tensors.len() } else { r.sums.len() }
+        if k != have { fail text.Trouble { text: "ranges: $l: not in order" } }
+        let x = std.f32.from_bits(bits.to_u32())
+        if w[0] == "tensor" { r.tensors.push(x) } else { r.sums.push(x) }
+    }
+    r
+}
+
+/// First and last step that uses a store. Nothing uses it as long as the first is behind the last.
+@derive(Copy, Eq, Show)
+struct Life { first: u64 = std.u64.MAX, last: u64 = 0 }
+
+fn Life.used(l: Life) -> bool { l.first <= l.last }
+
+/// Whether both are there at the same time.
+fn Life.meets(l: Life, o: Life) -> bool { l.first <= o.last && o.first <= l.last }
+
+/// Pixels of zeros around a store.
+@derive(Copy, Eq, Show)
+struct Border { above: u64 = 0, left: u64 = 0, below: u64 = 0, right: u64 = 0 }
+
+fn Border.any(b: Border) -> bool { b.above + b.left + b.below + b.right > 0 }
+
+/// A piece of memory that holds a tensor (or several, side by side in the channels), or some of its rows.
+pub struct Store {
+    pub name: str
+    pub shape: net.Shape
+    factor: f32 = 1.0
+    bytes: bool = false
+    /// Zeros needed around it.
+    border: Border = Border {}
+    view: plan.View = plan.View {}
+    /// Bytes from its first to its last, and how far in the pixel (0, 0) is.
+    size: u64 = 0
+    inner: u64 = 0
+    life: Life = Life {}
+}
+
+fn Store.begin(t: Store) -> u64 { t.view.at - t.inner }
+
+fn Store.end(t: Store) -> u64 { t.view.at - t.inner + t.size }
+
+fn Store.overlaps(t: Store, o: Store) -> bool { t.begin() < o.end() && o.begin() < t.end() }
+
+/// The tensor from channel `c` and row `row` on.
+fn Store.part(t: Store, c: u64, row: u64) -> plan.View { plan.View { at: t.view.at + row * t.view.row + c * t.view.size(), ..t.view } }
+
+fn Store.port(t: Store) -> image.Port { image.Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) } }
+
+@derive(Copy)
+pub struct Step {
+    pub layer: u64
+    /// The store that is read, and its first channel that is.
+    src: u64
+    from: u64
+    /// The store that is written, and the first channel and row that are.
+    dst: u64
+    to: (u64, u64)
+    /// The row of the whole tensor it begins with.
+    row: u64
+    out: net.Shape
+    win: plan.Windows
+}
+
+/// The store of a whole tensor.
+fn store(n: net.Net, tensor: u64) -> Store { Store { name: n.tensors[tensor].0.clone(), shape: n.tensors[tensor].1 } }
+
+/// Stores and steps of a network, tensors that are joined share a store. The first store is the input.
+fn lower(n: net.Net) -> (Vec<Store>, Vec<Step>) fails { text.Trouble } {
+    // where a tensor lies: store and first channel
+    let place: Vec<Option<(u64, u64)>> = [.None for _ in n.tensors]
+    place[n.input] = .Some((0, 0))
+    let stores: Vec<Store> = [store(n, n.input)]
+    for l in n.layers {
+        if !(l.op is .Concat) { continue }
+        let channel: u64 = 0
+        for i in l.inputs {
+            if channel % 8 != 0 || place[i].is_some() {
+                fail text.Trouble { text: "${l.name}: parts must be whole vectors of 8 channels and belong to one layer" }
+            }
+            place[i] = .Some((stores.len(), channel))
+            channel += n.tensors[i].1.c
+        }
+        if place[l.output].is_some() {
+            fail text.Trouble { text: "${l.name}: joined tensors that are joined again are not supported" }
+        }
+        place[l.output] = .Some((stores.len(), 0))
+        stores.push(store(n, l.output))
+    }
+    for k in 0..n.tensors.len() {
+        if place[k].is_some() { continue }
+        place[k] = .Some((stores.len(), 0))
+        stores.push(store(n, k))
+    }
+    let place = [p ?? (0, 0) for p in place]
+    let steps: Vec<Step> = []
+    for k in 0..n.layers.len() {
+        let l = n.layers[k]
+        let w = l.op.window() ?? continue
+        let ((src, from), (dst, channel)) = (place[l.inputs[0]], place[l.output])
+        let win = plan.Windows { kh: w.kh, kw: w.kw, sh: w.sh, sw: w.sw, top: -w.pad[0].to_i64(), left: -w.pad[1].to_i64() }
+        steps.push(Step { layer: k, src, from, dst, to: (channel, 0), row: 0, out: n.tensors[l.output].1, win })
+    }
+    let (out, first) = place[n.output]
+    if out == 0 || first != 0 { fail text.Trouble { text: "the output of the network must be computed by a layer of its own" } }
+    if steps.is_empty() || steps[steps.len() - 1].dst != out || stores[out].shape != n.tensors[n.output].1 {
+        fail text.Trouble { text: "the output of the network must be what its last layer computes" }
+    }
+    (stores, steps)
+}
+
+/// The largest power of two that keeps `value` times it below `most`, as a new bound for `top`.
+fn limit(mut top: f32, value: f32, most: f32) {
+    if value > 0.0 { top = net.smaller(top, power(most / value)) }
+}
+
+/// Factors between stored and true values: sums must fit into 16-bit floats, bytes hold 0 to 1. `largest`: the largest
+/// value in every store.
+fn scale(n: net.Net, mut stores: Vec<Store>, steps: [Step], ranges: Ranges, largest: [f32]) {
+    // a max pool keeps the values, so its input and output share the factor
+    let same = [k for k in 0..stores.len()]
+    let changed = true
+    while changed {
+        changed = false
+        for s in steps {
+            if !(n.layers[s.layer].op is .MaxPool(_)) || same[s.src] == same[s.dst] { continue }
+            let m = std.num.min(same[s.src], same[s.dst])
+            same[s.src] = m
+            same[s.dst] = m
+            changed = true
+        }
+    }
+    let value = Vec.filled(stores.len(), 0.0f32)
+    for k in 0..stores.len() { value[same[k]] = net.larger(value[same[k]], largest[k]) }
+    let top = [if x > 0.0 && x < 1.0 { power(LARGEST_FACTOR / net.larger(x, 1e-20)) } else { LARGEST_FACTOR } for x in value]
+    for k in 0..stores.len() { limit(mut top[same[k]], largest[k], LARGEST_SUM) }
+    for s in steps {
+        match n.layers[s.layer].op {
+            // a depthwise convolution sums up in the scale of its output, the others in the scale of the input
+            .Conv(c) => limit(mut top[same[if c.depthwise { s.dst } else { s.src }]], ranges.sums[s.layer], LARGEST_SUM)
+            .AvgPool(w) => limit(mut top[same[s.src]], largest[s.src] * (w.kh * w.kw).to_f32(), LARGEST_SUM)
+            _ => {}
+        }
+    }
+    for k in 1..stores.len() {
+        if stores[k].bytes { top[same[k]] = net.smaller(top[same[k]], 1.0 / net.larger(largest[k], 1e-6)) }
+    }
+    // the factor of an average, output / input / pixels, must stay a normal 16-bit float (above 2^-14)
+    for k in 0..steps.len() {
+        let s = steps[steps.len() - 1 - k]
+        let .AvgPool(w) = n.layers[s.layer].op else { continue }
+        top[same[s.src]] = net.smaller(top[same[s.src]], top[same[s.dst]] * 16384.0 / pixels(w))
+    }
+    keep_weights(n, stores, steps, same, value, mut top)
+    for k in 1..stores.len() { stores[k].factor = top[same[k]] }
+}
+
+/// The pixels of a window, rounded up to a power of 2.
+fn pixels(w: net.Window) -> f32 {
+    let n: u64 = 1
+    while n < w.kh * w.kw { n *= 2 }
+    n.to_f32()
+}
+
+/// What a layer multiplies with, weight or unit times output / input, must be a normal 16-bit float too. The factor `top` of the
+/// input is made smaller for a layer with small weights, and that of the output, where the product would be too large; both only as
+/// long as the values stay far above 2^-14. An average multiplies with output / input / pixels. `same`: the store whose factor a store has; `value`: the largest number in those with one factor.
+fn keep_weights(n: net.Net, stores: [Store], steps: [Step], same: [u64], value: [f32], mut top: Vec<f32>) {
+    // the picture and tensors of bytes stay as they are
+    let fixed = Vec.filled(stores.len(), false)
+    for k in 0..stores.len() { if k == 0 || stores[k].bytes { fixed[same[k]] = true } }
+    let sizes: Vec<Factors> = []
+    for s in steps {
+        let .Conv(c) = n.layers[s.layer].op else { continue }
+        let per = c.weights.len() / c.bias.len()
+        let all: Vec<f32> = []
+        for o in 0..c.bias.len() {
+            let own = c.weights.view_of()[o * per..(o + 1) * per]
+            let x = largest_of(own)
+            // 0 for a channel that is nothing at all
+            all.push(if c.depthwise || x == 0.0 && c.bias[o] == 0.0 { x } else { plan.unit(own, c.bias[o]) })
+        }
+        let most = largest_of(all)
+        let least = most
+        for x in all { if x > 0.0 { least = net.smaller(least, x) } }
+        if most > 0.0 { sizes.push(Factors { src: same[s.src], dst: same[s.dst], least, most, room: if c.depthwise { 512.0 } else { 8192.0 } }) }
+    }
+    let floor = [if x > 0.0 { power(4.0 / x) } else { 0.0 } for x in value]
+    for _ in 0..2 * steps.len() {
+        let before = top.clone()
+        for k in 0..steps.len() {
+            let s = steps[steps.len() - 1 - k]
+            let .AvgPool(w) = n.layers[s.layer].op else { continue }
+            let (src, dst) = (same[s.src], same[s.dst])
+            if !fixed[src] { top[src] = net.smaller(top[src], net.larger(top[dst] * 16384.0 / pixels(w), floor[src])) }
+            if !fixed[dst] { top[dst] = net.smaller(top[dst], net.larger(top[src] * 16384.0, floor[dst])) }
+        }
+        for k in 0..sizes.len() {
+            let f = sizes[sizes.len() - 1 - k]
+            if !fixed[f.src] && value[f.src] > 0.0 {
+                top[f.src] = net.smaller(top[f.src], net.larger(power(f.least * top[f.dst] * f.room), floor[f.src]))
+            }
+            if !fixed[f.dst] {
+                let input = if f.src == same[0] { 1.0f32 } else { top[f.src] }
+                top[f.dst] = net.smaller(top[f.dst], net.larger(power(16384.0 * input / f.most), floor[f.dst]))
+            }
+        }
+        if top == before { break }
+    }
+}
+
+/// A convolution for `keep_weights`: the stores whose factors count for it, the smallest and largest of its channels, and the
+/// room below: `least` times output / input stays above 1 / `room`.
+@derive(Copy)
+struct Factors { src: u64, dst: u64, least: f32, most: f32, room: f32 }
+
+fn largest_of(x: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for v in x { most = net.larger(most, v.abs()) }
+    most
+}
+
+/// The largest power of 2 that is not above `x`.
+fn power(x: f32) -> f32 { std.f32.exp2(std.f32.floor(std.f32.log2(x))) }
+
+/// Pixels that `n` windows of size `k`, `step` apart and the first at `first`, reach before and behind `size` pixels.
+fn beyond(first: i64, n: u64, step: u64, k: u64, size: u64) -> (u64, u64) {
+    let end = first + (n.to_i64() - 1) * step.to_i64() + k.to_i64()
+    (std.num.max(-first, 0).to_u64(), std.num.max(end - size.to_i64(), 0).to_u64())
+}
+
+/// Whether the first or the last of these windows (see `beyond`) sees nothing but border.
+fn blind(first: i64, n: u64, step: u64, k: u64, size: u64) -> bool {
+    first + k.to_i64() <= 0 || first + (n.to_i64() - 1) * step.to_i64() >= size.to_i64()
+}
+
+/// Zeros needed around every store, and from that its size.
+fn shapes(n: net.Net, mut stores: Vec<Store>, steps: [Step]) fails { text.Trouble } {
+    for s in steps {
+        let size = stores[s.src].shape
+        let (above, below) = beyond(s.win.top, s.out.h, s.win.sh, s.win.kh, size.h)
+        let (left, right) = beyond(s.win.left, s.out.w, s.win.sw, s.win.kw, size.w)
+        let b = stores[s.src].border
+        stores[s.src].border = Border {
+            above: std.num.max(b.above, above), left: std.num.max(b.left, left)
+            below: std.num.max(b.below, below), right: std.num.max(b.right, right)
+        }
+    }
+    // a picture of up to 4 colours takes 4 bytes per pixel, if all windows begin at multiples of 8 bytes; otherwise 8. For
+    // windows that begin at odd columns the picture itself lies 4 bytes aside.
+    let readers = [s.win for s in steps if s.src == 0]
+    let odd = readers.any({ w => w.left % 2 != 0 })
+    let small = stores[0].shape.c <= 4 && readers.all({ w => w.sw % 2 == 0 && (w.left % 2 != 0) == odd })
+    if small && (stores[0].border.left % 2 != 0) != odd { stores[0].border.left += 1 }
+    stores[0].bytes = true
+    for k in 0..stores.len() {
+        let (t, b) = (stores[k].clone(), stores[k].border)
+        let few = k == 0 && small
+        let pixel = (if few { 4 } else { plan.up(t.shape.c, 8) }) * if t.bytes { 1 } else { 2 }
+        let width = (t.shape.w + std.num.max(b.left, b.right)) * pixel
+        let row = plan.up(width, 8)
+        if row * (t.shape.h + b.above + b.below) >= 1 << 31 { fail text.Trouble { text: "${t.name} is too large" } }
+        let inner = b.above * row + b.left * pixel
+        if !few { inner = plan.up(inner, 16) }
+        // until `place` finds its address
+        stores[k].view = plan.View { at: plan.CMX + inner, pixel, row, bytes: t.bytes }
+        stores[k].inner = inner
+        // the last row has room for both sides like the others (`border` writes them together), and a vector may reach a
+        // little behind the last pixel of a picture
+        stores[k].size = plan.up(inner + width + 8 + (t.shape.h + b.below) * row - row, 16)
+    }
+    let pools = [s for s in steps if n.layers[s.layer].op is .MaxPool(_)]
+    for s in pools {
+        let (t, w) = (stores[s.src].shape, s.win)
+        // the border may be there for another layer
+        let outside = beyond(w.top, s.out.h, w.sh, w.kh, t.h) != (0, 0) || beyond(w.left, s.out.w, w.sw, w.kw, t.w) != (0, 0)
+        if outside && !never_negative(n, n.layers[s.layer].inputs[0]) {
+            fail text.Trouble { text: "a max pool over a border needs an input without negative values" }
+        }
+    }
+    for s in pools {
+        let (t, w) = (stores[s.src].shape, s.win)
+        if blind(w.top, s.out.h, w.sh, w.kh, t.h) || blind(w.left, s.out.w, w.sw, w.kw, t.w) {
+            fail text.Trouble { text: "${n.layers[s.layer].name}: a window of a max pool lies in the border" }
+        }
+    }
+}
+
+/// Whether all parts of a store come from max pools.
+pub fn from_pools(n: net.Net, steps: [Step], store: u64) -> bool {
+    steps.all({ s => s.dst != store || n.layers[s.layer].op is .MaxPool(_) })
+}
+
+/// Whether a tensor holds only numbers from 0 on.
+fn never_negative(n: net.Net, tensor: u64) -> bool {
+    tensor == n.input || n.layers.all({ l =>
+        l.output != tensor || if l.op is .Conv(c) { c.lo >= 0.0 } else { l.inputs.all({ t => never_negative(n, t) }) }
+    })
+}
+
+/// Addresses for the stores: large ones first, each in the first place that is free while it is needed.
+fn place(mut stores: Vec<Store>, rooms: [(u64, u64)]) fails { text.Trouble } {
+    let order = [k for k in 0..stores.len() if stores[k].life.used()]
+    order.sort_by({ a, b => if stores[a].size != stores[b].size { stores[b].size.cmp(stores[a].size) } else { a.cmp(b) } })
+    for n in 0..order.len() {
+        let k = order[n]
+        // those that have a place already and are there at the same time
+        let others = [d for d in order.view_of()[..n] if stores[d].life.meets(stores[k].life)]
+        let size = stores[k].size
+        let at = gap(stores, others, size, rooms) ?? {
+            let list = std.text.join(["${stores[d].name} ${text.hex(stores[d].begin())} ${stores[d].size} bytes" for d in others], ", ")
+            let (name, life) = (stores[k].name.clone(), stores[k].life)
+            let pieces = std.text.join(["(${std.text.fmt_hex_u64(r.0, 1)}, ${std.text.fmt_hex_u64(r.1, 1)})" for r in rooms], ", ")
+            fail text.Trouble {
+                text: "no room for $name ($size bytes, steps ${life.first} to ${life.last}) in [$pieces] beside $list"
+            }
+        }
+        stores[k].view.at = at + stores[k].inner
+    }
+}
+
+/// The first address with `size` bytes that belong to none of `others`.
+fn gap(stores: [Store], others: [u64], size: u64, rooms: [(u64, u64)]) -> Option<u64> {
+    for (from, to) in rooms {
+        let at = plan.up(from, 16)
+        while at + size <= to {
+            let hit = others.find_index({ d => at < stores[d].end() && stores[d].begin() < at + size }) ?? return .Some(at)
+            at = plan.up(stores[others[hit]].end(), 16)
+        }
+    }
+    .None
+}
+
+/// Records that write the zeros around a store.
+fn write_border(mut w: plan.Writer, t: Store) fails { text.Trouble } {
+    let (b, pixel, row) = (t.border, t.view.pixel, t.view.row)
+    let side = std.num.max(b.left, b.right) * pixel
+    if side % 16 != 0 || pixel % 16 != 0 { fail text.Trouble { text: "${t.name}: a border of $side bytes" } }
+    let (height, width) = (t.shape.h.to_i64(), t.shape.w.to_i64())
+    let across = (b.left + t.shape.w + b.right) * pixel
+    if b.above > 0 { w.fill(t.view.place(-b.above.to_i64(), -b.left.to_i64()), row, across, b.above)? }
+    if b.left > 0 { w.fill(t.view.place(0, -b.left.to_i64()), row, b.left * pixel, 1)? }
+    // right of a row and left of the next one are the same memory
+    if side > 0 { w.fill(t.view.place(0, width), row, side, t.shape.h)? }
+    if b.below > 0 { w.fill(t.view.place(height, -b.left.to_i64()), row, across, b.below)? }
+}
+
+/// Stores and steps with their factors and sizes, `o.strips` applied.
+fn arrange(n: net.Net, ranges: Ranges, o: Options) -> (Vec<Store>, Vec<Step>) fails { text.Trouble } {
+    let (stores, steps) = lower(n)?
+    for name in o.bytes {
+        let k = stores.find_index({ t => t.name == name }) ?? fail text.Trouble { text: "no tensor $name" }
+        if !never_negative(n, tensor(n, name) ?? n.input) {
+            fail text.Trouble { text: "$name may hold numbers below zero, bytes cannot" }
+        }
+        if !from_pools(n, steps, k) {
+            fail text.Trouble { text: "$name is not made by max pools alone, and only they write bytes" }
+        }
+        stores[k].bytes = true
+    }
+    scale(n, mut stores, steps, ranges, [if tensor(n, t.name) is .Some(k) { ranges.tensors[k] } else { 0.0 } for t in stores])
+    for (a, b, count) in o.strips {
+        let (a, b) = (layer(n, a)?, layer(n, b)?)
+        let first = steps.find_index({ s => s.layer == a }) ?? fail text.Trouble { text: "strips begin at a layer that computes nothing" }
+        let last = steps.len()
+        while last > 0 && steps[last - 1].layer != b { last -= 1 }
+        if last == 0 { fail text.Trouble { text: "strips end at a layer that computes nothing" } }
+        if last <= first { fail text.Trouble { text: "strips end before they begin" } }
+        strips.cut(mut stores, mut steps, first, last - 1, count)?
+    }
+    shapes(n, mut stores, steps)?
+    lives(mut stores, steps)
+    (stores, steps)
+}
+
+fn tensor(n: net.Net, name: str) -> Option<u64> { n.tensors.find_index({ t => t.0 == name }) }
+
+fn layer(n: net.Net, name: str) -> u64 fails { text.Trouble } {
+    n.layers.find_index({ l => l.name == name }) ?? fail text.Trouble { text: "no layer $name" }
+}
+
+/// First and last step that uses each store; the picture and the answer are there from the start and until the end.
+fn lives(mut stores: Vec<Store>, steps: [Step]) {
+    for t in mut stores { t.life = Life {} }
+    for k in 0..steps.len() {
+        for t in [steps[k].src, steps[k].dst] {
+            let l = stores[t].life
+            stores[t].life = Life { first: std.num.min(l.first, k), last: std.num.max(l.last, k) }
+        }
+    }
+    stores[0].life.first = 0
+    if !steps.is_empty() { stores[steps[steps.len() - 1].dst].life.last = steps.len() }
+}
+
+/// Where everything but the tensors lies, known after the first pass.
+pub struct Layout {
+    code: kernels.Code
+    flags: u64
+    tables: plan.Room
+    list: plan.Room
+    placed: Map<u64, Vec<u64>>
+    /// Memory for tensors.
+    rooms: Vec<(u64, u64)>
+    note: str
+}
+
+/// The records of one step. An average over a small window is a depthwise convolution with equal weights.
+fn write_step(mut w: plan.Writer, n: net.Net, s: Step, src: Store, dst: Store, small: bool) fails { text.Trouble } {
+    let (a, b) = (src.part(s.from, 0), dst.part(s.to.0, s.to.1))
+    let scale = plan.Scale { input: src.factor, output: dst.factor }
+    let (c, h, width) = (s.out.c, s.out.h, s.out.w)
+    match n.layers[s.layer].op {
+        .Conv(k) if k.depthwise => w.depthwise(a, b, h, width, s.win, k, scale)?
+        .Conv(k) => w.conv(s.layer, a, b, h, width, s.win, k, scale, small)?
+        .MaxPool(_) => w.largest(a, b, c, h, width, s.win)?
+        .AvgPool(p) if p.kh <= 3 && p.kw <= 3 => {
+            let equal = Vec.filled(c * p.kh * p.kw, 1.0 / (p.kh * p.kw).to_f32())
+            let k = net.Conv { win: p, depthwise: true, weights: equal, bias: Vec.filled(c, 0.0f32) }
+            w.depthwise(a, b, h, width, s.win, k, scale)?
+        }
+        .AvgPool(_) if h == 1 && width == 1 && s.win.top == 0 && s.win.left == 0 => {
+            w.mean(a, b, c, s.win.kh, s.win.kw, dst.factor / src.factor)?
+        }
+        _ => fail text.Trouble { text: "this window is not supported" }
+    }
+}
+
+/// Whether another store uses the memory of store `k`, at some time.
+fn is_shared(stores: [Store], k: u64) -> bool {
+    for j in 0..stores.len() {
+        if j != k && stores[j].life.used() && stores[k].life.used() && stores[j].overlaps(stores[k]) { return true }
+    }
+    false
+}
+
+/// One pass over all steps: tables, weights and work list go into `w`. In the first pass (`last` = false) the stores have
+/// no addresses yet and only the sizes count.
+fn pass(n: net.Net, o: Options, stores: [Store], steps: [Step], mut w: plan.Writer, flags: u64, last: bool) -> Vec<image.Stop>
+    fails { text.Trouble } {
+    // zeros around stores whose memory nothing else uses are written once, by the host
+    let shared = [!last || is_shared(stores, k) for k in 0..stores.len()]
+    for k in 1..stores.len() {
+        let t = stores[k]
+        if last && t.life.used() && !shared[k] && t.border.any() { w.parts.push((t.begin(), Vec.filled(t.size, 0u8))) }
+    }
+    let stops: Vec<image.Stop> = []
+    // stores read, and written (true), since the SHAVEs last waited for each other
+    let open: Vec<(u64, bool)> = []
+    for k in 0..steps.len() {
+        let s = steps[k]
+        let dst = stores[s.dst]
+        // without addresses: as many waits as there can be
+        let hit = !last || open.any({ x =>
+            if x.1 { x.0 == s.src || (x.0 != s.dst && stores[x.0].overlaps(dst)) } else { x.0 == s.dst || stores[x.0].overlaps(dst) }
+        })
+        if (hit || o.timing) && !open.is_empty() {
+            w.wait(flags)?
+            open.clear()
+        }
+        open.push((s.src, false))
+        open.push((s.dst, true))
+        if dst.life.first == k && shared[s.dst] && dst.border.any() { write_border(mut w, dst)? }
+        let l = n.layers[s.layer]
+        try { write_step(mut w, n, s, stores[s.src], dst, o.small)? } catch {
+            text.Trouble { text } => fail text.Trouble { text: "${l.name}: $text" }
+        }
+        let work = work(n, s)
+        if o.timing {
+            w.wait(flags)?
+            w.halt()?
+            open.clear()
+            let part = if s.out.h == n.tensors[l.output].1.h { "" } else { " rows ${s.row} to ${s.row + s.out.h - 1}" }
+            stops.push(image.Stop { name: "${l.name}$part", work })
+        } else if stops.is_empty() {
+            stops.push(image.Stop { name: "all", work })
+        } else {
+            stops[0].work += work
+        }
+    }
+    if !o.timing {
+        w.wait(flags)?
+        w.halt()?
+    }
+    stops
+}
+
+/// Multiply-adds of a step.
+fn work(n: net.Net, s: Step) -> u64 { if n.layers[s.layer].op is .Conv(c) { c.weights.len() * s.out.h * s.out.w } else { 0 } }
+
+/// Cycles of a step on 12 SHAVEs, from the lengths of the loops in the kernels.
+pub fn cycles(n: net.Net, s: Step) -> u64 {
+    let pixels = s.out.h * s.out.w
+    let c = (s.out.c + 7) / 8
+    let all = match n.layers[s.layer].op {
+        .Conv(k) if k.depthwise => 17 * c * pixels
+        .Conv(k) => 92 * ((k.weights.len() / k.bias.len() + 15) / 16) * c * ((pixels + 3) / 4)
+        .MaxPool(_) => 14 * c * pixels
+        .AvgPool(w) => 8 * c * w.kh * w.kw * pixels
+        .Concat => 0
+    }
+    all / plan.SHAVES
+}
+
+/// Room for programs, tables, work list and weights, and what is left for tensors: the programs at both ends of the
+/// slices (`kernels.Code`), tables and list in slice 0, then the weights, and the tensors above them.
+fn layout(n: net.Net, o: Options, mut programs: kernels.Programs, stores: [Store], steps: [Step]) -> Layout fails { text.Trouble } {
+    // everything in one row, to see how much it is
+    let row = plan.Room { from: plan.CMX, to: plan.CMX + plan.SHAVES * plan.SLICE }
+    let w = plan.Writer.new(.None, row)
+    let _ = pass(n, o, stores, steps, mut w, plan.CMX, false)?
+    let code = programs.code(w.programs.items_view())?
+    let free = code.free()
+    for (from, to) in o.more {
+        let last = free.len() - 1
+        if free[last].1 == from { free[last].1 = to } else { free.push((from, to)) }
+    }
+    let tables = plan.Room { from: free[0].0, to: free[0].1 }
+    let flags = tables.take(4 * plan.SHAVES, 16, "flags")?
+    let behind = tables
+    let _ = behind.take(w.tables.from - row.from, 16, "the tables")?
+    tables.to = behind.from
+    free[0].0 = plan.up(behind.from, 16)
+    // the work list behind the tables, or in the next piece that has room for it
+    let bytes = w.records.len()
+    let k = free.find_index({ f => f.0 + bytes <= f.1 }) ?? fail text.Trouble { text: "no room for the work list: $bytes bytes" }
+    let list = plan.Room { from: free[k].0, to: free[k].0 + bytes }
+    free[k].0 = plan.up(list.to, 16)
+
+    let left = pack(mut w, free, o.weights)?
+    let end = if left.is_empty() { plan.CMX } else { left[left.len() - 1].1 }
+    let rooms = [(std.num.max(f.0, end), f.1) for f in free if f.1 > std.num.max(f.0, end)]
+    // what is left at the ends of the slices with weights; the last of them may go on
+    if !left.is_empty() && !rooms.is_empty() && left[left.len() - 1].1 == rooms[0].0 {
+        rooms[0].0 = left[left.len() - 1].0
+        left.truncate(left.len() - 1)
+    }
+    for l in left { if l.1 > l.0 { rooms.push(l) } }
+    let most = o.room
+    for r in mut rooms {
+        r.1 = std.num.min(r.1, r.0 + most)
+        most -= r.1 - r.0
+    }
+    rooms.retain({ r => r.1 > r.0 })
+    let note = ["$what $size" for (what, size) in w.used.entries()]
+    note.sort()
+    note.push("code 12 x ${code.size}, work list $bytes, weights ${w.all_weights()} up to ${text.hex(end)}")
+    Layout { code, flags, tables, list, placed: w.placed, rooms, note: std.text.join(note, ", ") }
+}
+
+/// Places the weights in as few slices as they can be packed into, and those as full as they get; `wanted`: in so many. Gives
+/// what is left of these slices.
+fn pack(mut w: plan.Writer, free: [(u64, u64)], wanted: Option<u64>) -> Vec<(u64, u64)> fails { text.Trouble } {
+    let slices: Vec<(u64, u64)> = []
+    for f in free {
+        let from = f.0
+        while from < f.1 {
+            let end = std.num.min(plan.up(from + 1, plan.SLICE), f.1)
+            slices.push((from, end))
+            from = end
+        }
+    }
+    let left: Option<Vec<(u64, u64)>> = .None
+    let last: u64 = 0
+    while left.is_none() {
+        last += 1
+        if last > 16 { fail text.Trouble { text: "no room for ${w.all_weights()} bytes of weights" } }
+        left = try w.place_weights(within(slices, last))
+    }
+    // more than there are is all of them
+    if wanted is .Some(n) { return w.place_weights(within(slices, std.num.max(last, std.num.min(n, 16))))? }
+    // the last slice from its start: everything behind belongs to the tensors
+    for k in 1..plan.SLICE / 1024 {
+        let some = within(slices, last)
+        if some.is_empty() { break }
+        let s = some.len() - 1
+        some[s].1 = std.num.max(some[s].1 - plan.SLICE + 1024 * k, some[s].0)
+        if (try w.place_weights(some)) is .Ok(l) { return l }
+    }
+    left ?? []
+}
+
+/// Those that begin in the first `n` slices.
+fn within(slices: [(u64, u64)], n: u64) -> Vec<(u64, u64)> { [s for s in slices if s.0 < plan.CMX + n * plan.SLICE] }
+
+/// A network laid out: the options with what was chosen, stores and steps, and where everything else lies.
+pub struct Plan { options: Options, stores: Vec<Store>, steps: Vec<Step>, layout: Layout }
+
+/// Without strips in the options they are chosen here, where a network needs them.
+pub fn compile(n: net.Net, ranges: Ranges, o: Options) -> image.Image fails { text.Trouble } {
+    if ranges.tensors.len() != n.tensors.len() || ranges.sums.len() != n.layers.len() {
+        let (a, b) = ("${ranges.tensors.len()} tensors and ${ranges.sums.len()} sums", "${n.tensors.len()} and ${n.layers.len()}")
+        fail text.Trouble { text: "ranges for another network: $a instead of $b" }
+    }
+    if ranges.tensors.find_index({ x => !x.is_finite() }) is .Some(k) {
+        fail text.Trouble { text: "${n.tensors[k].0}: its largest value is not finite" }
+    }
+    if !ranges.sums.all({ x => x.is_finite() }) { fail text.Trouble { text: "ranges: a sum is not finite" } }
+    for l in n.layers {
+        let .Conv(c) = l.op else { continue }
+        if !c.weights.all({ x => x.is_finite() }) || !c.bias.all({ x => x.is_finite() }) {
+            fail text.Trouble { text: "${l.name}: a weight is not finite" }
+        }
+    }
+    if o.more.any({ m => m.0 < plan.CMX || m.0 > m.1 || m.1 > image.END }) {
+        let all = ["(${std.text.fmt_hex_u64(m.0, 1)}, ${std.text.fmt_hex_u64(m.1, 1)})" for m in o.more]
+        fail text.Trouble { text: "more=[${std.text.join(all, ", ")}]: the memory ends at ${text.hex(image.END)}" }
+    }
+    let programs = kernels.Programs {}
+    let p = if o.strips.is_empty() && o.bytes.is_empty() { strips.choose(n, ranges, mut programs, o)? } else {
+        let (stores, steps) = arrange(n, ranges, o)?
+        let l = layout(n, o, mut programs, stores, steps)?
+        place(mut stores, l.rooms) catch { text.Trouble { text } => fail text.Trouble { text: "$text; besides: ${l.note}" } }
+        Plan { options: o.clone(), stores, steps, layout: l }
+    }
+    let l = p.layout
+    let w = plan.Writer.new(.Some(l.code.clone()), l.tables)
+    w.placed = l.placed.clone()
+    let stops = pass(n, p.options, p.stores, p.steps, mut w, l.flags, true)?
+    w.parts.append_move(l.code.copies()?)
+    if w.records.len() > l.list.to - l.list.from { fail text.Trouble { text: "the work list grew while it was written" } }
+    w.parts.push((l.list.from, w.records.clone()))
+    let parts = plan.join(w.parts)?
+    let end: u64 = 0
+    for (at, b) in parts { end = std.num.max(end, at + b.len()) }
+    for t in p.stores { if t.life.used() { end = std.num.max(end, t.end()) } }
+    let notes: Vec<(str, str)> = [("softmax", if n.softmax { "yes" } else { "no" }), ("memory", l.note.clone())]
+    for (a, b, count) in p.options.strips { notes.push(("strips", "$a to $b: $count")) }
+    for t in p.options.bytes { notes.push(("bytes", t.clone())) }
+    if stops.len() > image.STOPS { fail text.Trouble { text: "${stops.len()} stops, but ${image.STOPS} are the most" } }
+    let i = image.Image {
+        parts
+        input: p.stores[0].port()
+        output: p.stores[p.steps[p.steps.len() - 1].dst].port()
+        code: [l.code.base(k) for k in 0..plan.SHAVES]
+        start: l.code.label("start")?
+        next: l.code.label("next")?
+        stop: l.code.label("stop")?
+        flags: l.flags
+        list: l.list.from
+        end
+        steps: stops
+        notes
+    }
+    // what the loader would refuse is said here
+    i.check(image.END)?
+    i
+}

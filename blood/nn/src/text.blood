@@ -1,0 +1,52 @@
+/// Failures, and numbers as text.
+namespace text
+
+/// What went wrong, in words for the person at the keyboard.
+@derive(Show)
+pub struct Trouble { pub text: str }
+
+/// An address: `0x7017e000`.
+pub fn hex(x: u64) -> str { "0x${std.text.fmt_hex_u64(x, 1)}" }
+
+/// A 32-bit float as Rust prints it: the fewest digits that read back as the same number, all of them written out. Blood finds
+/// the same digits with two differences: it writes `2.0` for 2 and an exponent (`1.5e-7`) for very large and very small
+/// numbers, and where two texts are equally near (4044469.2 and 4044469.3 for 4044469.25) it takes the even digit, Rust the
+/// larger one.
+pub fn number(x: f32) -> str {
+    let short = "$x"
+    if !std.f32.is_finite(x) { return short }
+    // the digits as one whole number, and how many of them stand behind the point
+    let parts = std.text.trim_bytes(short, { b => b == '-' }).split("e")
+    let around = parts[0].split(".")
+    let behind = if around.len() > 1 && around[1] != "0" { around[1].clone() } else { "" }
+    let digits = std.num.parse_u64("${around[0]}$behind") ?? 0
+    let places = behind.len().to_i64() - (if parts.len() > 1 { std.num.parse_i64(parts[1]) ?? 0 } else { 0 })
+    if places > 0 && halfway(x.abs(), digits, places.to_u64()) { digits += 1 }
+    let sign = if short.starts_with("-") { "-" } else { "" }
+    if places <= 0 { return "$sign$digits${std.text.repeat("0", (0 - places).to_u64())}" }
+    let all = ""
+    std.text.push_u64_pad_start(mut all, digits, places.to_u64() + 1, std.text.Char('0'))
+    let point = all.len() - places.to_u64()
+    "$sign${all[..point]}.${all[point..]}"
+}
+
+/// Whether `x` is exactly (digits + 1/2) / 10^places. Both sides are multiplied by 2 * 10^places; there are at most 9 digits,
+/// so 5^13 is the largest factor that can matter, and up to there nothing is rounded.
+fn halfway(x: f32, digits: u64, places: u64) -> bool {
+    if places > 13 { return false }
+    let fives: u64 = 1
+    for _ in 0..places { fives *= 5 }
+    let whole = x.to_f64() * (2u64 << places).to_f64()
+    whole == std.f64.floor(whole) && whole * fives.to_f64() == (2 * digits + 1).to_f64()
+}
+
+/// Blood's `trim` and `split_whitespace` do not know the vertical tab and white space beyond ASCII, like the no-break
+/// spaces of a web page. A text with such characters gets plain spaces for them.
+pub fn plain(source: str) -> str {
+    if std.text.is_ascii(source) && !source.contains("\x0B") { return source.clone() }
+    let out = ""
+    for c in source.chars() {
+        std.text.push_char(mut out, if c == 11 || c > 127 && std.text.is_whitespace(c) { std.text.Char(32) } else { c })
+    }
+    out
+}

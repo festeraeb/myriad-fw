@@ -1,0 +1,86 @@
+namespace image
+
+/// A file nobody can run, but a correct one.
+fn example() -> Image {
+    let port = Port {
+        view: plan.View { at: 0x7010_0010, pixel: 16, row: 48, bytes: false }
+        shape: net.Shape { c: 8, h: 2, w: 3 }
+        factor: 0.5
+        memory: (0x7010_0000, 0x80)
+    }
+    Image {
+        parts: [(0x7000_0000, [1, 2, 3, 4, 5]), (0x7002_0000, Vec.filled(0x1000, 7u8))]
+        input: Port { view: plan.View { bytes: true, ..port.view }, ..port }
+        output: port
+        code: Vec.filled(12, 0x7002_0000u64)
+        start: 0
+        next: 0x31
+        stop: 0x40
+        flags: 0x7000_0000
+        list: 0x7000_0030
+        end: 0x7010_0080
+        steps: [Stop { name: "conv1 rows 0 to 1", work: 1 << 40 | 5 }, Stop { name: "é", work: 0 }]
+        notes: [("softmax", "yes"), ("class", "a big cat")]
+    }
+}
+
+test "a file and back" {
+    let i = example()
+    let b = i.to_bytes()
+    assert b[..4] == b"SHVN" && b[4] == 4
+    assert Image.from_bytes(b)? == i
+    assert i.note("class") == .Some("a big cat") && i.note("dog").is_none()
+}
+
+/// The refusal, or nothing.
+fn said(b: [u8]) -> str { if (try Image.from_bytes(b)) is .Err(t) { t.text.clone() } else { "" } }
+
+test "a damaged file is refused" {
+    let b = example().to_bytes()
+    for k in 0..b.len() {
+        let c = b.clone()
+        c[k] ^= (1u64 << k % 8).to_u8()
+        assert said(c) == if k < 8 { "this is not a network for the chip (or one of another version)" }
+            else { "the file of the network is damaged: its checksum is wrong" }
+    }
+    for n in 0..b.len() { assert said(b.view_of()[..n]) != "" }
+}
+
+/// Damage that a checksum does not show: somebody made the file so.
+test "nothing outside the memory gets as far as the chip" {
+    let changes: Vec<(fn(mut Image) -> (), str)> = [
+        ({ i => i.parts[1].0 += 2 }, "4096 bytes at 0x70020002")
+        ({ i => i.parts[1].0 = 0x7010_0000 - 0xF00 }, "4096 bytes at 0x700ff100")
+        ({ i => i.end = END + 4 }, "its memory")
+        ({ i => i.input.view.bytes = false }, "the picture")
+        ({ i => i.input.shape.h = 3 }, "the picture")
+        ({ i => i.output.view.at = 0x7010_0000 - 2 }, "the answer")
+        ({ i => i.output.factor = 0.0 }, "the answer")
+        ({ i => i.output.shape.w = 4 }, "the answer")
+        ({ i => i.code[11] += 8 }, "the programs")
+        ({ i => i.stop = 0x48 }, "the programs")
+        ({ i => i.next = 1 << 17 }, "the programs")
+        ({ i => i.flags = 0x7010_0080 - 44 }, "the counters")
+        ({ i => i.list = 0x7010_0078 }, "the list")
+        ({ i => i.steps = [] }, "the stops")
+        ({ i => i.steps = Vec.filled(251, Stop { name: "", work: 0 }) }, "the stops")
+    ]
+    assert example().flaw(END).is_none()
+    // the LEON's own memory may begin lower
+    assert example().flaw(0x7010_0000) == .Some("its memory")
+    // parts and counters are words of 4 bytes, no more is asked of them
+    let i = example()
+    i.parts[1].0 += 4
+    i.flags += 4
+    assert i.flaw(END).is_none()
+    // the bytes from a row to the next one do not matter when there is only one
+    i.output.shape.h = 1
+    i.output.view.row = 16
+    assert i.flaw(END).is_none()
+    for (change, what) in changes {
+        let i = example()
+        change(mut i)
+        std.test.assert_eq(what, i.flaw(END) ?? "nothing", what)
+        assert (try Image.from_bytes(i.to_bytes())) is .Err(_)
+    }
+}

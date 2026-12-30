@@ -1,0 +1,50 @@
+/// 16-bit floats as the SHAVE computes them: round to nearest, ties to even; what is below 2^-14 before it is rounded becomes
+/// zero, as a result and as an operand. They are handled as their bits, a `u16`: Blood's own `f16` keeps such numbers.
+namespace f16
+
+/// Smallest value the vector unit keeps.
+const SMALLEST: f64 = 1.0 / 16384.0
+
+pub fn from_f64(x: f64) -> u16 {
+    let sign: u16 = if x.to_bits() >> 63 != 0 { 0x8000 } else { 0 }
+    let a = x.abs()
+    if a.is_nan() { return 0x7E00 }
+    if a >= 65520.0 { return sign | 0x7C00 }
+    if a < SMALLEST { return sign }
+    let e = a.to_bits() >> 52
+    let m = (a * std.f64.from_bits(2 * 1023 + 10 - e << 52)).round_ties_even().to_u64()
+    sign | ((e + 14 - 1023 << 10) + m).to_u16()
+}
+
+/// The same as `from_f64`, by moving bits.
+pub fn from_f32(x: f32) -> u16 {
+    let b = x.to_bits()
+    let (sign, a) = (b >> 16 & 0x8000, b & 0x7FFF_FFFF)
+    if a > 0x7F80_0000 { return 0x7E00 }
+    let r: u32 = if a >= 0x477F_F000 {
+        0x7C00
+    } else if a >= 0x3880_0000 {
+        let m = a - 0x3800_0000
+        m + 0xFFF + (m >> 13 & 1) >> 13
+    } else {
+        0
+    }
+    (sign | r).to_u16()
+}
+
+pub fn to_f64(h: u16) -> f64 { to_f32(h).to_f64() }
+
+pub fn to_f32(h: u16) -> f32 {
+    let (sign, a) = ((h.to_u32() & 0x8000) << 16, h.to_u32() & 0x7FFF)
+    // move the exponent by a product, which also counts the leading zeros of the smallest numbers
+    let x = (std.f32.from_bits(a << 13) * std.f32.from_bits(0x7780_0000)).to_bits()
+    std.f32.from_bits(sign | if a >= 0x7C00 { x | 0x7F80_0000 } else { x })
+}
+
+/// An operand of the vector unit.
+fn operand(h: u16) -> f32 { to_f32(if h & 0x7C00 == 0 { h & 0x8000 } else { h }) }
+
+// A 32-bit float has more than twice the bits of a 16-bit one, so rounding twice gives the same as rounding once.
+pub fn add(a: u16, b: u16) -> u16 { from_f32(operand(a) + operand(b)) }
+
+pub fn mul(a: u16, b: u16) -> u16 { from_f32(operand(a) * operand(b)) }

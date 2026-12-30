@@ -1,0 +1,440 @@
+/// Lays layers out in the chip's memory and writes the records the kernels work through (spec section 19).
+///
+/// Addresses are kept in 64 bits here, although the chip has 32: nothing wraps around, whatever the size of a network.
+/// `put_words` cuts them down when they are written.
+namespace plan
+
+/// Fast memory of the chip, and the slice of it that belongs to each SHAVE.
+pub const CMX: u64 = 0x7000_0000
+pub const SLICE: u64 = 0x2_0000
+pub const SHAVES: u64 = 12
+/// Pixels one list of positions may cover; larger pictures repeat the list with a step.
+const LIST_PIXELS: u64 = 256
+
+/// `n` rounded up to a multiple of `of`.
+pub fn up(n: u64, of: u64) -> u64 { (n + of - 1) / of * of }
+
+/// Where a tensor lies: pixel after pixel, each with all its channels. Pixels outside (a border of zeros) are allowed.
+@derive(Copy, Eq, Show)
+pub struct View {
+    /// Address of channel 0 of the pixel in row 0, column 0.
+    pub at: u64 = 0
+    /// Bytes from a pixel to its right neighbour, and to the one below.
+    pub pixel: u64 = 0
+    pub row: u64 = 0
+    /// 1 byte per value (0..255 for 0..1) instead of a 16-bit float.
+    pub bytes: bool = false
+}
+
+/// Bytes of one value.
+pub fn View.size(v: View) -> u64 { if v.bytes { 1 } else { 2 } }
+
+/// Bytes from the pixel in row 0, column 0 to another one, negative for the border.
+pub fn View.offset(v: View, y: i64, x: i64) -> i64 { y * v.row.to_i64() + x * v.pixel.to_i64() }
+
+/// Address of a pixel.
+pub fn View.place(v: View, y: i64, x: i64) -> i64 { v.at.to_i64() + v.offset(y, x) }
+
+/// Windows over a tensor: the first one begins at (top, left), negative inside the border.
+@derive(Copy, Eq, Show)
+pub struct Windows { pub kh: u64, pub kw: u64, pub sh: u64, pub sw: u64, pub top: i64, pub left: i64 }
+
+/// Factors between stored and true values: of the input, of the output.
+@derive(Copy)
+pub struct Scale { pub input: f32, pub output: f32 }
+
+/// What a stored weight of 1 stands for in one output channel: the largest weight becomes 127, whatever its size in
+/// memory. Where the weights are tiny beside the bias (a dead channel), the bias sets the unit, so that it stays small.
+pub fn unit(weights: [f32], bias: f32) -> f32 {
+    let most: f32 = 0.0
+    for w in weights { most = net.larger(most, w.abs()) }
+    let u = net.larger(most / 127.0, bias.abs() / 32768.0)
+    if u > 0.0 { u } else { 1.0 }
+}
+
+/// Largest 16-bit float. A factor that would be larger belongs to a layer whose output is cut off long before.
+const LARGEST_HALF: f32 = 65504.0
+
+/// Memory handed out from one end to the other.
+@derive(Copy)
+pub struct Room { pub from: u64, pub to: u64 }
+
+pub fn Room.take(mut r: Room, bytes: u64, align: u64, what: str) -> u64 fails { text.Trouble } {
+    let at = up(r.from, align)
+    if at + bytes > r.to { fail text.Trouble { text: "no room for $what: $bytes bytes, ${r.to.saturating_sub(at)} are left" } }
+    r.from = at + bytes
+    at
+}
+
+pub fn put_words(mut out: Vec<u8>, words: [u64]) { for w in words { out.push_u32_le(w.to_u32()) } }
+
+/// Eight 16-bit floats, a vector.
+fn put_vector(mut out: Vec<u8>, lane: (u64) -> f32) { for l in 0u64..8 { out.push_u16_le(f16.from_f32(lane(l))) } }
+
+/// Collects what goes into the memory before the first run.
+pub struct Writer {
+    /// The programs in the SHAVEs' slices; without them the records are good for counting only.
+    code: Option<kernels.Code>
+    /// Small tables: positions, offsets, bias and scale.
+    pub tables: Room
+    /// Weights by layer: (blocks of 8 outputs, bytes of a block).
+    pub sizes: Map<u64, (u64, u64)> = Map.new()
+    pub parts: Vec<(u64, Vec<u8>)> = []
+    known: Map<Vec<u8>, u64> = Map.new()
+    /// Bytes of tables by kind, for the reader of the plan.
+    pub used: Map<str, u64> = Map.new()
+    /// Address of every block, by layer.
+    pub placed: Map<u64, Vec<u64>> = Map.new()
+    written: Set<u64> = Set.new()
+    pub records: Vec<u8> = []
+    /// Names of the programs in the records.
+    pub programs: Set<str> = Set.new()
+    /// Cycles of work given to every SHAVE since the last wait.
+    load: Vec<u64> = Vec.filled(12, 0u64)
+    waits: u64 = 0
+}
+
+/// Rows of the output that share one list of positions: `pieces` times `rows` rows from row `first` on.
+@derive(Copy, Eq, Show)
+struct Cover { first: u64, rows: u64, pieces: u64 }
+
+/// Covers `h` rows of `w` pixels, which are computed `per` at a time.
+fn cover(h: u64, w: u64, per: u64) -> Vec<Cover> {
+    if h * w <= LIST_PIXELS { return [Cover { first: 0, rows: h, pieces: 1 }] }
+    // whole groups of pixels in a list; a list that fits the height without a rest is the best
+    let least: u64 = 1
+    while least * w % per != 0 { least += 1 }
+    let most = std.num.max(LIST_PIXELS / w / least, 1)
+    let k = most
+    while k > 0 && h % (k * least) != 0 { k -= 1 }
+    let rows = std.num.min(if 2 * k * least * w >= LIST_PIXELS { k * least } else { most * least }, h)
+    let rest = h % rows
+    let c: Vec<Cover> = [Cover { first: 0, rows, pieces: h / rows }]
+    if rest > 0 { c.push(Cover { first: h - rest, rows: rest, pieces: 1 }) }
+    c
+}
+
+/// Lists of positions for the pixels of a `Cover`, and the number of groups in them.
+@derive(Copy)
+struct Positions { sources: u64, places: u64, groups: u64 }
+
+pub fn Writer.new(move code: Option<kernels.Code>, tables: Room) -> Writer { Writer { code, tables } }
+
+/// A table in memory; one that is there already is used again.
+fn Writer.table(mut w: Writer, move bytes: Vec<u8>, what: str) -> u64 fails { text.Trouble } {
+    if w.known.lookup(bytes) is .Some(at) { return at }
+    let at = w.tables.take(bytes.len(), 16, what)?
+    w.used.insert(what.clone(), (w.used.lookup(what) ?? 0) + bytes.len())
+    w.known.insert(bytes.clone(), at)
+    w.parts.push((at, bytes))
+    at
+}
+
+/// Bytes of all weights.
+pub fn Writer.all_weights(w: Writer) -> u64 {
+    let n: u64 = 0
+    for (blocks, bytes) in w.sizes.values_view() { n += blocks * up(bytes, 16) }
+    n
+}
+
+/// Find room for the weights of all layers in `sizes`, the largest blocks first. `free`: pieces of memory (first address,
+/// end), each inside one slice. The blocks of a layer are spread over them, so that the SHAVEs do not all read from the
+/// same slice. What is left of the pieces is given back.
+pub fn Writer.place_weights(mut w: Writer, move free: Vec<(u64, u64)>) -> Vec<(u64, u64)> fails { text.Trouble } {
+    for f in mut free { f.0 = up(f.0, 16) }
+    let order = [(up(s.1, 16), layer, s.0) for (layer, s) in w.sizes.entries()]
+    order.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    // only a try in which all fit counts
+    let placed: Map<u64, Vec<u64>> = Map.new()
+    for (bytes, layer, blocks) in order {
+        let at: Vec<u64> = []
+        for _ in 0..blocks {
+            if free.is_empty() { fail text.Trouble { text: "no memory for weights" } }
+            // the piece with the most room, the first of equal ones
+            let s: u64 = 0
+            for k in 1..free.len() { if left(free[k]) > left(free[s]) { s = k } }
+            if bytes > left(free[s]) {
+                fail text.Trouble { text: "no room for ${w.all_weights()} bytes of weights in ${free.len()} slices" }
+            }
+            at.push(free[s].0)
+            free[s].0 += bytes
+        }
+        placed.insert(layer, at)
+    }
+    w.placed = placed
+    free
+}
+
+fn left(piece: (u64, u64)) -> u64 { piece.1.saturating_sub(piece.0) }
+
+/// Divide `units` of equal cost into one range per SHAVE (its first unit and how many) so that all have the same work since
+/// the last wait: each unit goes to the first of those with the least.
+fn Writer.share(mut w: Writer, program: str, units: u64, cost: u64) -> Vec<(u64, u64)> fails { text.Trouble } {
+    if units > SHAVES * MOST_UNITS { fail too_large(program) }
+    let count = Vec.filled(SHAVES, 0u64)
+    for _ in 0..units {
+        let n: u64 = 0
+        for k in 1..SHAVES { if w.load[k] < w.load[n] { n = k } }
+        count[n] += 1
+        w.load[n] += cost
+    }
+    let from: u64 = 0
+    let out: Vec<(u64, u64)> = []
+    for c in count {
+        out.push((from, c))
+        from += c
+    }
+    out
+}
+
+/// Where a program is in the copy every SHAVE has.
+fn Writer.program(mut w: Writer, name: str) -> u64 fails { text.Trouble } {
+    w.programs.insert(name.clone())
+    if w.code is .Some(c) { c.label(name)? } else { 0 }
+}
+
+/// What a SHAVE's own numbers in a record can hold.
+const MOST_UNITS: u64 = 0xFFFF
+
+fn too_large(program: str) -> text.Trouble { text.Trouble { text: "$program: a layer is too large for one record" } }
+
+/// `own`: block, piece, unit in the piece, number of units for every SHAVE.
+fn Writer.record(mut w: Writer, program: str, words: [u64], own: [[u64; 4]]) fails { text.Trouble } {
+    if own.any({ o => o.any({ x => x > MOST_UNITS }) }) { fail too_large(program) }
+    let start = w.records.len()
+    let at = w.program(program)?
+    put_words(mut w.records, [at, kernels.RECORD_BYTES])
+    put_words(mut w.records, words)
+    w.records.resize_u8(start + kernels.OWN, 0)
+    for o in own { put_words(mut w.records, [o[0] << 16 | o[1], o[2] << 16 | o[3]]) }
+}
+
+/// All SHAVEs wait for each other. `flags`: 12 words that are 0 at the start of a run.
+pub fn Writer.wait(mut w: Writer, flags: u64) fails { text.Trouble } {
+    w.waits += 1
+    w.load = Vec.filled(SHAVES, 0u64)
+    let at = w.program("wait")?
+    put_words(mut w.records, [at, 16, flags, w.waits])
+}
+
+/// All SHAVEs stop; the LEON may start them again behind this record.
+pub fn Writer.halt(mut w: Writer) fails { text.Trouble } {
+    let at = w.program("halt")?
+    put_words(mut w.records, [at, 16, 0, 0])
+}
+
+/// Lists of the positions of output pixels, `per` at a time: offsets in the input and in the output.
+fn Writer.positions(mut w: Writer, c: Cover, width: u64, per: u64, extra: u64, win: Windows, src: View, dst: View) -> Positions
+    fails { text.Trouble } {
+    let pixels = c.rows * width
+    let groups = (pixels + per - 1) / per
+    let (sources, places): (Vec<u8>, Vec<u8>) = ([], [])
+    // the last group is filled up with its last pixel; the kernels also read a little past the end of the first list
+    for k in 0..groups * per + extra {
+        let k = std.num.min(k, pixels - 1)
+        let (y, x) = (k / width, k % width)
+        put_words(mut sources, [src.offset((y * win.sh).to_i64(), (x * win.sw).to_i64()).to_u64()])
+        put_words(mut places, [dst.offset(y.to_i64(), x.to_i64()).to_u64()])
+    }
+    places.truncate(4 * groups * per)
+    Positions { sources: w.table(sources, "positions")?, places: w.table(places, "positions")?, groups: groups }
+}
+
+/// The records of a step: one for every `Cover`. `per` and `extra`: see `positions`; `units` of the output channels cost
+/// `cost` cycles for each group of pixels; `rest`: the words behind the common ones.
+fn Writer.records_for(mut w: Writer, program: str, src: View, dst: View, h: u64, width: u64, win: Windows, per: u64, extra: u64,
+    units: u64, cost: u64, rest: [u64]) fails { text.Trouble } {
+    for c in cover(h, width, per) {
+        let p = w.positions(c, width, per, extra, win, src, dst)?
+        let from = src.place(win.top + (c.first * win.sh).to_i64(), win.left)
+        let words = [
+            from.to_u64(), dst.at + c.first * dst.row, p.sources, p.places, p.groups
+            c.rows * win.sh * src.row, c.rows * dst.row, c.pieces
+        ].to_vec()
+        words.append_copy(rest.to_vec())
+        let all = c.pieces * p.groups
+        let own: Vec<[u64; 4]> = [[u / all, u % all / p.groups, u % p.groups, n] for (u, n) in w.share(program, units * all, cost)?]
+        w.record(program, words, own)?
+    }
+}
+
+/// The input values of a window as vectors of 8: where each vector lies from the first pixel of the window, and for each of
+/// its lanes the place of its weight among those of an output channel. There may be lanes without one.
+struct Inputs { offsets: Vec<u64> = [], lanes: Vec<Option<u64>> = [] }
+
+fn inputs(src: View, win: Windows, ins: u64) -> Inputs {
+    let values = src.pixel / src.size()
+    // pixels without gaps are read as one row of values, others one by one
+    let dense = values == ins || values < 8
+    let (run, runs) = if dense { (values * win.kw, win.kh) } else { (ins, win.kh * win.kw) }
+    let all = Inputs {}
+    for r in 0..runs {
+        let (y, first) = if dense { (r, 0u64) } else { (r / win.kw, r % win.kw) }
+        for v in 0..(run + 7) / 8 {
+            all.offsets.push(y * src.row + first * src.pixel + 8 * v * src.size())
+            for e in 8 * v..8 * v + 8 {
+                let (x, c) = if dense { (e / values, e % values) } else { (first, e) }
+                all.lanes.push(if x < win.kw && c < ins { .Some((c * win.kh + y) * win.kw + x) } else { .None })
+            }
+        }
+    }
+    if all.offsets.len() % 2 != 0 {
+        // the second half of the last 16 inputs: weights of zero, any address
+        all.offsets.push(all.offsets[0])
+        for _ in 0..8 { all.lanes.push(.None) }
+    }
+    all
+}
+
+/// One convolution over `h` x `width` output pixels. `layer`: number under which its weights are kept; `small`: weights of
+/// 1 byte.
+pub fn Writer.conv(mut w: Writer, layer: u64, src: View, dst: View, h: u64, width: u64, win: Windows, k: net.Conv, scale: Scale,
+    small: bool) fails { text.Trouble } {
+    let count = k.bias.len()
+    let per = k.weights.len() / count
+    let all = inputs(src, win, per / win.kh / win.kw)
+    if all.offsets.any({ o => o % 8 != 0 }) || src.pixel * win.sw % 8 != 0 {
+        fail text.Trouble { text: "inputs of ${src.pixel} bytes per pixel cannot be read in steps of 8" }
+    }
+    let blocks = all.offsets.len() / 2
+    let t: Vec<u8> = []
+    put_words(mut t, all.offsets)
+    put_words(mut t, all.offsets.view_of()[..2])
+    let table = w.table(t, "window")?
+
+    // the factor from sums to outputs, unit * output / input, must stay a normal 16-bit float (above 2^-14)
+    let least = scale.input / scale.output / 8192.0
+    let unit = [net.larger(unit(k.weights.view_of()[o * per..(o + 1) * per], k.bias[o]), least) for o in 0..count]
+    let outs = (count + 7) / 8
+    let constants: Vec<u8> = []
+    for b in 0..outs {
+        put_vector(mut constants, { l => if 8 * b + l < count { k.bias[8 * b + l] * scale.input / unit[8 * b + l] } else { 0.0 } })
+        put_vector(mut constants, { l => if 8 * b + l < count { net.smaller(unit[8 * b + l] * scale.output / scale.input, LARGEST_HALF) } else { 0.0 } })
+    }
+    let constants = w.table(constants, "bias and scale")?
+    let limits = w.limits(k.lo * scale.output, k.hi * scale.output, 1.0)?
+
+    let bytes = blocks * if small { 128 } else { 256 }
+    // the first time only the size is of interest: the place is chosen when all sizes are known. Until then numbers that
+    // no other table can hold, so that the tables take the same room both times.
+    w.sizes.insert(layer, (outs, bytes))
+    let known = w.placed.lookup(layer)
+    let places = known.clone() ?? [0x8000_0000 + layer * 1024 + o for o in 0..outs]
+    if known.is_some() && w.written.insert(layer) {
+        for b in 0..outs { w.parts.push((places[b], block(all.lanes, k, unit, b, small))) }
+    }
+    let t: Vec<u8> = []
+    put_words(mut t, places)
+    let places = w.table(t, "addresses of weights")?
+
+    let program = match (src.bytes, small) {
+        (false, false) => "conv_hh"
+        (false, true) => "conv_hb"
+        (true, false) => "conv_bh"
+        (true, true) => "conv_bb"
+    }
+    w.records_for(program, src, dst, h, width, win, 4, 4, outs, 92 * blocks,
+        [places, 0, 128 * blocks, table, blocks, constants, 32, 16, limits])?
+}
+
+/// The weights of block `b` of 8 output channels in the order the kernel wants them: for every input lane those of the 8
+/// outputs. Weights of 2 bytes come in two halves, first those of outputs 0 to 3.
+fn block(lanes: [Option<u64>], k: net.Conv, unit: [f32], b: u64, small: bool) -> Vec<u8> {
+    let (count, per) = (k.bias.len(), k.weights.len() / k.bias.len())
+    let out: Vec<u8> = Vec.with_capacity_u8(lanes.len() * if small { 8 } else { 16 })
+    let n: u64 = if small { 8 } else { 4 }
+    for half in 0..8 / n {
+        let first = 8 * b + n * half
+        for lane in lanes {
+            for o in first..first + n {
+                let x = if lane is .Some(place) && o < count { k.weights[o * per + place] / unit[o] } else { 0.0 }
+                if small { out.push(x.round_ties_even().to_i8().to_u8()) } else { out.push_u16_le(f16.from_f32(x)) }
+            }
+        }
+    }
+    out
+}
+
+/// Kernels that go pixel by pixel over windows of up to 3x3: `constants` is a table with `step` bytes per 8 channels.
+fn Writer.pixels(mut w: Writer, program: str, cost: u64, src: View, dst: View, c: u64, h: u64, width: u64, win: Windows,
+    constants: (u64, u64), limits: u64) fails { text.Trouble } {
+    if win.kh > 3 || win.kw > 3 || src.bytes {
+        fail text.Trouble { text: "a window of ${win.kh}x${win.kw} is too large for $program" }
+    }
+    // a smaller window names its last row or column twice
+    let (r1, r2) = (std.num.min(win.kh - 1, 1) * src.row, (win.kh - 1) * src.row)
+    let (c1, c2) = (std.num.min(win.kw - 1, 1) * src.pixel, (win.kw - 1) * src.pixel)
+    w.records_for(program, src, dst, h, width, win, 1, 3, (c + 7) / 8, cost,
+        [constants.0, constants.1, r1, r2, c1, c2, 8 * src.size(), 8 * dst.size(), limits])?
+}
+
+/// Limits of the result, then a vector of one number.
+fn Writer.limits(mut w: Writer, lo: f32, hi: f32, number: f32) -> u64 fails { text.Trouble } {
+    let largest = f16.to_f32(0x7BFF)
+    let t: Vec<u8> = []
+    for x in [net.within(lo, -largest, largest), net.within(hi, -largest, largest), number] { put_vector(mut t, { _ => x }) }
+    w.table(t, "limits")?
+}
+
+/// Depthwise convolution up to 3x3.
+pub fn Writer.depthwise(mut w: Writer, src: View, dst: View, h: u64, width: u64, win: Windows, k: net.Conv, scale: Scale)
+    fails { text.Trouble } {
+    let count = k.bias.len()
+    let t: Vec<u8> = []
+    for b in 0..(count + 7) / 8 {
+        for n in 0u64..9 {
+            let inside = n / 3 < win.kh && n % 3 < win.kw
+            put_vector(mut t, { l =>
+                let o = 8 * b + l
+                if !inside || o >= count { return 0.0 }
+                net.within(k.weights[(o * win.kh + n / 3) * win.kw + n % 3] * scale.output / scale.input, -LARGEST_HALF, LARGEST_HALF)
+            })
+        }
+        put_vector(mut t, { l => if 8 * b + l < count { k.bias[8 * b + l] * scale.output } else { 0.0 } })
+    }
+    let constants = w.table(t, "weights of a depthwise layer")?
+    let limits = w.limits(k.lo * scale.output, k.hi * scale.output, 1.0)?
+    w.pixels("dw9", 17, src, dst, count, h, width, win, (constants, 160), limits)?
+}
+
+/// Largest value of windows up to 3x3; with an output of bytes the values must lie between 0 and 1.
+pub fn Writer.largest(mut w: Writer, src: View, dst: View, c: u64, h: u64, width: u64, win: Windows) fails { text.Trouble } {
+    w.pixels(if dst.bytes { "max9b" } else { "max9" }, 14, src, dst, c, h, width, win, (0, 0), 0)?
+}
+
+/// Average over `h` x `width` pixels into one, times `factor`.
+pub fn Writer.mean(mut w: Writer, src: View, dst: View, c: u64, h: u64, width: u64, factor: f32) fails { text.Trouble } {
+    let t = w.limits(std.f32.NEG_INFINITY, std.f32.INFINITY, net.smaller(factor / (h * width).to_f32(), LARGEST_HALF))?
+    let own: Vec<[u64; 4]> = [[first, 0, 0, n] for (first, n) in w.share("mean", (c + 7) / 8, 8 * h * width)?]
+    w.record("mean", [src.at, dst.at, src.pixel, src.row - width * src.pixel, width, h, t], own)?
+}
+
+/// Zeros: `runs` times `bytes` (a multiple of 16), `step` bytes apart.
+pub fn Writer.fill(mut w: Writer, at: i64, step: u64, bytes: u64, runs: u64) fails { text.Trouble } {
+    if at % 8 != 0 || bytes % 16 != 0 || step % 8 != 0 {
+        fail text.Trouble { text: "zeros at ${text.hex(at.to_u32().to_u64())}, $bytes bytes, step $step" }
+    }
+    let own: Vec<[u64; 4]> = [[0, 0, first, n] for (first, n) in w.share("fill", runs, 16 + bytes / 2)?]
+    w.record("fill", [at.to_u64(), step, bytes / 16], own)?
+}
+
+/// The parts of memory joined where they touch, in the order of their addresses.
+pub fn join(move parts: Vec<(u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)> fails { text.Trouble } {
+    parts.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<(u64, Vec<u8>)> = []
+    for (at, b) in move parts {
+        let last = out.len()
+        if last > 0 {
+            let (a, n) = (out[last - 1].0, out[last - 1].1.len())
+            if a + n > at {
+                fail text.Trouble { text: "two things at ${text.hex(at)}: $n bytes from ${text.hex(a)}, and ${b.len()} bytes" }
+            }
+            if a + n == at {
+                out[last - 1].1.append_move(b)
+                continue
+            }
+        }
+        out.push((at, b))
+    }
+    out
+}

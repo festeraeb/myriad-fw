@@ -1,0 +1,374 @@
+namespace compile
+
+/// A square window without gaps: its size, the step, the border on all sides.
+fn window(k: u64, step: u64, border: u64) -> net.Window { net.Window { kh: k, kw: k, sh: step, sw: step, pad: [border, border, border, border] } }
+
+fn picture(c: u64, h: u64, w: u64) -> net.Net {
+    net.Net { tensors: [("picture", net.Shape { c, h, w })], layers: [], input: 0, output: 0, softmax: false }
+}
+
+/// A convolution behind tensor `from`, all weights 0.5; gives its tensor. `relu`: nothing below zero comes out.
+fn conv(mut n: net.Net, from: u64, outs: u64, w: net.Window, relu: bool = true) -> u64 {
+    let weights = Vec.filled(outs * n.tensors[from].1.c * w.kh * w.kw, 0.5f32)
+    let k = net.Conv { win: w, depthwise: false, weights, bias: Vec.filled(outs, 0.0f32), lo: if relu { 0.0 } else { std.f32.NEG_INFINITY } }
+    compiler.add(mut n, .Conv(k), [from], outs) ?? 0
+}
+
+fn pool(mut n: net.Net, from: u64, w: net.Window) -> u64 { compiler.add(mut n, .MaxPool(w), [from], n.tensors[from].1.c) ?? 0 }
+
+fn join(mut n: net.Net, from: [u64], c: u64) -> u64 { compiler.add(mut n, .Concat, from, c) ?? 0 }
+
+/// Every largest value is `x`.
+fn all(n: net.Net, x: f32) -> Ranges { Ranges { tensors: Vec.filled(n.tensors.len(), x), sums: Vec.filled(n.layers.len(), x) } }
+
+fn said(n: net.Net, o: Options = Options {}) -> str { if (try compile(n, all(n, 1.0), o)) is .Err(t) { t.text.clone() } else { "" } }
+
+test "options as words" {
+    let o = Options.from_words(["half", "timing", "weights=3", "strips=a,b,4", "bytes=t", "more=70180000,701f4000", "other=1"])?
+    assert !o.small && o.timing && o.weights == .Some(3) && o.strips == [("a", "b", 4)]
+    assert o.bytes == ["t"] && o.more == [(0x7018_0000, 0x701F_4000)]
+    for w in ["weights", "weights=x", "weights=-1", "strips=a,b", "strips=a,b,c", "strips=a,b,1,2", "half=1", "timing=0", "more=1", "more=0x1,2", "more=1,100000000"] {
+        assert (try Options.from_words([w.clone()])) is .Err(t) && t.text == "cannot read $w"
+    }
+}
+
+test "joined tensors share a store" {
+    let n = picture(3, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = conv(mut n, 0, 20, window(1, 1, 0))
+    let both = join(mut n, [a, b], 28)
+    let _ = conv(mut n, b, 4, window(1, 1, 0))
+    let _ = conv(mut n, both, 4, window(1, 1, 0))
+    let (stores, steps) = lower(n)?
+    // the picture first, then what is joined
+    assert ["${t.name}" for t in stores] == ["picture", "tensor 2", "tensor 3", "tensor 4"]
+    assert [(s.src, s.from, s.dst, s.to.0) for s in steps] == [(0, 0, 1, 0), (0, 0, 1, 8), (1, 8, 2, 0), (1, 0, 3, 0)]
+}
+
+test "what cannot be joined is refused" {
+    let words = "layer2: parts must be whole vectors of 8 channels and belong to one layer"
+    // 12 channels and then 8; the same tensor twice; the picture
+    for (outs, a, b) in [(12u64, 1u64, 2u64), (8, 1, 1), (8, 1, 0)] {
+        let n = picture(8, 4, 4)
+        let _ = conv(mut n, 0, outs, window(1, 1, 0))
+        let _ = conv(mut n, 0, 8, window(1, 1, 0))
+        let c = join(mut n, [a, b], n.tensors[a].1.c + n.tensors[b].1.c)
+        let _ = conv(mut n, c, 4, window(1, 1, 0))
+        std.test.assert_eq("$outs: $a and $b", said(n), words)
+    }
+    let n = picture(8, 4, 4)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = conv(mut n, 0, 8, window(1, 1, 0))
+    let first = join(mut n, [a, b], 16)
+    let _ = join(mut n, [first, conv(mut n, 0, 8, window(1, 1, 0))], 24)
+    std.test.assert_eq("joined again", said(n), "layer4: parts must be whole vectors of 8 channels and belong to one layer")
+}
+
+/// `Net.from_onnx` refuses most of these before.
+test "the output is what the last layer computes" {
+    let n = picture(3, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = conv(mut n, a, 16, window(1, 1, 0))
+    assert said(n) == ""
+    n.output = a
+    assert said(n) == "the output of the network must be what its last layer computes"
+    n.output = 0
+    assert said(n) == "the output of the network must be computed by a layer of its own"
+    n.output = b
+    let _ = join(mut n, [b, conv(mut n, a, 8, window(1, 1, 0))], 24)
+    assert said(n) == ""
+    // joined with something else it is only a part of what lies there
+    n.output = b
+    assert said(n) == "the output of the network must be what its last layer computes"
+}
+
+test "ranges must be those of the network" {
+    let n = picture(3, 8, 8)
+    let _ = conv(mut n, 0, 8, window(1, 1, 0))
+    let r = all(n, 1.0)
+    r.tensors.push(1.0)
+    assert (try compile(n, r, Options {})) is .Err(t) && t.text == "ranges for another network: 3 tensors and 1 sums instead of 2 and 1"
+    r = all(n, std.f32.INFINITY)
+    assert (try compile(n, r, Options {})) is .Err(t) && t.text == "picture: its largest value is not finite"
+}
+
+/// The factor `limit` allows for a value.
+fn bound(value: f32) -> f32 {
+    let top = LARGEST_FACTOR
+    limit(mut top, value, LARGEST_SUM)
+    top
+}
+
+test "factors are powers of two that keep sums below 16000" {
+    assert bound(0.0) == 16.0 && bound(3.0) == 16.0 && bound(1000.0) == 16.0
+    assert bound(1001.0) == 8.0 && bound(16000.0) == 1.0 && bound(1e6) == 0.015625
+}
+
+test "a max pool keeps the factor of its input, a depthwise sum counts for its output" {
+    let n = picture(8, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = pool(mut n, a, window(2, 2, 0))
+    let each = net.Conv { win: window(3, 1, 1), depthwise: true, weights: Vec.filled(72, 0.1f32), bias: Vec.filled(8, 0.0f32), lo: 0.0 }
+    let c = compiler.add(mut n, .Conv(each), [b], 8) ?? 0
+    let _ = conv(mut n, c, 8, window(1, 1, 0))
+    let r = all(n, 1.0)
+    r.tensors[b] = 3000.0
+    r.sums[2] = 5000.0
+    let (stores, _) = arrange(n, r, Options {})?
+    assert [t.factor for t in stores] == [1.0, 4.0, 4.0, 2.0, 16.0]
+    // in bytes 255 stands for the largest value
+    let (stores, _) = arrange(n, r, Options { bytes: ["tensor 1"] })?
+    assert stores[1].factor == 1.0 / 3000.0 && stores[2].factor == 1.0 / 3000.0 && stores[3].factor == 2.0
+    // what the next convolution sums up counts for its input
+    r.sums[3] = 20000.0
+    assert arrange(n, r, Options {})?.0[3].factor == 0.5
+}
+
+test "windows over the edge need zeros there" {
+    assert beyond(-1, 8, 1, 3, 8) == (1, 1)
+    // the last of 4 windows, 2 apart, ends with the last row
+    assert beyond(-1, 4, 2, 3, 8) == (1, 0)
+    // a strip without rows needs nothing
+    assert beyond(0, 0, 1, 1, 8) == (0, 0)
+}
+
+test "a store has room for its zeros and a little more" {
+    let n = picture(8, 4, 4)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let _ = conv(mut n, a, 8, window(3, 1, 1))
+    let (stores, _) = arrange(n, all(n, 1.0), Options {})?
+    let t = stores[a].clone()
+    assert t.border == Border { above: 1, left: 1, below: 1, right: 1 }
+    // 5 pixels of 16 bytes in a row: right of one row and left of the next are the same zeros
+    // a row and a pixel before the first; behind it 3 rows, one of zeros, one more pixel and 8 bytes, rounded up to 16
+    assert t.inner == 96 && t.size == 512
+    // until it has a place it lies at the start of the memory
+    assert t.view == plan.View { at: plan.CMX + 96, pixel: 16, row: 80 }
+    assert t.part(2, 1).at == plan.CMX + 96 + 84
+}
+
+test "a picture of up to 4 colours takes 4 bytes a pixel if its windows begin at multiples of 8 bytes" {
+    // colours, step and border of two layers that read it, bytes
+    for (c, one, two, pixel) in [
+        (3u64, (2u64, 0u64), (2u64, 0u64), 4u64), (4, (2, 1), (2, 1), 4), (3, (2, 0), (2, 1), 8), (3, (2, 0), (1, 0), 8), (5, (2, 0), (2, 0), 8)
+    ] {
+        let n = picture(c, 16, 16)
+        let _ = conv(mut n, 0, 8, window(3, one.0, one.1))
+        let _ = conv(mut n, 0, 8, window(3, two.0, two.1))
+        std.test.assert_eq("$c colours", arrange(n, all(n, 1.0), Options {})?.0[0].view.pixel, pixel)
+    }
+}
+
+test "the picture is there from the start, the answer until the end" {
+    let n = picture(8, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = conv(mut n, a, 8, window(1, 1, 0))
+    let _ = conv(mut n, b, 8, window(1, 1, 0))
+    let (stores, _) = arrange(n, all(n, 1.0), Options {})?
+    assert [t.life for t in stores] == [Life { first: 0, last: 0 }, Life { first: 0, last: 1 }, Life { first: 1, last: 2 }, Life { first: 2, last: 3 }]
+}
+
+test "large stores first, and a place is used again when nothing needs it any more" {
+    let shape = net.Shape { c: 1, h: 1, w: 1 }
+    let s = [Store { name: name.clone(), shape, size, life: Life { first, last } } for (name, size, first, last) in
+        [("a", 64u64, 0u64, 1u64), ("b", 32, 1, 2), ("c", 64, 2, 3), ("d", 16, 0, 3)]]
+    place(mut s, [(100, 260)])?
+    assert [t.begin() for t in s] == [112, 176, 112, 208]
+    place(mut s, [(100, 180), (1000, 2000)])?
+    assert [t.begin() for t in s] == [112, 1008, 112, 1040]
+    assert (try place(mut s, [(0, 96)])) is .Err(t) && t.text ==
+        "no room for d (16 bytes, steps 0 to 3) in [(0, 60)] beside a 0x0 64 bytes, c 0x0 64 bytes, b 0x40 32 bytes"
+}
+
+test "cycles of the loops in the kernels, shared by 12 SHAVEs" {
+    let n = picture(20, 7, 5)
+    let a = conv(mut n, 0, 40, window(1, 1, 0))
+    let b = pool(mut n, a, window(2, 1, 0))
+    let each = net.Conv { win: window(3, 1, 1), depthwise: true, weights: Vec.filled(360, 0.1f32), bias: Vec.filled(40, 0.0f32), lo: 0.0 }
+    let c = compiler.add(mut n, .Conv(each), [b], 40) ?? 0
+    let _ = compiler.add(mut n, .AvgPool(net.Window { kh: 6, kw: 4, sh: 1, sw: 1 }), [c], 40)
+    let (_, steps) = lower(n)?
+    // 40 channels are 5 vectors. 20 inputs are read as 2 times 16, 35 pixels in 9 groups of 4: 92 * 2 * 5 * 9 / 12; then 6 x 4
+    // pixels at 14 and at 17 for each vector; then 24 pixels to read at 8
+    assert [cycles(n, s) for s in steps] == [690, 140, 170, 80]
+}
+
+test "a max pool over a border needs values from 0 on" {
+    let n = picture(3, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0), false)
+    let _ = pool(mut n, a, window(3, 2, 1))
+    assert said(n) == "a max pool over a border needs an input without negative values"
+    // the zeros are there for the convolution; the windows of the pool stay inside
+    let n = picture(3, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0), false)
+    let _ = pool(mut n, a, window(2, 2, 0))
+    let _ = conv(mut n, a, 8, window(3, 1, 1))
+    assert said(n) == ""
+}
+
+test "a window of a max pool sees at least one value" {
+    let n = picture(3, 8, 8)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let _ = pool(mut n, a, window(2, 2, 2))
+    assert said(n) == "layer1: a window of a max pool lies in the border"
+}
+
+test "only max pools write bytes" {
+    let n = picture(8, 16, 16)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let both = join(mut n, [pool(mut n, a, window(2, 2, 0)), conv(mut n, a, 8, window(2, 2, 0))], 16)
+    let _ = conv(mut n, both, 8, window(1, 1, 0))
+    assert said(n, Options { bytes: ["tensor 3"] }) == "tensor 3 is not made by max pools alone, and only they write bytes"
+}
+
+test "the factor of an average stays a normal number" {
+    let n = picture(8, 100, 100)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = compiler.add(mut n, .AvgPool(net.Window { kh: 100, kw: 100, sh: 1, sw: 1 }), [a], 8) ?? 0
+    let _ = conv(mut n, b, 8, window(1, 1, 0))
+    let r = all(n, 0.0)
+    // 10000 pixels count as 16384: the input is stored at most as large as the output
+    assert [t.factor for t in arrange(n, r, Options {})?.0] == [1.0, 16.0, 16.0, 16.0]
+    r.sums[2] = 32000.0
+    assert [t.factor for t in arrange(n, r, Options {})?.0] == [1.0, 0.5, 0.5, 16.0]
+}
+
+/// The factors of layers of one pixel, every weight and every bias of a layer the same: (depthwise, channels, weight, bias).
+fn factors(layers: [(bool, u64, f32, f32)]) -> Vec<f32> fails { text.Trouble } {
+    let n = picture(8, 1, 1)
+    let from: u64 = 0
+    for (depthwise, c, weight, bias) in layers {
+        let weights = Vec.filled(if depthwise { c } else { c * n.tensors[from].1.c }, weight)
+        from = compiler.add(mut n, .Conv(net.Conv { win: window(1, 1, 0), depthwise, weights, bias: Vec.filled(c, bias) }), [from], c) ?? 0
+    }
+    let r = Ranges {}
+    r.add(n, n.run(Vec.filled(8, 1.0f32))?)
+    let _ = compile(n, r, Options {})?
+    [t.factor for t in arrange(n, r, Options {})?.0]
+}
+
+test "weights and units times output / input stay normal numbers" {
+    // the input of the depthwise layer has 0.25 for the sums behind it, or 0.003 would become 0
+    assert factors([(false, 128, 100.0, 0.0), (true, 128, 0.003, 0.0), (false, 8, 1.0, 0.0)])? == [1.0, 0.25, 0.25, 16.0]
+    // the output is kept smaller, or unit * output / input would be more than 65504
+    assert factors([(false, 8, 1e10, 0.0), (false, 8, 0.0, 1000.0)])? == [1.0, 1.0 / 8388608.0, 0.0625]
+    // the largest of tensors with small values only becomes 16
+    assert factors([(false, 8, 1e-4, 0.0), (true, 8, 1e-3, 0.0), (false, 8, 1e6, 0.0)])? == [1.0, 16384.0, 16777216.0, 16.0]
+    // a tensor of nothing keeps the factor it had, and so does the input of a layer without weights
+    assert factors([(false, 8, 0.0, 0.0), (true, 8, 0.0, 0.0)])? == [1.0, 16.0, 16.0]
+}
+
+/// The factor of the input of a layer whose answers have a small one. The weights of its first channel are `x`, the others
+/// `rest`; the largest answer is `most`.
+fn before(x: f32, depthwise: bool = true, rest: f32 = 1.0, most: f32 = 500000.0) -> f32 fails { text.Trouble } {
+    let n = picture(8, 1, 1)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let per: u64 = if depthwise { 1 } else { 8 }
+    let weights = Vec.filled(8 * per, rest)
+    for k in 0..per { weights[k] = x }
+    let c = compiler.add(mut n, .Conv(net.Conv { win: window(1, 1, 0), depthwise, weights, bias: Vec.filled(8, 0.0f32) }), [a], 8) ?? 0
+    let r = all(n, 1000.0)
+    r.tensors[c] = most
+    arrange(n, r, Options {})?.0[1].factor
+}
+
+test "every channel counts for the factor of the input, only those of nothing do not" {
+    assert before(1.0)? == 16.0 && before(1.0 / 200.0)? == 0.0625 && before(1.0 / 300.0)? == 0.03125 && before(0.0)? == 16.0
+    // the unit of a channel is 1/127 of its largest weight
+    assert before(1.0, false)? == 2.0 && before(0.0, false)? == 2.0 && before(0.01, false)? == 0.015625
+    // a channel of nothing has the unit 1, which would be the smallest here
+    assert before(0.0, false, 1e5, 1e8)? == 16.0 && before(127.0, false, 1e5, 1e8)? == 1.0
+    // but the largest number of the input, 1000, stays above 2
+    assert before(1e-9)? == 1.0 / 256.0
+}
+
+/// The factors of the input and the output of an average over 32 x 32 pixels between two depthwise layers. `values`: the largest
+/// number of the input, of the average and of the last layer, whose weights are all `x`.
+fn around(values: [f32; 3], x: f32) -> (f32, f32) fails { text.Trouble } {
+    let n = picture(8, 32, 32)
+    let a = conv(mut n, 0, 8, window(1, 1, 0))
+    let b = compiler.add(mut n, .AvgPool(net.Window { kh: 32, kw: 32, sh: 1, sw: 1 }), [a], 8) ?? 0
+    let _ = compiler.add(mut n, .Conv(net.Conv { win: window(1, 1, 0), depthwise: true, weights: Vec.filled(8, x), bias: Vec.filled(8, 0.0f32) }), [b], 8)
+    let r = all(n, 0.0)
+    for k in 0u64..3 { r.tensors[k + 1] = values[k] }
+    let f = arrange(n, r, Options {})?.0
+    (f[1].factor, f[2].factor)
+}
+
+test "an average and the layers around it agree on their factors" {
+    // 1024 pixels: the input has at most 16 times the factor of the average, which the small weights behind it make smaller
+    assert around([0.001, 0.01, 1e7], 0.001)? == (4096.0, 256.0)
+    // but at least 4 / 0.001
+    assert around([0.001, 0.05, 1e7], 0.001)? == (2048.0, 64.0)
+    // the average has at most 16384 times the factor of its input
+    assert around([1e4, 0.5, 1.0], 1.0)? == (1.0 / 1024.0, 16.0)
+    // but at least 4 / 0.5
+    assert around([1e8, 0.5, 1.0], 1.0)? == (1.0 / 8388608.0, 8.0)
+}
+
+/// The factors of layers with windows of one pixel, for a picture of ones with `w` pixels in a row: (depthwise, weights, channels,
+/// largest value); at the end an average over the picture, or none. And the file.
+fn made(w: u64, layers: [(bool, Vec<f32>, u64, f32)], average: bool) -> (Vec<f32>, Vec<u8>) fails { text.Trouble } {
+    let n = picture(8, 1, w)
+    let from: u64 = 0
+    for (depthwise, weights, c, hi) in layers {
+        from = compiler.add(mut n, .Conv(net.Conv { win: window(1, 1, 0), depthwise, weights: weights.clone(), bias: Vec.filled(c, 0.0f32), hi }), [from], c) ?? 0
+    }
+    if average { let _ = compiler.add(mut n, .AvgPool(net.Window { kh: 1, kw: w, sh: 1, sw: 1 }), [from], n.tensors[from].1.c) }
+    let r = Ranges {}
+    r.add(n, n.run(Vec.filled(8 * w, 1.0f32))?)
+    ([t.factor for t in arrange(n, r, Options {})?.0], compile(n, r, Options {})?.to_bytes())
+}
+
+/// The networks of the Rust test with this name. There they run in the model of the chip, here compare/faults.py does that.
+test "channels of very different size and an average behind a limit" {
+    // one channel has 50000 x 0.00001, the others 1 x 0.5; then all are added up, and the first alone
+    let first = [if k < 8 { 6250.0f32 } else { 0.125 } for k in 0u64..1024]
+    let own = [if k == 0 { 1e-5f32 } else { 0.5 } for k in 0u64..128]
+    let sums = [if k > 0 && k < 128 { 0.0f32 } else { 1.0 } for k in 0u64..1024]
+    let far = std.f32.INFINITY
+    let (f, _) = made(1, [(false, first, 128, far), (true, own, 128, far), (false, sums, 8, far)], false)?
+    // the input of the depthwise layer has 1/256, or 0.00001 would become 0
+    assert f == [1.0, 0.00390625, 1.0, 16.0]
+    // numbers of 1e17 that are cut off at 6: their factor does not go below 4 / 6, although the layer then multiplies with too much
+    let (f, file) = made(2, [(false, Vec.filled(64, 1e10f32), 8, far), (false, Vec.filled(64, 1e6f32), 8, 6.0)], true)?
+    assert f == [1.0, 1.0 / 8589934592.0, 0.5, 16.0]
+    // that is written as the largest 16-bit float, not as infinity
+    let much = [if k % 2 == 0 { 0u8 } else { 0x7C } for k in 0u64..16]
+    for at in 0..file.len() / 4 - 4 { assert file[4 * at..4 * at + 16] != much }
+}
+
+test "weights that are no numbers and memory outside the chip are refused" {
+    let n = picture(3, 8, 8)
+    let _ = conv(mut n, 0, 8, window(1, 1, 0))
+    assert said(n, Options { more: [(0x7018_0000, 0x7020_0000)] }) == ""
+    assert said(n, Options { more: [(0x7018_0000, 0x7020_0001)] }) == "more=[(70180000, 70200001)]: the memory ends at 0x70200000"
+    assert said(n, Options { more: [(0, 16), (0x7018_0000, 0x7019_0000)] }) == "more=[(0, 10), (70180000, 70190000)]: the memory ends at 0x70200000"
+    assert said(n, Options { more: [(0x7019_0000, 0x7018_0000)] }) == "more=[(70190000, 70180000)]: the memory ends at 0x70200000"
+    assert said(n, Options { weights: .Some(99999999) }) == said(n, Options { weights: .Some(16) })
+    assert (try factors([(false, 8, std.f32.NAN, 0.0)])) is .Err(_)
+    assert (try factors([(false, 8, 0.0, std.f32.INFINITY)])) is .Err(_)
+}
+
+test "what is too large for the chip or for a record is said" {
+    let n = picture(1, 32768, 32768)
+    let _ = conv(mut n, 0, 8, window(1, 512, 0))
+    assert said(n) == "picture is too large"
+    let n = picture(8, 64, 8)
+    let t: u64 = 0
+    for _ in 0..4 { t = conv(mut n, t, 8, window(1, 1, 0)) }
+    assert said(n, Options { timing: true, strips: [("layer0", "layer3", 64)] }) == "256 stops, but 250 are the most"
+}
+
+/// tests/networks.txt holds what the Rust compiler makes of some networks with all kinds of layers, each with 10 sets of
+/// options: size and checksum of the file, or why there is none. compare/compiler.sh wrote it.
+test "the same files as the Rust compiler" {
+    provide { std.sys.Host } {
+        let right = std.sys.Fs.read_text("tests/networks.txt")?
+        let found = ""
+        for l in right.lines() {
+            if l.starts_with("network ") { found.push(compiler.cases(std.num.parse_u64(l["network ".len()..])?)) }
+        }
+        assert found.lines() == right.lines()
+    }
+}

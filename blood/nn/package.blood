@@ -1,0 +1,6 @@
+Package {
+    name: "shave_nn"
+    entry: "shave_nn.main"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["expf", "log2f", "exp2f"] }
+}

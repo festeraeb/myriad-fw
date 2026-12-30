@@ -1,0 +1,48 @@
+namespace f16
+
+test "every number comes back" {
+    for h in 0u32..0x10000 {
+        let x = to_f64(h.to_u16())
+        let want = if x.is_nan() { 0x7E00 } else if h & 0x7C00 == 0 { h & 0x8000 } else { h }
+        if from_f64(x).to_u32() != want { std.test.assert_eq("$x", from_f64(x).to_u32(), want) }
+    }
+    assert to_f32(0x3C00) == 1.0 && to_f32(1) == 1.0 / 16777216.0 && to_f32(0xFC00) == std.f32.NEG_INFINITY
+}
+
+test "both ways of rounding agree" {
+    let wrong: u64 = 0
+    let x: u32 = 0
+    for _ in 0..200_000 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        let f = std.f32.from_bits(x)
+        if from_f32(f) != from_f64(f.to_f64()) { wrong += 1 }
+    }
+    for h in 0u32..0x7C00 {
+        // the numbers between two neighbours: a little below, on and above the middle
+        let m = ((to_f32(h.to_u16()) + to_f32((h + 1).to_u16())) / 2.0).to_bits()
+        for b in [m - 1, m, m + 1] {
+            let f = std.f32.from_bits(b)
+            if from_f32(f) != from_f64(f.to_f64()) || from_f32(-f) != from_f64(-f.to_f64()) { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "rounding" {
+    // a tie goes to the even number
+    assert from_f64(1.0 + 1.0 / 2048.0) == 0x3C00 && from_f64(1.0 + 3.0 / 2048.0) == 0x3C02
+    assert from_f64(1.0 + 1.0001 / 2048.0) == 0x3C01
+    // a carry into the exponent
+    assert from_f64(2.0 - 1.0 / 4096.0) == 0x4000
+    // it would round up to the smallest number
+    assert from_f64(SMALLEST * (1.0 - 1.0 / 4096.0)) == 0 && from_f64(SMALLEST * 0.99) == 0 && from_f64(SMALLEST) == 0x0400
+    assert from_f64(65519.0) == 0x7BFF && from_f64(65520.0) == 0x7C00 && from_f64(-1e9) == 0xFC00
+    assert mul(0x3C00, 0xC000) == 0xC000 && add(0x3C00, 0xBC00) == 0
+}
+
+test "a result below 2^-14 is zero even if it would round up, and an operand below it counts as zero" {
+    // 2^-14 - 2^-25; 2^-15 * 2
+    assert mul(0x3BFF, 0x0400) == 0 && mul(0x3BFF, 0x8400) == 0x8000
+    assert mul(0x0200, 0x4000) == 0 && mul(0x8200, 0x4000) == 0x8000
+    assert add(0x0400, 0x0001) == 0x0400 && add(0x0200, 0x0200) == 0
+}

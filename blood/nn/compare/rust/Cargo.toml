@@ -1,0 +1,29 @@
+# The Rust side of the comparisons, from the crates of the tree this folder lies in.
+
+[package]
+name = "compare"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+shave-asm = { path = "../../../../crates/shave-asm" }
+shave-nn = { path = "../../../../crates/shave-nn" }
+
+[[bin]]
+name = "facts"
+path = "src/facts.rs"
+
+[[bin]]
+name = "assembler"
+path = "src/assembler.rs"
+
+[[bin]]
+name = "compiler"
+path = "src/compiler.rs"
+
+[[bin]]
+name = "asm"
+path = "../../../../crates/shave-asm/examples/asm.rs"

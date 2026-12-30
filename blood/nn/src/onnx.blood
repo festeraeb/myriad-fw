@@ -1,0 +1,296 @@
+/// Reads the part of the ONNX format that small image networks use. The file is a protobuf message: a row of numbered
+/// fields, some of them messages again. The few field numbers needed are written out here (github.com/onnx/onnx,
+/// onnx/onnx.proto, Apache-2.0), so no library is used.
+namespace onnx
+
+/// The value of one field of a message.
+enum Value { Int(u64), Fixed32(u32), Fixed64, Bytes([u8]) }
+
+/// A constant of the network: its sizes, and its numbers with the last size running fastest.
+pub struct Tensor {
+    pub dims: Vec<u64> = []
+    /// Numbers as f32; empty for a tensor of integers.
+    pub data: Vec<f32> = []
+    pub ints: Vec<i64> = []
+}
+
+/// A setting of a node; only the fields that fit its kind are filled.
+pub struct Attribute {
+    pub f: f32 = 0.0
+    pub i: i64 = 0
+    pub s: str = ""
+    pub t: Option<Tensor> = .None
+    pub ints: Vec<i64> = []
+    pub floats: Vec<f32> = []
+}
+
+/// One operation; its inputs and outputs are names of tensors.
+pub struct Node {
+    pub op: str = ""
+    pub name: str = ""
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub attributes: Map<str, Attribute> = Map.new()
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node> = []
+    pub constants: Map<str, Tensor> = Map.new()
+    /// Inputs that are not constants, with their sizes.
+    pub inputs: Vec<(str, Vec<u64>)> = []
+    pub outputs: Vec<str> = []
+}
+
+pub fn Node.int(n: Node, name: str, default: i64) -> i64 {
+    if n.attributes.get_view(name) is .Some(a) { a.i } else { default }
+}
+
+pub fn Node.float(n: Node, name: str, default: f32) -> f32 {
+    if n.attributes.get_view(name) is .Some(a) { a.f } else { default }
+}
+
+pub fn Node.ints(n: Node, name: str) -> Option<[i64]> {
+    if n.attributes.get_view(name) is .Some(a) { .Some(a.ints) } else { .None }
+}
+
+pub fn Node.text(n: Node, name: str) -> str {
+    if n.attributes.get_view(name) is .Some(a) { a.s.clone() } else { "" }
+}
+
+/// The name of its (first) result. `Net.from_onnx` refuses nodes without one.
+pub fn Node.output(n: Node) -> str { n.outputs[0].clone() }
+
+/// A whole number: 7 bits per byte, the lowest first; the top bit says that more follow.
+fn varint(b: [u8], mut at: u64) -> u64 fails { text.Trouble } {
+    let v: u64 = 0
+    for k in 0..10 {
+        if at == b.len() { fail text.Trouble { text: "the file ends inside a number" } }
+        let byte = b[at]
+        at += 1
+        v |= (byte & 0x7F).to_u64() << (7 * k)
+        if byte & 0x80 == 0 { return v }
+    }
+    fail text.Trouble { text: "a number of more than 10 bytes" }
+}
+
+fn take(b: [u8], mut at: u64, n: u64) -> [u8] fails { text.Trouble } {
+    if n > b.len() - at { fail text.Trouble { text: "the file ends inside a field" } }
+    at += n
+    b[at - n..at]
+}
+
+/// The field of message `b` at place `at`, which goes on to the next one: its number and its value. Nothing at the end.
+fn next(b: [u8], mut at: u64) -> Option<(u32, Value)> fails { text.Trouble } {
+    if at == b.len() { return .None }
+    let key = varint(b, mut at)?
+    let value: Value = match key & 7 {
+        0 => .Int(varint(b, mut at)?)
+        1 => {
+            let _ = take(b, mut at, 8)?
+            .Fixed64
+        }
+        2 => {
+            let n = varint(b, mut at)?
+            .Bytes(take(b, mut at, n)?)
+        }
+        5 => .Fixed32(std.bytes.load_u32_le(take(b, mut at, 4)?, 0))
+        k => fail text.Trouble { text: "field kind $k: not an ONNX file?" }
+    }
+    .Some(((key >> 3).to_u32(), value))
+}
+
+/// Repeated integers, one by one or packed.
+fn push_ints(mut out: Vec<i64>, value: Value) fails { text.Trouble } {
+    match value {
+        .Int(v) => out.push(v.to_i64())
+        .Bytes(b) => {
+            let at: u64 = 0
+            while at < b.len() { out.push(varint(b, mut at)?.to_i64()) }
+        }
+        _ => fail text.Trouble { text: "integer list of another kind" }
+    }
+}
+
+fn push_floats(mut out: Vec<f32>, value: Value) fails { text.Trouble } {
+    match value {
+        .Fixed32(v) => out.push(std.f32.from_bits(v))
+        .Bytes(b) => out.append_move(le_f32(b)?)
+        _ => fail text.Trouble { text: "number list of another kind" }
+    }
+}
+
+fn le_f32(b: [u8]) -> Vec<f32> fails { text.Trouble } {
+    if b.len() % 4 != 0 { fail text.Trouble { text: "float data of odd length" } }
+    [std.f32.from_bits(std.bytes.load_u32_le(b, 4 * k)) for k in 0..b.len() / 4]
+}
+
+fn name_of(value: Value) -> str fails { text.Trouble } {
+    let .Bytes(b) = value else { fail text.Trouble { text: "a name of another kind" } }
+    std.bytes.to_str(b) catch { _ => fail text.Trouble { text: "a name is not text" } }
+}
+
+fn bytes(value: Value) -> [u8] fails { text.Trouble } {
+    let .Bytes(b) = value else { fail text.Trouble { text: "a message of another kind" } }
+    b
+}
+
+/// How many numbers a tensor of these sizes has, if that is a number one can work with.
+pub fn count(dims: [u64]) -> Option<u64> {
+    // the same refusals as in Rust: a product beyond 64 bits is one even if a later size is 0
+    let n: u64 = 1
+    for d in dims {
+        if d != 0 && n > std.u64.MAX / d { return .None }
+        n *= d
+    }
+    if n < 1 << 31 { .Some(n) } else { .None }
+}
+
+/// Name and content.
+fn tensor(b: [u8]) -> (str, Tensor) fails { text.Trouble } {
+    let name = ""
+    let t = Tensor {}
+    let kind: u64 = 0
+    let raw: Option<[u8]> = .None
+    let dims: Vec<i64> = []
+    let small: Vec<i64> = []
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        match f {
+            (1, v) => push_ints(mut dims, v)?
+            (2, .Int(k)) => { kind = k }
+            (4, v) => push_floats(mut t.data, v)?
+            (5, v) => push_ints(mut small, v)?
+            (7, v) => push_ints(mut t.ints, v)?
+            (8, v) => { name = name_of(v)? }
+            (9, v) => { raw = .Some(bytes(v)?) }
+            (13, _) | (14, _) => fail text.Trouble { text: "tensor $name: its data is in another file" }
+            _ => {}
+        }
+    }
+    for d in dims {
+        if d < 0 { fail text.Trouble { text: "tensor $name: size $d" } }
+        t.dims.push(d.to_u64())
+    }
+    let count = count(t.dims) ?? fail text.Trouble { text: "tensor $name: size ${t.dims}" }
+    match (kind, raw) {
+        (1, .Some(r)) => { t.data = le_f32(r)? }
+        (7, .Some(r)) => { t.ints = [std.bytes.load_i64_le(r, 8 * k) for k in 0..r.len() / 8] }
+        (6, .Some(r)) => { t.ints = [std.bytes.load_i32_le(r, 4 * k).to_i64() for k in 0..r.len() / 4] }
+        (6, .None) => { t.ints = small }
+        (1, .None) | (7, .None) => {}
+        _ => fail text.Trouble { text: "tensor $name: number type $kind is not supported" }
+    }
+    let have = std.num.max(t.data.len(), t.ints.len())
+    if have != count { fail text.Trouble { text: "tensor $name: $have numbers for size ${t.dims}" } }
+    (name, t)
+}
+
+fn attribute(b: [u8]) -> (str, Attribute) fails { text.Trouble } {
+    let name = ""
+    let a = Attribute {}
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        match f {
+            (1, v) => { name = name_of(v)? }
+            (2, .Fixed32(x)) => { a.f = std.f32.from_bits(x) }
+            (3, .Int(x)) => { a.i = x.to_i64() }
+            (4, v) => { a.s = name_of(v) ?? "" }
+            (5, v) => {
+                let (_, t) = tensor(bytes(v)?)?
+                a.t = .Some(t)
+            }
+            (7, v) => push_floats(mut a.floats, v)?
+            (8, v) => push_ints(mut a.ints, v)?
+            _ => {}
+        }
+    }
+    (name, a)
+}
+
+fn node(b: [u8]) -> Node fails { text.Trouble } {
+    let out = Node {}
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        match f {
+            (1, v) => out.inputs.push(name_of(v)?)
+            (2, v) => out.outputs.push(name_of(v)?)
+            (3, v) => { out.name = name_of(v)? }
+            (4, v) => { out.op = name_of(v)? }
+            (5, v) => {
+                let (name, a) = attribute(bytes(v)?)?
+                out.attributes.insert(name, a)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Name and sizes; a size that is a name (such as the batch) or not a size (-1) counts as 1.
+fn value_info(b: [u8]) -> (str, Vec<u64>) fails { text.Trouble } {
+    let name = ""
+    let dims: Vec<u64> = []
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        match f {
+            (1, v) => { name = name_of(v)? }
+            (2, v) => push_dims(mut dims, bytes(v)?)?
+            _ => {}
+        }
+    }
+    (name, dims)
+}
+
+/// The sizes in a type: field 1 is "a tensor", in it field 2 the shape, in that one message for every size.
+fn push_dims(mut dims: Vec<u64>, kind: [u8]) fails { text.Trouble } {
+    let at: u64 = 0
+    while next(kind, mut at)? is .Some(f) && f.0 == 1 {
+        let tensor = bytes(f.1)?
+        let at: u64 = 0
+        while next(tensor, mut at)? is .Some(f) {
+            if f.0 != 2 { continue }
+            let shape = bytes(f.1)?
+            let at: u64 = 0
+            while next(shape, mut at)? is .Some(f) { dims.push(size(bytes(f.1)?)?) }
+        }
+    }
+}
+
+fn size(b: [u8]) -> u64 fails { text.Trouble } {
+    let d: u64 = 1
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        if f.0 == 1 && f.1 is .Int(x) { d = if x > std.i64.MAX.to_u64() { 1 } else { std.num.max(x, 1) } }
+    }
+    d
+}
+
+pub fn read(file: [u8]) -> Graph fails { text.Trouble } {
+    let g = Graph {}
+    let found = false
+    let at: u64 = 0
+    while next(file, mut at)? is .Some(f) {
+        if f.0 != 7 { continue }
+        found = true
+        let graph = bytes(f.1)?
+        let at: u64 = 0
+        while next(graph, mut at)? is .Some(f) {
+            match f {
+                (1, v) => g.nodes.push(node(bytes(v)?)?)
+                (5, v) => {
+                    let (name, t) = tensor(bytes(v)?)?
+                    g.constants.insert(name, t)
+                }
+                (11, v) => g.inputs.push(value_info(bytes(v)?)?)
+                (12, v) => {
+                    let (name, _) = value_info(bytes(v)?)?
+                    g.outputs.push(name)
+                }
+                _ => {}
+            }
+        }
+    }
+    if !found { fail text.Trouble { text: "no network in this file: not an ONNX model" } }
+    g.inputs.retain { i => !g.constants.contains(i.0) }
+    g
+}

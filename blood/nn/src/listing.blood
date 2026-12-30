@@ -1,0 +1,51 @@
+/// What the command `asm` prints: every label with its address, and how many bytes the code takes per cycle from label to
+/// label (what the instruction fetch has to deliver).
+namespace listing
+
+const SPACE: std.text.Char = std.text.Char(32)
+
+pub fn of(p: asm.Program) -> str fails { text.Trouble } {
+    let labels = [(l.1, l.0.clone()) for l in p.labels.entries()]
+    if p.bytes.len() > 0 && !labels.any({ l => l.0 == p.base }) { labels.push((p.base, "begin")) }
+    labels.sort()
+    labels.push((p.base.wrapping_add(p.bytes.len().to_u32()), "end"))
+    let out = ""
+    for k in 1..labels.len() {
+        let (from, name) = labels[k - 1]
+        out.push("0x${std.text.fmt_hex_u64(from.to_u64(), 8)} ")
+        std.text.push_pad_end(mut out, name, 16, SPACE)
+        out.push(row(p.bytes.view_of()[(from - p.base).to_u64()..(labels[k].0 - p.base).to_u64()])?)
+    }
+    out
+}
+
+/// Sizes of a piece of code.
+fn row(code: [u8]) -> str fails { text.Trouble } {
+    let packets: u64 = 0
+    let longest: u64 = 0
+    // most bytes in 8 cycles one after another
+    let most: u64 = 0
+    // bytes that start to be read in each cycle
+    let cycles: Vec<u64> = []
+    let at: u64 = 0
+    while at < code.len() {
+        let (what, size) = isa.decode(code[at..])?
+        cycles.push(size)
+        if what is .Nop(n) { for _ in 1..n { cycles.push(0) } }
+        let sum: u64 = 0
+        for c in cycles.view_of()[cycles.len().saturating_sub(8)..] { sum += c }
+        most = std.num.max(most, sum)
+        longest = std.num.max(longest, size)
+        packets += 1
+        at += size
+    }
+    let share = std.text.fmt_f64_fixed_ties_even(code.len().to_f64() / std.num.max(cycles.len(), 1).to_f64(), 2)
+    "${wide(code.len(), 6)} bytes ${wide(cycles.len(), 5)} cycles ${wide(packets, 4)} packets, longest ${wide(longest, 2)}, $share bytes a cycle, at most $most in 8\n"
+}
+
+/// A number at the right end of a column.
+fn wide(x: u64, width: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, x, width, SPACE)
+    s
+}
