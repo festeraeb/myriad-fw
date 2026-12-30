@@ -398,6 +398,15 @@ pub fn programs() -> Result<shave_asm::asm::Program, String> {
 mod tests {
     use super::*;
 
+    /// The files the Blood tools read are what this generator makes.
+    #[test]
+    fn saved_programs_are_these() {
+        for (k, (name, text)) in all().into_iter().enumerate() {
+            let p = format!("{}/../../kernels/{k:02}-{name}.shv", env!("CARGO_MANIFEST_DIR"));
+            assert!(std::fs::read_to_string(&p).unwrap() == text, "{p} is old: cargo run --example kernels");
+        }
+    }
+
     #[test]
     fn all_programs_assemble() {
         for (name, text) in all() {

@@ -125,7 +125,7 @@ fn main() -> ExitCode {
         ["link", object, base, first, image] => {
             (|| write(image, &link::link(&read(object)?, number(base)?, first)?))()
         }
-        ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)))(),
+        ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)?))(),
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["trial", stream, payload, file, ref names @ ..] => {

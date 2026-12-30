@@ -1,6 +1,7 @@
 //! A folder with a network and pictures to try it on: `model.onnx`, `meta.json` ("mean" and "scale" of the colours, value =
 //! (byte - mean) * scale; optional "classes"), `inputs/000.f32` ..., `outputs/000.f32` ... (32-bit floats, the answers of
-//! another program), `labels.csv` (number, class, ...), `ranges.txt` (measured when it is missing).
+//! another program), `labels.csv` (number, class, ...), `ranges.txt` (measured when it is missing, with the pictures in
+//! `calibration/` if there are any, otherwise with those in `inputs/`).
 
 use crate::compile::Ranges;
 use crate::net::Net;
@@ -73,10 +74,13 @@ impl Folder {
 
     /// Picture `k`: 1 byte per value, colours of a pixel together.
     pub fn picture(&self, k: usize) -> R<Vec<u8>> {
-        let x = self.input(k)?;
+        Ok(self.to_bytes(&self.input(k)?))
+    }
+
+    fn to_bytes(&self, x: &[f32]) -> Vec<u8> {
         let c = self.mean.len();
         let area = x.len() / c;
-        Ok((0..x.len()).map(|i| (x[i % c * area + i / c] / self.scale[i % c] + self.mean[i % c]).round() as u8).collect())
+        (0..x.len()).map(|i| (x[i % c * area + i / c] / self.scale[i % c] + self.mean[i % c]).round() as u8).collect()
     }
 
     /// What `net` wants: byte / 255, colour after colour.
@@ -86,23 +90,36 @@ impl Folder {
         (0..picture.len()).map(|i| picture[i % area * c + i / area] as f32 / 255.0).collect()
     }
 
-    /// Largest values with the first `n` pictures; without `n` those in `ranges.txt`, or of 4 pictures.
+    /// Largest values with the first `n` pictures; without `n` those in `ranges.txt`, or of 4 pictures, or of all the
+    /// pictures kept for this.
     pub fn ranges(&self, n: Option<usize>) -> R<Ranges> {
         if let (None, Ok(t)) = (n, std::fs::read_to_string(self.dir.join("ranges.txt"))) {
             return Ranges::read(&t);
         }
-        let parts: Vec<Ranges> = std::thread::scope(|s| {
-            let all: Vec<_> = (0..n.unwrap_or(4)).map(|k| s.spawn(move || -> R<Ranges> {
-                let mut r = Ranges::default();
-                r.add(&self.net, &self.net.run(&self.unit(&self.picture(k)?)));
-                Ok(r)
-            })).collect();
-            all.into_iter().map(|t| t.join().map_err(|_| "measuring the ranges failed".to_string())?).collect::<R<_>>()
-        })?;
-        let mut parts = parts.into_iter();
-        let mut r = parts.next().ok_or("ranges need a picture")?;
-        parts.for_each(|p| r.join(&p));
-        Ok(r)
+        let kept = self.dir.join("calibration");
+        let (dir, all) = match std::fs::read_dir(&kept) {
+            Ok(list) => (kept, list.count()),
+            Err(_) => (self.dir.join("inputs"), 4),
+        };
+        let mut r: Option<Ranges> = None;
+        let pictures: Vec<usize> = (0..n.unwrap_or(all)).collect();
+        for some in pictures.chunks(8) {
+            let parts: Vec<Ranges> = std::thread::scope(|s| {
+                let all: Vec<_> = some.iter().map(|k| (k, &dir)).map(|(k, dir)| s.spawn(move || -> R<Ranges> {
+                    let mut r = Ranges::default();
+                    r.add(&self.net, &self.net.run(&self.unit(&self.to_bytes(&floats(dir.join(format!("{k:03}.f32")))?))));
+                    Ok(r)
+                })).collect();
+                all.into_iter().map(|t| t.join().map_err(|_| "measuring the ranges failed".to_string())?).collect::<R<_>>()
+            })?;
+            for p in parts {
+                match &mut r {
+                    Some(r) => r.join(&p),
+                    None => r = Some(p),
+                }
+            }
+        }
+        r.ok_or("ranges need a picture".into())
     }
 
     pub fn keep(&self, r: &Ranges) -> R<()> {

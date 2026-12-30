@@ -1,0 +1,57 @@
+; walks through the records: word 0 is the program of a record, word 1 its size in bytes
+start:
+    iau.addi i16 i18 0
+    lsu0.ldo.32 i0 i16 0
+    nop 6
+    bru.jmp i0
+    nop 6
+next:
+    lsu0.ldo.32 i1 i16 4
+    nop 6
+    iau.add i16 i16 i1
+    lsu0.ldo.32 i0 i16 0
+    nop 6
+    bru.jmp i0
+    nop 6
+; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in
+.align 16
+stop:
+    bru.swih 31
+    nop 6
+.align 16
+; record that halts; the LEON starts the SHAVE again at `next`
+halt:
+    bru.jmp i30
+    nop 6
+; record that waits until all SHAVEs have come here: words 2 and 3 are the address of 12 counters and the number of this wait
+wait:
+    lsu0.ldo.32 i2 i16 8 | lsu1.ldo.32 i3 i16 12 | iau.shri.u32 i0 i17 1
+    nop 6
+    iau.add i0 i0 i2
+    lsu0.st.32 i3 i0
+wait_more:
+    lsu0.ldo.32 i4 i2 0 | lsu1.ldo.32 i5 i2 4
+    lsu0.ldo.32 i6 i2 8 | lsu1.ldo.32 i7 i2 12
+    lsu0.ldo.32 i8 i2 16 | lsu1.ldo.32 i9 i2 20
+    lsu0.ldo.32 i10 i2 24 | lsu1.ldo.32 i11 i2 28
+    lsu0.ldo.32 i12 i2 32 | lsu1.ldo.32 i13 i2 36
+    lsu0.ldo.32 i14 i2 40 | lsu1.ldo.32 i15 i2 44
+    nop 1
+    iau.mini i4 i4 i5
+    iau.mini i4 i4 i6
+    iau.mini i4 i4 i7
+    iau.mini i4 i4 i8
+    iau.mini i4 i4 i9
+    iau.mini i4 i4 i10
+    iau.mini i4 i4 i11
+    iau.mini i4 i4 i12
+    iau.mini i4 i4 i13
+    iau.mini i4 i4 i14
+    iau.mini i4 i4 i15
+    cmu.cmii.i32 i4 i3
+    peu.pc1c lt | bru.bra wait_more
+    nop 6
+    lsu0.ldil i0 lo:next
+    lsu0.ldih i0 hi:next
+    bru.jmp i0
+    nop 6

@@ -1,11 +1,31 @@
-//! model FOLDER [N] [half] [timing] [weights=SLICES] [strips=LAYER,LAYER,N] [bytes=TENSOR] [more=FROM,TO] [threads=N]
-//! [calibrate=N] [keep] [save=FILE]: compile a test network and run N pictures in the
-//! model of the chip. `keep` writes the measured ranges to the folder.
+//! Compile a test network and run pictures in the model of the chip: see [`HELP`].
 use shave_nn::folder::{top, Folder, Score};
 use shave_nn::{compile::*, kernels, run};
 
+const HELP: &str = "model FOLDER [N] [options]: compile a network and run its first N pictures in a model of the chip (0: only compile)
+  more=70180000,701f4000   also use the memory above the slices; the firmware variant for large networks has it free
+  timing                   compare every tensor with the same network in full precision, and give the cycles of every layer
+  calibrate=N              measure the ranges of all tensors with N pictures (calibration/ if there is one, or inputs/)
+  keep                     write the ranges to the folder, so that they are the same next time
+  threads=N                pictures at the same time
+  save=FILE                write the compiled network
+Where everything lies in memory, which first layers are computed in strips of rows and which tensors have 1 byte per value
+is chosen by the program. Only to try something else: weights=SLICES strips=LAYER,LAYER,N bytes=TENSOR half (16-bit weights)";
+
 fn main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        println!("{HELP}");
+        return Ok(());
+    }
+    // an older version wanted the first slice as well
+    args.retain(|a| {
+        let old = a.starts_with("weights=") && a.contains(',');
+        if old {
+            println!("{a}: no longer used, the program finds the place for the weights");
+        }
+        !old
+    });
     let value = |name: &str| args.iter().filter_map(|a| a.strip_prefix(name)).collect::<Vec<_>>();
     let number = |name: &str| value(name).first().map(|t| t.parse::<usize>().map_err(|_| format!("{name}{t}"))).transpose();
     let f = Folder::open(args.first().ok_or("which folder?")?)?;

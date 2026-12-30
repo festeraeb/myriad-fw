@@ -107,7 +107,8 @@ pub fn link(obj: &[u8], base: u32, first: &str) -> R<Vec<u8>> {
 }
 
 /// Boot stream for the boot ROM: load one image and start it (formats: README, `tools/mkmvcmd.py`).
-pub fn boot_stream(image: &[u8], base: u32) -> Vec<u8> {
+pub fn boot_stream(image: &[u8], base: u32) -> R<Vec<u8>> {
+    let words = u16::try_from(image.len() / 4).map_err(|_| format!("{} bytes are too many for one load command", image.len()))?;
     fn label(out: &mut Vec<u8>, text: &str) {
         out.push(0xA8);
         out.extend(&(text.len() as u32 + 2).to_le_bytes()[..3]);
@@ -129,12 +130,12 @@ pub fn boot_stream(image: &[u8], base: u32) -> Vec<u8> {
     }
     out.push(0x8A);
     long(&mut out, base);
-    out.extend((image.len() as u16 / 4).to_le_bytes());
+    out.extend(words.to_le_bytes());
     out.extend(image);
     out.push(0xA4);
     long(&mut out, base);
     out.push(0);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -151,7 +152,7 @@ mod tests {
     #[test]
     fn boot_stream_as_before() {
         let code = [1u8, 0, 0, 0, 2, 0, 0, 0];
-        let s = boot_stream(&code, 0x7018_0000);
+        let s = boot_stream(&code, 0x7018_0000).unwrap();
         let mut want = b"MA2x\xa8\x14\0\0cesarops-probe.elf\0".to_vec();
         want.extend(b"\x9a\x28\x00\xfc\x20\x11\x11\x11\x11\x9a\x30\x00\xfc\x20\x11\x11\x11\x11\xa8\x07\0\0.text\0");
         while !(want.len() + 7).is_multiple_of(4) {
@@ -162,5 +163,13 @@ mod tests {
         want.extend(code);
         want.extend(b"\xa4\x00\x00\x18\x70\x00");
         assert_eq!(s, want);
+    }
+
+    #[test]
+    fn length_of_a_large_image() {
+        let s = boot_stream(&[7; 70_000], 0x7018_0000).unwrap();
+        let at = s.len() - 6 - 70_000 - 2;
+        assert_eq!(s[at..at + 2], 17_500u16.to_le_bytes());
+        assert!(boot_stream(&vec![7; 262_144], 0x7018_0000).is_err());
     }
 }

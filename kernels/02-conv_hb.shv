@@ -1,0 +1,317 @@
+; convolution, 16-bit input, 1-byte weights: 92 cycles for 4 pixels x 8 outputs x 16 inputs
+conv_hb:
+    iau.add i0 i16 i17
+    lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
+    nop 6
+    iau.shri.u32 i31 i19 16
+    iau.shli i19 i19 16
+    iau.shri.u32 i19 i19 16
+    iau.shri.u32 i1 i18 16
+    iau.shli i18 i18 16
+    iau.shri.u32 i18 i18 16
+    cmu.cmz.i32 i18
+    peu.pc1c eq | bru.bra conv_hb_done
+    nop 6
+conv_hb_piece:
+    lsu0.ldo.32 i2 i16 24 | lsu1.ldo.32 i15 i16 16
+    lsu0.ldo.32 i29 i16 20 | lsu1.ldo.32 i4 i16 8
+    lsu0.ldo.32 i5 i16 12 | lsu1.ldo.32 i6 i16 28
+    lsu0.ldo.32 i7 i16 32 | lsu1.ldo.32 i8 i16 40
+    lsu0.ldo.32 i14 i16 52 | lsu1.ldo.32 i28 i16 56
+    lsu0.ldo.32 i10 i16 60 | lsu1.ldo.32 i11 i16 64
+    lsu0.ldo.32 i12 i16 68 | lsu1.ldo.32 i13 i16 72
+    iau.sub i23 i2 i1
+    iau.mini i23 i23 i18
+    iau.sub i18 i18 i23
+    iau.shli i9 i31 2
+    iau.add i8 i8 i9
+    lsu0.ld.32 i25 i8 | iau.mul i6 i6 i19
+    iau.mul i7 i7 i19
+    iau.mul i11 i11 i31
+    iau.mul i12 i12 i31
+    iau.shli i0 i1 4
+    iau.add i15 i15 i0
+    iau.add i29 i29 i0
+    iau.add i20 i4 i6
+    iau.add i21 i5 i7
+    iau.add i21 i21 i12
+    iau.add i10 i10 i11
+    iau.addi i27 i14 8
+    lsu0.ldo.64.l v28 i10 0 | iau.subi i28 i28 1
+    nop 6
+    lsu0.ldo.64.h v28 i10 8 | lsu1.ldo.64.l v29 i10 16
+    nop 6
+    lsu0.ldo.64.h v29 i10 24 | lsu1.ldo.64.l v30 i13 0
+    nop 6
+    lsu0.ldo.64.h v30 i13 8 | lsu1.ldo.64.l v31 i13 16
+    nop 6
+    cmu.cpvv v22 v28 | lsu0.ldo.64.h v31 i13 24
+    cmu.cpvv v23 v28
+    cmu.cpvv v24 v28
+    cmu.cpvv v25 v28 | lsu0.ldil i24 lo:conv_hb_n
+    cmu.cmz.i32 i28 | lsu0.ldih i24 hi:conv_hb_n
+    nop 2
+    peu.pc1c neq | bru.bra conv_hb_more
+    nop 6
+    lsu0.ldil i24 lo:conv_hb_l
+    lsu0.ldih i24 hi:conv_hb_l
+conv_hb_more:
+    lsu1.ldi.32 i8 i14 | iau.addi i22 i28 0
+    lsu1.ldi.32 i10 i14
+    lsu1.ldi.32 i0 i15 | iau.addi i14 i27 0
+    lsu1.ldi.32 i1 i15 | iau.addi i12 i25 0
+    lsu1.ldi.32 i2 i15
+    lsu1.ldi.32 i3 i15
+    nop 1
+    iau.addi i9 i8 8
+    iau.addi i11 i10 8
+    iau.add i0 i20 i0
+    lsu1.ldx.64.l v16 i0 i8 | iau.add i1 i20 i1
+    lsu1.ldx.64.h v16 i0 i9 | iau.add i2 i20 i2
+    lsu1.ldx.64.l v18 i1 i8 | iau.add i3 i20 i3
+    lsu1.ldx.64.h v18 i1 i9
+    lsu1.ldx.64.l v19 i1 i10
+    lsu1.ldx.64.h v19 i1 i11
+    lsu0.ldx.64.h v17 i0 i11 | lsu1.ldx.64.l v17 i0 i10
+    nop 7
+    lsu1.ldi.128.i8.i16 v0 i12
+    lsu1.ldi.128.i8.i16 v1 i12
+    lsu1.ldi.128.i8.i16 v2 i12
+    lsu1.ldi.128.i8.i16 v3 i12
+    lsu1.ldi.128.i8.i16 v4 i12
+    lsu1.ldi.128.i8.i16 v5 i12
+    lsu1.ldi.128.i8.i16 v6 i12
+    cmu.cpvv.i16.f16 v0 v0 | lsu1.ldi.128.i8.i16 v7 i12
+    cmu.cpvv.i16.f16 v1 v1 | lsu1.ldi.128.i8.i16 v8 i12
+    cmu.cpvv.i16.f16 v2 v2 | lsu1.ldi.128.i8.i16 v9 i12
+    cmu.cpvv.i16.f16 v3 v3 | lsu1.ldi.128.i8.i16 v10 i12
+    cmu.cpvv.i16.f16 v4 v4 | lsu1.ldi.128.i8.i16 v11 i12
+    cmu.cpvv.i16.f16 v5 v5 | lsu1.ldi.128.i8.i16 v12 i12
+    cmu.cpvv.i16.f16 v6 v6 | lsu1.ldi.128.i8.i16 v13 i12
+    cmu.cpvv.i16.f16 v7 v7 | lsu1.ldi.128.i8.i16 v14 i12
+    cmu.cpvv.i16.f16 v8 v8 | lsu0.ldx.64.l v20 i3 i8 | lsu1.ldi.128.i8.i16 v15 i12
+    cmu.cpvv.i16.f16 v9 v9 | lsu0.ldx.64.l v21 i3 i10 | lsu1.ldx.64.h v20 i3 i9
+    cmu.cpvv.i16.f16 v10 v10 | lsu1.ldx.64.h v21 i3 i11
+    cmu.cpvv.i16.f16 v11 v11
+    cmu.cpvv.i16.f16 v12 v12
+    cmu.cpvv.i16.f16 v13 v13
+    cmu.cpvv.i16.f16 v14 v14
+    vau.macpz.f16 v16 v0 | cmu.cpvv.i16.f16 v15 v15 | lsu0.swzv8 00000000
+    vau.macpz.f16 v16 v1 | lsu0.swzv8 11111111
+    vau.macpz.f16 v16 v2 | lsu0.swzv8 22222222
+    vau.macp.f16 v16 v3 | lsu0.swzv8 33333333
+    vau.macp.f16 v16 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v16 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v16 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v16 v7 | lsu0.swzv8 77777777
+    vau.macp.f16 v17 v8 | lsu0.swzv8 00000000 | lsu1.ldx.64.l v16 i2 i8
+    vau.macp.f16 v17 v9 | lsu0.swzv8 11111111 | lsu1.ldx.64.h v16 i2 i9
+    vau.macp.f16 v17 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v17 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v17 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v17 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v17 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v26 v17 v15 | lsu0.swzv8 77777777
+    lsu0.ldx.64.h v17 i2 i11 | lsu1.ldx.64.l v17 i2 i10
+    nop 6
+    vau.macpz.f16 v18 v0 | lsu0.swzv8 00000000
+    vau.macpz.f16 v18 v1 | lsu0.swzv8 11111111
+    vau.macpz.f16 v18 v2 | lsu0.swzv8 22222222
+    vau.macp.f16 v18 v3 | lsu0.swzv8 33333333
+    vau.macp.f16 v18 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v18 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v18 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v18 v7 | lsu0.swzv8 77777777
+    vau.macp.f16 v19 v8 | lsu0.swzv8 00000000
+    vau.macp.f16 v19 v9 | lsu0.swzv8 11111111
+    vau.macp.f16 v19 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v19 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v19 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v19 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v19 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v27 v19 v15 | lsu0.swzv8 77777777
+    bru.jmp i24
+    vau.add.f16 v22 v22 v26
+    nop 5
+conv_hb_n:
+    vau.macpz.f16 v16 v0 | lsu0.swzv8 00000000 | lsu1.ldi.32 i8 i14 | iau.subi i22 i22 1
+    vau.macpz.f16 v16 v1 | lsu0.swzv8 11111111 | lsu1.ldi.32 i10 i14
+    vau.macpz.f16 v16 v2 | lsu0.swzv8 22222222
+    vau.macp.f16 v16 v3 | lsu0.swzv8 33333333
+    vau.macp.f16 v16 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v16 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v16 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v16 v7 | lsu0.swzv8 77777777 | iau.addi i9 i8 8
+    vau.macp.f16 v17 v8 | lsu0.swzv8 00000000 | iau.addi i11 i10 8
+    vau.macp.f16 v17 v9 | lsu0.swzv8 11111111
+    vau.macp.f16 v17 v10 | lsu0.swzv8 22222222 | lsu1.ldx.64.l v16 i0 i8
+    vau.macp.f16 v17 v11 | lsu0.swzv8 33333333 | lsu1.ldx.64.h v16 i0 i9
+    vau.macp.f16 v17 v12 | lsu0.swzv8 44444444 | lsu1.ldx.64.l v18 i1 i8
+    vau.macp.f16 v17 v13 | lsu0.swzv8 55555555 | lsu1.ldx.64.h v18 i1 i9
+    vau.macp.f16 v17 v14 | lsu0.swzv8 66666666 | lsu1.ldx.64.l v19 i1 i10
+    vau.macpw.f16 v26 v17 v15 | lsu0.swzv8 77777777 | lsu1.ldx.64.h v19 i1 i11
+    vau.add.f16 v23 v23 v27 | lsu0.ldx.64.h v17 i0 i11 | lsu1.ldx.64.l v17 i0 i10
+    nop 6
+    vau.macpz.f16 v20 v0 | lsu0.swzv8 00000000
+    vau.macpz.f16 v20 v1 | lsu0.swzv8 11111111 | lsu1.ldi.128.i8.i16 v0 i12
+    vau.macpz.f16 v20 v2 | lsu0.swzv8 22222222 | lsu1.ldi.128.i8.i16 v1 i12
+    vau.macp.f16 v20 v3 | lsu0.swzv8 33333333 | lsu1.ldi.128.i8.i16 v2 i12
+    vau.macp.f16 v20 v4 | lsu0.swzv8 44444444 | lsu1.ldi.128.i8.i16 v3 i12
+    vau.macp.f16 v20 v5 | lsu0.swzv8 55555555 | lsu1.ldi.128.i8.i16 v4 i12
+    vau.macp.f16 v20 v6 | lsu0.swzv8 66666666 | lsu1.ldi.128.i8.i16 v5 i12
+    vau.macp.f16 v20 v7 | lsu0.swzv8 77777777 | lsu1.ldi.128.i8.i16 v6 i12
+    vau.macp.f16 v21 v8 | cmu.cpvv.i16.f16 v0 v0 | lsu0.swzv8 00000000 | lsu1.ldi.128.i8.i16 v7 i12
+    vau.macp.f16 v21 v9 | cmu.cpvv.i16.f16 v1 v1 | lsu0.swzv8 11111111 | lsu1.ldi.128.i8.i16 v8 i12
+    vau.macp.f16 v21 v10 | cmu.cpvv.i16.f16 v2 v2 | lsu0.swzv8 22222222 | lsu1.ldi.128.i8.i16 v9 i12
+    vau.macp.f16 v21 v11 | cmu.cpvv.i16.f16 v3 v3 | lsu0.swzv8 33333333 | lsu1.ldi.128.i8.i16 v10 i12
+    vau.macp.f16 v21 v12 | cmu.cpvv.i16.f16 v4 v4 | lsu0.swzv8 44444444 | lsu1.ldi.128.i8.i16 v11 i12
+    vau.macp.f16 v21 v13 | cmu.cpvv.i16.f16 v5 v5 | lsu0.swzv8 55555555 | lsu1.ldi.128.i8.i16 v12 i12
+    vau.macp.f16 v21 v14 | cmu.cpvv.i16.f16 v6 v6 | lsu0.swzv8 66666666 | lsu1.ldi.128.i8.i16 v13 i12
+    vau.macpw.f16 v27 v21 v15 | cmu.cpvv.i16.f16 v7 v7 | lsu0.swzv8 77777777 | lsu1.ldi.128.i8.i16 v14 i12
+    vau.add.f16 v24 v24 v26 | cmu.cpvv.i16.f16 v8 v8 | lsu0.ldx.64.l v20 i3 i8 | lsu1.ldi.128.i8.i16 v15 i12
+    cmu.cpvv.i16.f16 v9 v9 | lsu0.ldx.64.l v21 i3 i10 | lsu1.ldx.64.h v20 i3 i9
+    cmu.cpvv.i16.f16 v10 v10 | lsu1.ldx.64.h v21 i3 i11
+    cmu.cpvv.i16.f16 v11 v11
+    cmu.cpvv.i16.f16 v12 v12
+    cmu.cpvv.i16.f16 v13 v13
+    cmu.cpvv.i16.f16 v14 v14
+    vau.macpz.f16 v16 v0 | cmu.cpvv.i16.f16 v15 v15 | lsu0.swzv8 00000000
+    vau.macpz.f16 v16 v1 | lsu0.swzv8 11111111
+    vau.macpz.f16 v16 v2 | lsu0.swzv8 22222222
+    vau.macp.f16 v16 v3 | lsu0.swzv8 33333333
+    vau.macp.f16 v16 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v16 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v16 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v16 v7 | lsu0.swzv8 77777777
+    vau.macp.f16 v17 v8 | lsu0.swzv8 00000000 | lsu1.ldx.64.l v16 i2 i8
+    vau.macp.f16 v17 v9 | lsu0.swzv8 11111111 | lsu1.ldx.64.h v16 i2 i9
+    vau.macp.f16 v17 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v17 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v17 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v17 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v17 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v26 v17 v15 | lsu0.swzv8 77777777
+    vau.add.f16 v25 v25 v27 | lsu0.ldx.64.h v17 i2 i11 | lsu1.ldx.64.l v17 i2 i10
+    nop 6
+    vau.macpz.f16 v18 v0 | lsu0.swzv8 00000000
+    vau.macpz.f16 v18 v1 | lsu0.swzv8 11111111
+    vau.macpz.f16 v18 v2 | lsu0.swzv8 22222222
+    vau.macp.f16 v18 v3 | lsu0.swzv8 33333333
+    vau.macp.f16 v18 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v18 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v18 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v18 v7 | lsu0.swzv8 77777777
+    vau.macp.f16 v19 v8 | lsu0.swzv8 00000000
+    vau.macp.f16 v19 v9 | lsu0.swzv8 11111111
+    vau.macp.f16 v19 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v19 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v19 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v19 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v19 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v27 v19 v15 | cmu.cmz.i32 i22 | lsu0.swzv8 77777777
+    bru.bra conv_hb_n | peu.pc1c neq
+    vau.add.f16 v22 v22 v26
+    nop 5
+conv_hb_l:
+    vau.macpz.f16 v16 v0 | lsu0.swzv8 00000000 | lsu1.ldi.32 i8 i14 | iau.addi i22 i28 0
+    vau.macpz.f16 v16 v1 | lsu0.swzv8 11111111 | lsu1.ldi.32 i10 i14 | iau.subi i23 i23 1
+    vau.macpz.f16 v16 v2 | lsu0.swzv8 22222222 | lsu1.ldi.32 i0 i15 | iau.addi i14 i27 0
+    vau.macp.f16 v16 v3 | lsu0.swzv8 33333333 | lsu1.ldi.32 i1 i15 | iau.addi i12 i25 0
+    vau.macp.f16 v16 v4 | lsu0.swzv8 44444444 | lsu1.ldi.32 i2 i15
+    vau.macp.f16 v16 v5 | lsu0.swzv8 55555555 | lsu1.ldi.32 i3 i15
+    vau.macp.f16 v16 v6 | lsu0.swzv8 66666666 | lsu1.ldi.32 i4 i29
+    vau.macp.f16 v16 v7 | lsu0.swzv8 77777777 | lsu1.ldi.32 i5 i29 | iau.addi i9 i8 8
+    vau.macp.f16 v17 v8 | lsu0.swzv8 00000000 | lsu1.ldi.32 i6 i29 | iau.addi i11 i10 8
+    vau.macp.f16 v17 v9 | lsu0.swzv8 11111111 | lsu1.ldi.32 i7 i29 | iau.add i0 i20 i0
+    vau.macp.f16 v17 v10 | lsu0.swzv8 22222222 | lsu1.ldx.64.l v16 i0 i8 | iau.add i1 i20 i1
+    vau.macp.f16 v17 v11 | lsu0.swzv8 33333333 | lsu1.ldx.64.h v16 i0 i9 | iau.add i2 i20 i2
+    vau.macp.f16 v17 v12 | lsu0.swzv8 44444444 | lsu1.ldx.64.l v18 i1 i8 | iau.add i3 i20 i3
+    vau.macp.f16 v17 v13 | lsu0.swzv8 55555555 | lsu1.ldx.64.h v18 i1 i9 | iau.add i4 i21 i4
+    vau.macp.f16 v17 v14 | lsu0.swzv8 66666666 | lsu1.ldx.64.l v19 i1 i10 | iau.add i5 i21 i5
+    vau.macpw.f16 v26 v17 v15 | lsu0.swzv8 77777777 | lsu1.ldx.64.h v19 i1 i11 | iau.add i6 i21 i6
+    vau.add.f16 v23 v23 v27 | lsu0.ldx.64.h v17 i0 i11 | lsu1.ldx.64.l v17 i0 i10 | iau.add i7 i21 i7
+    vau.mul.f16 v22 v22 v29
+    nop 1
+    vau.mul.f16 v23 v23 v29
+    cmu.clampab.f16 v22 v30 v31
+    nop 1
+    cmu.clampab.f16 v23 v30 v31
+    vau.macpz.f16 v20 v0 | lsu0.swzv8 00000000 | lsu1.sti.64.l v22 i4
+    vau.macpz.f16 v20 v1 | lsu0.swzv8 11111111 | lsu1.ldi.128.i8.i16 v0 i12
+    vau.macpz.f16 v20 v2 | lsu0.swzv8 22222222 | lsu1.ldi.128.i8.i16 v1 i12
+    vau.macp.f16 v20 v3 | lsu0.swzv8 33333333 | lsu1.ldi.128.i8.i16 v2 i12
+    vau.macp.f16 v20 v4 | lsu0.swzv8 44444444 | lsu1.ldi.128.i8.i16 v3 i12
+    vau.macp.f16 v20 v5 | lsu0.swzv8 55555555 | lsu1.ldi.128.i8.i16 v4 i12
+    vau.macp.f16 v20 v6 | lsu0.swzv8 66666666 | lsu1.ldi.128.i8.i16 v5 i12
+    vau.macp.f16 v20 v7 | lsu0.swzv8 77777777 | lsu1.ldi.128.i8.i16 v6 i12
+    vau.macp.f16 v21 v8 | cmu.cpvv.i16.f16 v0 v0 | lsu0.swzv8 00000000 | lsu1.ldi.128.i8.i16 v7 i12
+    vau.macp.f16 v21 v9 | cmu.cpvv.i16.f16 v1 v1 | lsu0.swzv8 11111111 | lsu1.ldi.128.i8.i16 v8 i12
+    vau.macp.f16 v21 v10 | cmu.cpvv.i16.f16 v2 v2 | lsu0.swzv8 22222222 | lsu1.ldi.128.i8.i16 v9 i12
+    vau.macp.f16 v21 v11 | cmu.cpvv.i16.f16 v3 v3 | lsu0.swzv8 33333333 | lsu1.ldi.128.i8.i16 v10 i12
+    vau.macp.f16 v21 v12 | cmu.cpvv.i16.f16 v4 v4 | lsu0.swzv8 44444444 | lsu1.ldi.128.i8.i16 v11 i12
+    vau.macp.f16 v21 v13 | cmu.cpvv.i16.f16 v5 v5 | lsu0.swzv8 55555555 | lsu1.ldi.128.i8.i16 v12 i12
+    vau.macp.f16 v21 v14 | cmu.cpvv.i16.f16 v6 v6 | lsu0.swzv8 66666666 | lsu1.ldi.128.i8.i16 v13 i12
+    vau.macpw.f16 v27 v21 v15 | cmu.cpvv.i16.f16 v7 v7 | lsu0.swzv8 77777777 | lsu1.ldi.128.i8.i16 v14 i12
+    vau.add.f16 v24 v24 v26 | cmu.cpvv.i16.f16 v8 v8 | lsu0.ldx.64.l v20 i3 i8 | lsu1.ldi.128.i8.i16 v15 i12
+    cmu.cpvv.i16.f16 v9 v9 | lsu0.ldx.64.l v21 i3 i10 | lsu1.ldx.64.h v20 i3 i9
+    cmu.cpvv.i16.f16 v10 v10 | lsu0.st.64.h v22 i4 | lsu1.ldx.64.h v21 i3 i11
+    vau.mul.f16 v24 v24 v29 | cmu.cpvv.i16.f16 v11 v11 | lsu1.sti.64.l v23 i5
+    cmu.cpvv.i16.f16 v12 v12 | lsu1.st.64.h v23 i5
+    cmu.cpvv.i16.f16 v13 v13
+    cmu.cpvv.i16.f16 v14 v14
+    vau.macpz.f16 v16 v0 | cmu.cpvv.i16.f16 v15 v15 | lsu0.swzv8 00000000
+    vau.macpz.f16 v16 v1 | cmu.cpvv v22 v28 | lsu0.swzv8 11111111
+    vau.macpz.f16 v16 v2 | cmu.cpvv v23 v28 | lsu0.swzv8 22222222
+    vau.macp.f16 v16 v3 | cmu.clampab.f16 v24 v30 v31 | lsu0.swzv8 33333333
+    vau.macp.f16 v16 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v16 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v16 v6 | lsu0.swzv8 66666666 | lsu1.sti.64.l v24 i6
+    vau.macp.f16 v16 v7 | cmu.cpvv v24 v28 | lsu0.swzv8 77777777 | lsu1.st.64.h v24 i6
+    vau.macp.f16 v17 v8 | lsu0.swzv8 00000000 | lsu1.ldx.64.l v16 i2 i8
+    vau.macp.f16 v17 v9 | lsu0.swzv8 11111111 | lsu1.ldx.64.h v16 i2 i9
+    vau.macp.f16 v17 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v17 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v17 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v17 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v17 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v26 v17 v15 | lsu0.swzv8 77777777
+    vau.add.f16 v25 v25 v27 | lsu0.ldx.64.h v17 i2 i11 | lsu1.ldx.64.l v17 i2 i10
+    nop 2
+    vau.mul.f16 v25 v25 v29
+    nop 2
+    cmu.clampab.f16 v25 v30 v31
+    vau.macpz.f16 v18 v0 | lsu0.swzv8 00000000
+    vau.macpz.f16 v18 v1 | lsu0.swzv8 11111111
+    vau.macpz.f16 v18 v2 | lsu0.swzv8 22222222 | lsu1.sti.64.l v25 i7
+    vau.macp.f16 v18 v3 | cmu.cpvv v25 v28 | lsu0.swzv8 33333333 | lsu1.st.64.h v25 i7
+    vau.macp.f16 v18 v4 | lsu0.swzv8 44444444
+    vau.macp.f16 v18 v5 | lsu0.swzv8 55555555
+    vau.macp.f16 v18 v6 | lsu0.swzv8 66666666
+    vau.macp.f16 v18 v7 | lsu0.swzv8 77777777
+    vau.macp.f16 v19 v8 | lsu0.swzv8 00000000
+    vau.macp.f16 v19 v9 | lsu0.swzv8 11111111
+    vau.macp.f16 v19 v10 | lsu0.swzv8 22222222
+    vau.macp.f16 v19 v11 | lsu0.swzv8 33333333
+    vau.macp.f16 v19 v12 | lsu0.swzv8 44444444
+    vau.macp.f16 v19 v13 | lsu0.swzv8 55555555
+    vau.macp.f16 v19 v14 | lsu0.swzv8 66666666
+    vau.macpw.f16 v27 v19 v15 | cmu.cmz.i32 i23 | lsu0.swzv8 77777777
+    bru.jmp i24 | peu.pc1c neq
+    vau.add.f16 v22 v22 v26
+    nop 5
+    lsu0.ldo.32 i2 i16 36 | lsu1.ldil i1 0 | iau.addi i19 i19 1
+    nop 6
+    iau.sub i0 i19 i2
+    cmu.cmz.i32 i0
+    peu.pc1c neq | bru.bra conv_hb_same
+    nop 6
+    lsu0.ldil i19 0 | iau.addi i31 i31 1
+conv_hb_same:
+    cmu.cmz.i32 i18
+    peu.pc1c neq | bru.bra conv_hb_piece
+    nop 6
+conv_hb_done:
+    lsu0.ldil i0 lo:next
+    lsu0.ldih i0 hi:next
+    bru.jmp i0
+    nop 6

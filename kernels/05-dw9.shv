@@ -1,0 +1,139 @@
+; depthwise 3x3: 17 cycles for a pixel of 8 channels
+dw9:
+    iau.add i0 i16 i17
+    lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
+    nop 6
+    iau.shri.u32 i31 i19 16
+    iau.shli i19 i19 16
+    iau.shri.u32 i19 i19 16
+    iau.shri.u32 i1 i18 16
+    iau.shli i18 i18 16
+    iau.shri.u32 i18 i18 16
+    cmu.cmz.i32 i18
+    peu.pc1c eq | bru.bra dw9_done
+    nop 6
+dw9_piece:
+    lsu0.ldo.32 i20 i16 8 | lsu1.ldo.32 i21 i16 12
+    lsu0.ldo.32 i15 i16 16 | lsu1.ldo.32 i29 i16 20
+    lsu0.ldo.32 i2 i16 24 | lsu1.ldo.32 i6 i16 28
+    lsu0.ldo.32 i7 i16 32 | lsu1.ldo.32 i24 i16 40
+    lsu0.ldo.32 i25 i16 44 | lsu1.ldo.32 i12 i16 48
+    lsu0.ldo.32 i13 i16 52 | lsu1.ldo.32 i4 i16 56
+    lsu0.ldo.32 i5 i16 60 | lsu1.ldo.32 i8 i16 64
+    lsu0.ldo.32 i9 i16 68 | lsu1.ldo.32 i10 i16 72
+    nop 1
+    iau.sub i23 i2 i1
+    iau.mini i23 i23 i18
+    iau.sub i18 i18 i23
+    iau.mul i6 i6 i19
+    iau.mul i7 i7 i19
+    iau.mul i8 i8 i31
+    iau.mul i9 i9 i31
+    iau.mul i25 i25 i31
+    iau.shli i0 i1 2
+    iau.add i15 i15 i0
+    iau.add i29 i29 i0
+    iau.add i20 i20 i6
+    iau.add i20 i20 i8
+    iau.add i21 i21 i7
+    iau.add i21 i21 i9
+    iau.add i24 i24 i25
+    iau.addi i6 i5 0
+    iau.addi i7 i5 8
+    lsu0.ldil i2 0 | lsu1.ldil i3 8 | iau.addi i5 i4 8
+    lsu0.ldo.64.l v9 i24 0
+    nop 6
+    lsu0.ldo.64.h v9 i24 8 | lsu1.ldo.64.l v10 i24 16
+    nop 6
+    lsu0.ldo.64.h v10 i24 24 | lsu1.ldo.64.l v11 i24 32
+    nop 6
+    lsu0.ldo.64.h v11 i24 40 | lsu1.ldo.64.l v12 i24 48
+    nop 6
+    lsu0.ldo.64.h v12 i24 56 | lsu1.ldo.64.l v13 i24 64
+    nop 6
+    lsu0.ldo.64.h v13 i24 72 | lsu1.ldo.64.l v14 i24 80
+    nop 6
+    lsu0.ldo.64.h v14 i24 88 | lsu1.ldo.64.l v15 i24 96
+    nop 6
+    lsu0.ldo.64.h v15 i24 104 | lsu1.ldo.64.l v16 i24 112
+    nop 6
+    lsu0.ldo.64.h v16 i24 120 | lsu1.ldo.64.l v17 i24 128
+    nop 6
+    lsu0.ldo.64.h v17 i24 136 | lsu1.ldo.64.l v18 i24 144
+    nop 6
+    lsu0.ldo.64.h v18 i24 152 | lsu1.ldo.64.l v30 i10 0
+    nop 6
+    lsu0.ldo.64.h v30 i10 8 | lsu1.ldo.64.l v31 i10 16
+    nop 6
+    lsu0.ldo.64.h v31 i10 24 | lsu1.ldo.64.l v19 i10 32
+    nop 6
+    lsu0.ldo.64.h v19 i10 40
+    nop 6
+    nop 2
+    lsu1.ldi.32 i14 i15
+    nop 14
+    nop 1
+    iau.add i8 i20 i14
+    lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15
+    lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i9 i8 i12
+    lsu1.ldx.64.h v1 i8 i5 | iau.add i10 i8 i13
+    lsu0.ldx.64.h v2 i8 i7 | lsu1.ldx.64.l v2 i8 i6
+    lsu0.ldx.64.h v3 i9 i3 | lsu1.ldx.64.l v3 i9 i2
+    lsu0.ldx.64.l v4 i9 i4
+    lsu0.ldx.64.h v4 i9 i5
+    lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    nop 1
+    lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.l v7 i10 i4
+    lsu0.ldx.64.l v8 i10 i6 | lsu1.ldx.64.h v7 i10 i5
+    lsu1.ldx.64.h v8 i10 i7
+    nop 2
+    vau.macpz.f16 v18 v19
+    vau.macpz.f16 v0 v9 | iau.add i8 i20 i14
+    vau.macpz.f16 v1 v10 | lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15
+    vau.macp.f16 v2 v11 | lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i9 i8 i12
+    vau.macp.f16 v3 v12 | lsu1.ldx.64.h v1 i8 i5 | iau.add i10 i8 i13
+    vau.macp.f16 v4 v13 | lsu0.ldx.64.h v2 i8 i7 | lsu1.ldx.64.l v2 i8 i6
+    vau.macp.f16 v5 v14 | lsu0.ldx.64.h v3 i9 i3 | lsu1.ldx.64.l v3 i9 i2
+    vau.macp.f16 v6 v15 | lsu0.ldx.64.l v4 i9 i4
+    vau.macp.f16 v7 v16 | lsu0.ldx.64.h v4 i9 i5
+    vau.macpw.f16 v20 v8 v17 | lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    nop 1
+    lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldi.32 i24 i29
+    lsu0.ldx.64.l v8 i10 i6 | lsu1.ldx.64.h v7 i10 i5
+    lsu1.ldx.64.h v8 i10 i7
+    nop 2
+dw9_loop:
+    vau.macpz.f16 v18 v19 | iau.subi i23 i23 1
+    vau.macpz.f16 v0 v9 | iau.add i8 i20 i14
+    vau.macpz.f16 v1 v10 | lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15 | iau.add i25 i21 i24
+    vau.macp.f16 v2 v11 | lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i9 i8 i12
+    vau.macp.f16 v3 v12 | cmu.clampab.f16 v20 v30 v31 | lsu1.ldx.64.h v1 i8 i5 | iau.add i10 i8 i13
+    vau.macp.f16 v4 v13 | lsu0.ldx.64.h v2 i8 i7 | lsu1.ldx.64.l v2 i8 i6
+    vau.macp.f16 v5 v14 | lsu0.ldx.64.h v3 i9 i3 | lsu1.ldx.64.l v3 i9 i2
+    vau.macp.f16 v6 v15 | lsu0.ldx.64.l v4 i9 i4 | lsu1.sti.64.l v20 i25
+    vau.macp.f16 v7 v16 | lsu0.ldx.64.h v4 i9 i5 | lsu1.st.64.h v20 i25
+    vau.macpw.f16 v20 v8 v17 | cmu.cmz.i32 i23 | lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    bru.bra dw9_loop | peu.pc1c neq
+    lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldi.32 i24 i29
+    lsu0.ldx.64.l v8 i10 i6 | lsu1.ldx.64.h v7 i10 i5
+    lsu1.ldx.64.h v8 i10 i7
+    nop 2
+    lsu0.ldo.32 i2 i16 36 | lsu1.ldil i1 0 | iau.addi i19 i19 1
+    nop 6
+    iau.sub i0 i19 i2
+    cmu.cmz.i32 i0
+    peu.pc1c neq | bru.bra dw9_same
+    nop 6
+    lsu0.ldil i19 0 | iau.addi i31 i31 1
+dw9_same:
+    cmu.cmz.i32 i18
+    peu.pc1c neq | bru.bra dw9_piece
+    nop 6
+dw9_done:
+    lsu0.ldil i0 lo:next
+    lsu0.ldih i0 hi:next
+    bru.jmp i0
+    nop 6

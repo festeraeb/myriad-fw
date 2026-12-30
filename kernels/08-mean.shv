@@ -1,0 +1,60 @@
+; average over all pixels: 8 cycles for each pixel of 8 channels
+mean:
+    iau.add i0 i16 i17
+    lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
+    nop 6
+    iau.shri.u32 i31 i19 16
+    iau.shli i19 i19 16
+    iau.shri.u32 i19 i19 16
+    iau.shri.u32 i1 i18 16
+    iau.shli i18 i18 16
+    iau.shri.u32 i18 i18 16
+    cmu.cmz.i32 i18
+    peu.pc1c eq | bru.bra mean_done
+    nop 6
+mean_piece:
+    lsu0.ldo.32 i4 i16 8 | lsu1.ldo.32 i6 i16 12
+    lsu0.ldo.32 i5 i16 16 | lsu1.ldo.32 i7 i16 20
+    lsu0.ldo.32 i8 i16 24 | lsu1.ldo.32 i9 i16 28 | iau.shli i0 i31 4
+    nop 4
+    iau.add i4 i4 i0
+    vau.xor v1 v1 v1 | iau.add i6 i6 i0
+    nop 1
+mean_row:
+    iau.subi i23 i8 1
+mean_loop:
+    cmu.cmz.i32 i23 | lsu0.ldo.64.h v0 i4 8 | lsu1.ldo.64.l v0 i4 0 | iau.add i4 i4 i5
+    bru.bra mean_loop | peu.pc1c neq
+    iau.subi i23 i23 1
+    nop 4
+    vau.add.f16 v1 v1 v0
+    iau.add i4 i4 i7
+    iau.subi i9 i9 1
+    cmu.cmz.i32 i9
+    peu.pc1c neq | bru.bra mean_row
+    nop 6
+    lsu0.ldo.32 i10 i16 32
+    nop 6
+    lsu0.ldo.64.l v2 i10 0
+    nop 6
+    lsu0.ldo.64.h v2 i10 8 | lsu1.ldo.64.l v3 i10 16
+    nop 6
+    lsu0.ldo.64.h v3 i10 24 | lsu1.ldo.64.l v4 i10 32
+    nop 6
+    lsu0.ldo.64.h v4 i10 40
+    nop 6
+    vau.mul.f16 v1 v1 v4
+    nop 2
+    cmu.clampab.f16 v1 v2 v3
+    nop 2
+    lsu0.sti.64.l v1 i6
+    lsu0.st.64.h v1 i6 | iau.addi i31 i31 1
+    iau.subi i18 i18 1
+    cmu.cmz.i32 i18
+    peu.pc1c neq | bru.bra mean_piece
+    nop 6
+mean_done:
+    lsu0.ldil i0 lo:next
+    lsu0.ldih i0 hi:next
+    bru.jmp i0
+    nop 6

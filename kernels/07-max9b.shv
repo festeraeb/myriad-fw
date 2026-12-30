@@ -1,0 +1,105 @@
+; largest of a window up to 3x3, to 1-byte values: 14 cycles for a pixel of 8 channels
+max9b:
+    iau.add i0 i16 i17
+    lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
+    nop 6
+    iau.shri.u32 i31 i19 16
+    iau.shli i19 i19 16
+    iau.shri.u32 i19 i19 16
+    iau.shri.u32 i1 i18 16
+    iau.shli i18 i18 16
+    iau.shri.u32 i18 i18 16
+    cmu.cmz.i32 i18
+    peu.pc1c eq | bru.bra max9b_done
+    nop 6
+max9b_piece:
+    lsu0.ldo.32 i20 i16 8 | lsu1.ldo.32 i21 i16 12
+    lsu0.ldo.32 i15 i16 16 | lsu1.ldo.32 i29 i16 20
+    lsu0.ldo.32 i2 i16 24 | lsu1.ldo.32 i6 i16 28
+    lsu0.ldo.32 i7 i16 32 | lsu1.ldo.32 i24 i16 40
+    lsu0.ldo.32 i25 i16 44 | lsu1.ldo.32 i12 i16 48
+    lsu0.ldo.32 i13 i16 52 | lsu1.ldo.32 i4 i16 56
+    lsu0.ldo.32 i5 i16 60 | lsu1.ldo.32 i8 i16 64
+    lsu0.ldo.32 i9 i16 68 | lsu1.ldo.32 i10 i16 72
+    nop 1
+    iau.sub i23 i2 i1
+    iau.mini i23 i23 i18
+    iau.sub i18 i18 i23
+    iau.mul i6 i6 i19
+    iau.mul i7 i7 i19
+    iau.mul i8 i8 i31
+    iau.mul i9 i9 i31
+    iau.mul i25 i25 i31
+    iau.shli i0 i1 2
+    iau.add i15 i15 i0
+    iau.add i29 i29 i0
+    iau.add i20 i20 i6
+    iau.add i20 i20 i8
+    iau.add i21 i21 i7
+    iau.add i21 i21 i9
+    iau.add i24 i24 i25
+    iau.addi i6 i5 0
+    iau.addi i7 i5 8
+    lsu0.ldil i2 0 | lsu1.ldil i3 8 | iau.addi i5 i4 8
+    nop 2
+    lsu1.ldi.32 i14 i15
+    nop 11
+    nop 1
+    iau.add i8 i20 i14
+    lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15 | iau.add i9 i8 i12
+    lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
+    lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
+    lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
+    lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    nop 1
+    lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5
+    lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
+    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
+    lsu1.ldx.64.h v7 i10 i5
+    nop 1
+    lsu0.ldx.64.l v8 i10 i6
+    cmu.max.f16 v9 v0 v1 | lsu1.ldx.64.h v8 i10 i7
+    iau.add i8 i20 i14
+    cmu.max.f16 v10 v2 v3 | lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15 | iau.add i9 i8 i12
+    lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
+    cmu.max.f16 v11 v4 v5 | lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
+    cmu.max.f16 v12 v6 v7 | lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
+    lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    nop 1
+    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5
+    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
+    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
+    lsu1.ldx.64.h v7 i10 i5
+    cmu.max.f16 v15 v13 v8
+    lsu0.ldx.64.l v8 i10 i6
+max9b_loop:
+    cmu.max.f16 v9 v0 v1 | lsu1.ldx.64.h v8 i10 i7 | iau.subi i23 i23 1
+    cmu.max.f16 v16 v14 v15 | lsu1.ldi.32 i24 i29 | iau.add i8 i20 i14
+    cmu.max.f16 v10 v2 v3 | lsu0.ldx.64.l v0 i8 i2 | lsu1.ldi.32 i14 i15 | iau.add i9 i8 i12
+    lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
+    cmu.max.f16 v11 v4 v5 | lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
+    cmu.max.f16 v12 v6 v7 | lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
+    cmu.cmz.i32 i23 | lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    bru.bra max9b_loop | peu.pc1c neq
+    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5 | iau.add i25 i21 i24
+    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
+    cmu.cpvv.f16.u8fs v17 v16 | lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
+    lsu1.ldx.64.h v7 i10 i5
+    cmu.max.f16 v15 v13 v8
+    lsu0.ldx.64.l v8 i10 i6 | lsu1.st.64.l v17 i25
+    lsu0.ldo.32 i2 i16 36 | lsu1.ldil i1 0 | iau.addi i19 i19 1
+    nop 6
+    iau.sub i0 i19 i2
+    cmu.cmz.i32 i0
+    peu.pc1c neq | bru.bra max9b_same
+    nop 6
+    lsu0.ldil i19 0 | iau.addi i31 i31 1
+max9b_same:
+    cmu.cmz.i32 i18
+    peu.pc1c neq | bru.bra max9b_piece
+    nop 6
+max9b_done:
+    lsu0.ldil i0 lo:next
+    lsu0.ldih i0 hi:next
+    bru.jmp i0
+    nop 6
