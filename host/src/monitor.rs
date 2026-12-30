@@ -19,6 +19,33 @@ pub trait Link {
     fn model(&self) -> bool {
         false
     }
+    /// What a model saw that a real chip would have done wrong with our programs.
+    fn faults(&self) -> &[String] {
+        &[]
+    }
+    /// The last request: the chip goes back to its boot ROM.
+    fn reset(&mut self) {}
+}
+
+impl Link for Box<dyn Link> {
+    fn ask(&mut self, request: &[u8]) -> R<Vec<u8>> {
+        (**self).ask(request)
+    }
+    fn ask_with(&mut self, request: &[u8], data: &[u8]) -> R<Vec<u8>> {
+        (**self).ask_with(request, data)
+    }
+    fn ask_for(&mut self, request: &[u8], n: usize) -> R<Vec<u8>> {
+        (**self).ask_for(request, n)
+    }
+    fn model(&self) -> bool {
+        (**self).model()
+    }
+    fn faults(&self) -> &[String] {
+        (**self).faults()
+    }
+    fn reset(&mut self) {
+        (**self).reset()
+    }
 }
 
 impl Link for Usb {
@@ -34,6 +61,9 @@ impl Link for Usb {
     fn ask_for(&mut self, request: &[u8], n: usize) -> R<Vec<u8>> {
         self.send(request)?;
         self.receive_long(n, Duration::from_secs(5))
+    }
+    fn reset(&mut self) {
+        let _ = self.send(b"R");
     }
 }
 

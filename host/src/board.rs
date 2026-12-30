@@ -136,4 +136,7 @@ impl Link for Board {
     fn model(&self) -> bool {
         true
     }
+    fn faults(&self) -> &[String] {
+        &self.faults
+    }
 }

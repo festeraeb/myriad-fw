@@ -8,10 +8,15 @@
 //!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
 //!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         neural networks (host/src/net.rs)
 //!   shave12 trial|fuzz STREAM PAYLOAD [..]             the chip against the model, program by program (host/src/trial.rs)
+//!
+//! For `run`, `lab`, `net`, `trial` and `fuzz` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
+//! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
+//! (host/src/leon.rs).
 
 mod board;
 mod chip;
 mod lab;
+mod leon;
 mod link;
 mod monitor;
 mod net;
@@ -53,7 +58,26 @@ fn stick_in_rom() -> R<std::path::PathBuf> {
     usb::find(ROM).pop().ok_or("no Movidius stick on this machine".into())
 }
 
-fn on_the_stick(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Usb>) -> R<()>) -> R<()> {
+/// STREAM and PAYLOAD of the command line: the stick with our firmware, or a model of both.
+fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Box<dyn Link>>) -> R<()>) -> R<()> {
+    if stream != "model" {
+        return on_the_stick(stream, payload, work);
+    }
+    println!("MODEL ONLY: no stick is used.\n");
+    let mut m: Monitor<Box<dyn Link>> = if payload == "-" {
+        Monitor { link: Box::new(board::Board::new()) }
+    } else {
+        let mut m: Monitor<Box<dyn Link>> = Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) };
+        m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
+        m
+    };
+    work(&mut m).and_then(|()| match m.link.faults() {
+        [] => Ok(()),
+        f => Err(f.join("; ")),
+    })
+}
+
+fn on_the_stick(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Box<dyn Link>>) -> R<()>) -> R<()> {
     let (stream, payload) = (read(stream)?, read(payload)?);
     let rom = stick_in_rom()?;
     println!("stick in its boot ROM: {}", rom.display());
@@ -63,7 +87,7 @@ fn on_the_stick(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Usb>
     println!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display());
     std::thread::sleep(Duration::from_millis(1500));
 
-    let mut m = Monitor { link: Usb::open(&ours)? };
+    let mut m: Monitor<Box<dyn Link>> = Monitor { link: Box::new(Usb::open(&ours)?) };
     let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
     let result = match m.link.ask(&hello) {
         Ok(back) if back == hello => m.install(&to_words(&payload)).and_then(|()| {
@@ -74,7 +98,7 @@ fn on_the_stick(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Usb>
         Err(e) => Err(e),
     };
     // whatever happened: chip reset, back to the boot ROM
-    let _ = m.link.send(b"R");
+    m.link.reset();
     drop(m);
     match usb::wait_for(ROM, Duration::from_secs(30)) {
         Ok(p) => println!("chip reset, the stick is back in its boot ROM: {}", p.display()),
@@ -102,33 +126,17 @@ fn main() -> ExitCode {
             (|| write(image, &link::link(&read(object)?, number(base)?, first)?))()
         }
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)))(),
-        ["run", stream, payload, ..] => on_the_stick(stream, payload, |m| stages::run(m, &o)),
-        ["lab", stream, payload, ..] => on_the_stick(stream, payload, |m| lab::run(m, o.power)),
-        ["trial", "model", "-", file, ref names @ ..] => {
-            trial::trial(&mut Monitor { link: board::Board::new() }, false, file, names)
-        }
+        ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
+        ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["trial", stream, payload, file, ref names @ ..] => {
             let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
-            on_the_stick(stream, payload, |m| trial::trial(m, o.power, file, &names))
-        }
-        ["fuzz", "model", "-", ref rest @ ..] => {
-            trial::Fuzz::new(rest).and_then(|f| f.run(&mut Monitor { link: board::Board::new() }, false))
+            connected(stream, payload, |m| trial::trial(m, o.power, file, &names))
         }
         ["fuzz", stream, payload, ref rest @ ..] => {
-            trial::Fuzz::new(rest).and_then(|f| on_the_stick(stream, payload, |m| f.run(m, o.power)))
-        }
-        ["net", "model", "-", ref rest @ ..] => {
-            println!("MODEL ONLY: no stick is used.\n");
-            net::Job::new(rest).and_then(|job| {
-                let mut m = Monitor { link: board::Board::new() };
-                job.run(&mut m, false).and_then(|()| match m.link.faults[..] {
-                    [] => Ok(()),
-                    _ => Err(m.link.faults.join("; ")),
-                })
-            })
+            trial::Fuzz::new(rest).and_then(|f| connected(stream, payload, |m| f.run(m, o.power)))
         }
         ["net", stream, payload, ref rest @ ..] => {
-            net::Job::new(rest).and_then(|job| on_the_stick(stream, payload, |m| job.run(m, o.power)))
+            net::Job::new(rest).and_then(|job| connected(stream, payload, |m| job.run(m, o.power)))
         }
         ["socket", path, payload, ..] => {
             println!("EMULATOR ONLY: no stick is used.\n");

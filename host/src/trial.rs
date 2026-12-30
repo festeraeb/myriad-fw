@@ -6,7 +6,7 @@
 //!   shave12 fuzz STREAM PAYLOAD [seed=N] [rounds=N] [packets=N] [loose] [plain] [wild] [without=PART] [--power-on]
 //!
 //! With `model -` instead of STREAM PAYLOAD both sides are the model. FILE: programs for the assembler, each after a line
-//! `== NAME`; `-` stands for the ones in here: packets of many units, branches, conditions, loops. NAME: only the programs
+//! `== NAME`; `-` stands for the ones in here: long transfers, packets of many units, branches, conditions, loops. NAME: only the programs
 //! with this text in their names. `loose` leaves 16 cycles after every packet (then latencies do not matter), `plain` uses
 //! no running sums, `without` leaves out instructions whose names contain the text.
 //!
@@ -270,9 +270,32 @@ fn built_in() -> String {
     t
 }
 
+/// Long transfers in both directions, of whole packets and not, checked against the short way.
+fn streams<L: Link>(m: &mut Monitor<L>) -> R<()> {
+    let mut r = Random(77);
+    for n in [512, 4, 516, 1024, 4092, 100_000, 0x2_0000] {
+        let data: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
+        let at = slice(2) + 16 * r.below(100) as u32;
+        m.stream_in(at, &data)?;
+        let short = bytes(&m.dump(at, n.min(1024) as u32 / 4)?);
+        let end = bytes(&m.dump(at + n as u32 - 4, 1)?);
+        if short != data[..short.len()] || end != data[n - 4..] {
+            return Err(format!("a stream of {n} bytes to {at:#x} does not read back"));
+        }
+        if m.stream_out(at, n)? != data {
+            return Err(format!("a stream of {n} bytes from {at:#x} is not what is there"));
+        }
+    }
+    println!("{:40} same", "streams of 4 bytes to 128 KB");
+    Ok(())
+}
+
 pub fn trial<L: Link>(m: &mut Monitor<L>, power: bool, file: &str, names: &[&str]) -> R<()> {
     let text = if file == "-" { built_in() } else { "\n".to_string() + &std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))? };
     let mut bench = Bench { m, power };
+    if file == "-" && (names.is_empty() || names.contains(&"streams")) {
+        streams(bench.m)?;
+    }
     bench.up()?;
     let (mut good, mut bad) = (0, vec![]);
     for part in text.split("\n== ").skip(1) {

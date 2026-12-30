@@ -23,3 +23,6 @@ mapfile -t OBJ < <(find "$TARGET-leon/sparcel-myriad" -name 'myriad_fw-*.o')
 [ "${#OBJ[@]}" = 1 ] || { echo "expected one LEON object, found ${#OBJ[@]}"; exit 1; }
 cp "${OBJ[0]}" "$OUT/leon.o"
 "$OUT/shave12" link "$OUT/leon.o" "$LEON" .text.entry "$OUT/leon.bin"
+# both images, run instruction by instruction in a model of the chip (host/src/leon.rs)
+"$OUT/shave12" trial model "$OUT" - > "$OUT/check.txt" || { grep -v " same$" "$OUT/check.txt"; exit 1; }
+tail -1 "$OUT/check.txt"
