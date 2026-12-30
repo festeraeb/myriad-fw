@@ -5,10 +5,11 @@
 //! programs of the 12 SHAVEs begin (12 words); the input and the output with 10 words each (address, bytes per pixel, bytes per row, 1 for bytes or 0 for 16-bit floats,
 //! channels, rows, columns, factor as a 32-bit float, address and size of its memory); number of parts, number of stops,
 //! bytes of text. Then address and size of every part, the multiply-adds of every stop (low word, high word), the bytes
-//! of the parts (each filled up to whole words), and the text: a line with the name of every stop, then lines "key value".
+//! of the parts (each filled up to whole words), the text: a line with the name of every stop, then lines "key value"; and
+//! 4 bytes CRC-32 of all that, as in zip files: a damaged program could make the stick hang.
 
 use crate::net::Shape;
-use crate::plan::{View, R, SHAVES};
+use crate::plan::{View, CMX, R, SHAVES};
 
 /// A tensor in memory, seen from outside.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,8 +87,12 @@ pub struct Image {
     pub notes: Vec<(String, String)>,
 }
 
+/// End of the chip's memory.
+const END: u32 = CMX + 0x20_0000;
+/// Most stops of one run, as in the program of the LEON.
+const STOPS: usize = 250;
 const MAGIC: u32 = u32::from_le_bytes(*b"SHVN");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Words before the lists of parts and stops.
 const HEAD: usize = 7 + SHAVES + 20 + 3;
 
@@ -104,11 +109,56 @@ impl Port {
             memory: (w[8], w[9]),
         }
     }
+    /// Does the tensor lie inside its memory, and that below `end`?
+    fn check(&self, end: u32) -> bool {
+        let (v, s) = (self.view, self.shape);
+        let small = [s.c, s.h, s.w].iter().all(|&n| (1..=1 << 16).contains(&n)) && v.pixel < 1 << 21 && v.row < 1 << 21;
+        let size = v.size() as u64;
+        let last = v.at as u64 + (s.h as u64 - 1) * v.row as u64 + (s.w as u64 - 1) * v.pixel as u64 + s.c as u64 * size;
+        small && inside(self.memory.0, self.memory.1, end) && v.at >= self.memory.0 && last <= self.memory.0 as u64 + self.memory.1 as u64
+            && s.c as u64 * size <= v.pixel as u64 && self.factor.is_normal() && self.factor > 0.0
+    }
+}
+
+/// CRC-32 (polynomial 0xEDB88320).
+fn crc(b: &[u8]) -> u32 {
+    let table: [u32; 256] = std::array::from_fn(|k| (0..8).fold(k as u32, |c, _| c >> 1 ^ 0xEDB8_8320 * (c & 1)));
+    !b.iter().fold(u32::MAX, |c, &x| c >> 8 ^ table[(c as u8 ^ x) as usize])
+}
+
+fn inside(at: u32, bytes: u32, end: u32) -> bool {
+    at >= CMX && at as u64 + bytes as u64 <= end as u64
 }
 
 impl Image {
     pub fn note(&self, key: &str) -> Option<&str> {
         self.notes.iter().find(|n| n.0 == key).map(|n| n.1.as_str())
+    }
+
+    /// The end of the memory it uses.
+    pub fn end(&self) -> u32 {
+        let ports = [&self.input, &self.output].map(|p| p.memory.0.saturating_add(p.memory.1));
+        self.parts.iter().map(|p| p.0.saturating_add(p.1.len() as u32)).chain(ports).max().unwrap_or(0)
+    }
+
+    /// Whatever is written, started or read lies in the memory below `end`. A damaged file must not get as far as the chip.
+    pub fn check(&self, end: u32) -> R<()> {
+        let whole = |at: u32, bytes: u32, step: u32| at % step == 0 && inside(at, bytes, end);
+        // instructions begin at any byte; only the stop is looked for by its 16 bytes
+        let code = |c: &u32| whole(*c, 16, 16) && [(self.start, 1), (self.next, 1), (self.stop, 16)].iter().all(|&(d, step)| d < 1 << 17 && whole(c.wrapping_add(d), 16, step));
+        let wrong = |what: &str| Err(format!("the file of the network is damaged: impossible address or size for {what}"));
+        if let Some((at, b)) = self.parts.iter().find(|p| !whole(p.0, p.1.len() as u32, 4)) {
+            return wrong(&format!("{} bytes at {at:#x}", b.len()));
+        }
+        for (good, what) in [
+            (self.input.check(end), "the picture"), (self.output.check(end), "the answer"), (self.code.iter().all(code), "the programs"),
+            (whole(self.flags, 4 * SHAVES as u32, 4), "the counters"), (whole(self.list, 16, 16), "the list"), ((1..=STOPS).contains(&self.steps.len()), "the stops"),
+        ] {
+            if !good {
+                return wrong(what);
+            }
+        }
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -126,6 +176,7 @@ impl Image {
             out.resize(out.len().next_multiple_of(4), 0);
         }
         out.extend(text.bytes());
+        out.extend(crc(&out).to_le_bytes());
         out
     }
 
@@ -135,15 +186,22 @@ impl Image {
         if word(0)? != MAGIC || word(1)? != VERSION {
             return Err("this is not a network for the chip (or one of another version)".into());
         }
+        let (b, sum) = b.split_at(b.len() - 4);
+        if crc(b).to_le_bytes() != sum {
+            return Err("the file of the network is damaged: its checksum is wrong".into());
+        }
         let head: Vec<u32> = (0..HEAD).map(word).collect::<R<_>>()?;
         let ports = 7 + SHAVES;
         let [parts, stops, text] = std::array::from_fn(|k| head[ports + 20 + k] as usize);
+        if parts > b.len() / 8 || stops > STOPS || text > b.len() {
+            return Err(short());
+        }
         let mut at = 4 * (HEAD + 2 * parts + 2 * stops);
         let mut list = vec![];
         for k in 0..parts {
             let (to, n) = (word(HEAD + 2 * k)?, word(HEAD + 2 * k + 1)? as usize);
             list.push((to, b.get(at..at + n).ok_or_else(short)?.to_vec()));
-            at += n.next_multiple_of(4);
+            at = (at + n).next_multiple_of(4);
         }
         let text = std::str::from_utf8(b.get(at..at + text).ok_or_else(short)?).map_err(|e| e.to_string())?;
         let mut lines = text.lines();
@@ -151,7 +209,7 @@ impl Image {
             let w = HEAD + 2 * parts + 2 * k;
             Ok(Stop { name: lines.next().ok_or_else(short)?.into(), work: word(w)? as u64 | (word(w + 1)? as u64) << 32, tensor: None })
         }).collect::<R<_>>()?;
-        Ok(Image {
+        let image = Image {
             parts: list,
             input: Port::from_words(&head[ports..ports + 10]),
             output: Port::from_words(&head[ports + 10..ports + 20]),
@@ -163,6 +221,74 @@ impl Image {
             list: head[6],
             steps,
             notes: lines.filter_map(|l| l.split_once(' ')).map(|(k, v)| (k.into(), v.into())).collect(),
-        })
+        };
+        image.check(END)?;
+        Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small() -> Image {
+        let port = |at: u32, bytes: bool| Port {
+            view: View { at, pixel: 16, row: 64, bytes },
+            shape: Shape { c: 8, h: 2, w: 4 },
+            factor: 1.0,
+            memory: (at, 128),
+        };
+        Image {
+            parts: vec![(CMX, vec![1, 2, 3, 4, 5]), (CMX + 0x100, vec![7; 32])],
+            input: port(CMX + 0x200, true),
+            output: port(CMX + 0x300, false),
+            code: std::array::from_fn(|n| CMX + 0x2_0000 * n as u32),
+            start: 0,
+            next: 16,
+            stop: 32,
+            flags: CMX + 0x400,
+            list: CMX + 0x500,
+            steps: vec![Stop { name: "all of it".into(), work: 5 << 33, tensor: None }],
+            notes: vec![("class".into(), "a cat, or \"two\"".into())],
+        }
+    }
+
+    #[test]
+    fn a_file_and_back() {
+        let i = small();
+        assert_eq!(crc(b"123456789"), 0xCBF4_3926);
+        let mut b = i.to_bytes();
+        assert_eq!(Image::from_bytes(&b).unwrap(), i);
+        // one bit anywhere: refused
+        for k in 0..8 * b.len() {
+            b[k / 8] ^= 1 << (k % 8);
+            assert!(Image::from_bytes(&b).is_err(), "bit {k}");
+            b[k / 8] ^= 1 << (k % 8);
+        }
+        assert_eq!(i.end(), CMX + 0x380);
+        // cut off anywhere: refused
+        for n in 0..b.len() {
+            assert!(Image::from_bytes(&b[..n]).is_err(), "{n} of {} bytes", b.len());
+        }
+        // any word of the head replaced, and the checksum made right: refused, or all addresses are still good
+        let end = b.len() - 4;
+        let words = HEAD + 2 * 2;
+        for k in 0..words {
+            let old: [u8; 4] = b[4 * k..4 * k + 4].try_into().unwrap();
+            for new in [0, 1, 4, 0x7F, 0xFFFF, 0x7000_0000, 0x701F_FFFC, 0x7020_0000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF0, u32::MAX] {
+                b[4 * k..4 * k + 4].copy_from_slice(&new.to_le_bytes());
+                let sum = crc(&b[..end]).to_le_bytes();
+                b[end..].copy_from_slice(&sum);
+                if let Ok(i) = Image::from_bytes(&b) {
+                    i.check(END).unwrap();
+                    assert!(i.end() <= END);
+                    // what the host does with the two tensors
+                    i.input.picture(&vec![0; i.input.shape.count()]).ok();
+                    i.output.values(&vec![0; i.output.span()]);
+                }
+            }
+            b[4 * k..4 * k + 4].copy_from_slice(&old);
+        }
+        assert!(i.check(CMX + 0x37F).is_err(), "the output does not fit below this end");
     }
 }

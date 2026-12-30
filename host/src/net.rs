@@ -45,6 +45,11 @@ impl<L: Link> Chip for Monitor<L> {
 
 /// All SHAVEs up and the network in the chip's memory, compared after writing. The milliseconds for writing it.
 pub fn start<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<f64> {
+    if image.end() > LEON {
+        let other = if LEON > SLICES_END { "it was compiled for more memory than there is" } else { "take the firmware and the program made by `tools/build.sh top`" };
+        return Err(format!("this network needs the memory up to {:#x}, and this firmware begins at {LEON:#x}: {other}", image.end()));
+    }
+    image.check(LEON)?;
     for n in 0..SHAVES {
         match m.bring_up(n, power)? {
             OK => {}
