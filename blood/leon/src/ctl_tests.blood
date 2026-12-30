@@ -1,0 +1,644 @@
+/// Tests of src/ctl.blood on a model of the chip: `blood test`, or tools/test.sh for both places in memory.
+///
+/// The model behaves as we believe the chip does (docs/USB_BRINGUP_SPEC.md of myriad-fw, section 16; it is host/src/chip.rs
+/// once more). A pass says that the program does what we intend, not that the chip agrees. Addresses and values are
+/// written out here, so that a wrong constant in src/ctl.blood shows.
+namespace leon.ctl
+
+/// Parameters, results, and the end of the free memory.
+priv const P: u32 = if TOP { 0x701F_9000 } else { 0x701E_8000 }
+priv const R: u32 = if TOP { 0x701F_9400 } else { 0x701E_8800 }
+priv const END: u32 = if TOP { 0x701F_4000 } else { 0x7018_0000 }
+
+/// What can be wrong with the chip.
+@derive(Copy)
+priv enum Defect {
+    None
+    /// The island of this SHAVE never reports "on".
+    DeadIsland(u32)
+    /// The instruction caches stay busy.
+    BusyCache
+    /// The registers of the SHAVEs lose their lowest bit.
+    LostBit
+    /// The programs of these SHAVEs (one bit each) never end.
+    Stuck(u32)
+}
+
+priv struct Model {
+    /// Registers and CMX words by address. What was never written reads as 0.
+    words: Map<u32, u32>
+    /// For each SHAVE the bus reads left until its program ends. 0: it does not run.
+    left: Vec<u32>
+    /// Every write to a register in order, and every wait as (0, microseconds).
+    log: Vec<(u32, u32)> = []
+    reads: u32 = 0
+    defect: Defect
+}
+
+priv fn Model.get(m: Model, at: u32) -> u32 { m.words.lookup(at) ?? 0 }
+
+priv fn Model.powered(m: Model) -> u32 {
+    let dead: u32 = if m.defect is .DeadIsland(n) { 8 << n } else { 0 }
+    m.get(0x20EF_0024) & m.get(0x20EF_0028) & ~dead
+}
+
+/// The register block of SHAVE `n` answers.
+priv fn Model.alive(m: Model, n: u32) -> bool {
+    let isl: u32 = 8 << n
+    let bit: u32 = 1 << n
+    m.powered() & isl != 0
+        && m.get(0x20EF_0020) & isl == 0
+        && m.get(0x20FC_0048) & bit != 0
+        && m.get(0x20FC_0050) & bit != 0
+        && m.get(0x10F0_0000) & 0x8000 != 0
+        && m.get(0x10F0_0010) & 0x8000 != 0
+}
+
+priv fn owner(at: u32) -> Option<u32> {
+    if at >= 0x20F0_0000 && at < 0x20FC_0000 { .Some((at - 0x20F0_0000) >> 16) } else { .None }
+}
+
+priv fn Model.read(mut m: Model, at: u32) -> u32 {
+    m.reads += 1
+    for n in 0..12u32 {
+        if m.left[n.to_u64()] > 0 {
+            m.left[n.to_u64()] -= 1
+            if m.left[n.to_u64()] == 0 { m.finish(n) }
+        }
+    }
+    if owner(at) is .Some(n) {
+        if !m.alive(n) { return 0 }
+        if m.defect is .BusyCache && at & 0xFFFF == 0x6010 { return 1 }
+        if m.defect is .LostBit && at & 0xFFFF >= 0x1180 && at & 0xFFFF < 0x1200 { return m.get(at) & ~1 }
+    }
+    if at == 0x20EF_002C { return 0xFF60_0000 | m.powered() }
+    // the running counter of this chip counts bus reads, and starts anew soon after the start
+    if at == 0x10F2_00E8 { return m.reads.wrapping_sub(200) }
+    m.get(at)
+}
+
+priv fn Model.write(mut m: Model, at: u32, v: u32) {
+    if at < 0x7000_0000 { m.log.push((at, v)) }
+    // registers that set or clear bits of another one
+    for (set, clear, state) in [(0x10F0_0008u32, 0x10F0_0028u32, 0x10F0_0000u32), (0x20FC_0054u32, 0x20FC_0058u32, 0x20FC_0048u32)] {
+        let old = m.get(state)
+        if at == set { m.words.insert(state, old | v); return }
+        if at == clear { m.words.insert(state, old & ~v); return }
+    }
+    if owner(at) is .Some(n) {
+        if !m.alive(n) { return }
+        // the two words at the entry are the program of this model: how many bus reads it runs, and where it stops
+        if at & 0xFFFF == 0x1000 {
+            let stuck = m.defect is .Stuck(which) && which >> n & 1 != 0
+            m.left[n.to_u64()] = if v == 0x800 && !stuck { m.get(m.get(0x20F0_1024 + 0x1_0000 * n)) } else { 0 }
+        }
+    }
+    m.words.insert(at, v)
+}
+
+/// The end of a program. Where it stops is 0: it does what stage d of the bring-up does with the order i18 points to
+/// (number, addend, place, mark), and stops where i30 says.
+priv fn Model.finish(mut m: Model, n: u32) {
+    let s: u32 = 0x20F0_0000 + 0x1_0000 * n
+    let end = m.get(m.get(s + 0x1024) + 4)
+    if end == 0 {
+        let order = m.get(s + 0x11C8)
+        let out = m.get(order + 8)
+        m.words.insert(out, m.get(order))
+        m.words.insert(out + 4, m.get(order).wrapping_add(m.get(order + 4)))
+        m.words.insert(out + 8, m.get(order + 12))
+        end = m.get(s + 0x11F8)
+    }
+    m.words.insert(s + 0x1024, end)
+    m.words.insert(s + 0x100C, 0x3_F000)
+}
+
+/// The hands of the test: what they do is no bus access.
+priv service Hands {
+    fn set(at: u32, v: u32)
+    fn get(at: u32) -> u32
+    fn log() -> Vec<(u32, u32)>
+    fn reads() -> u32
+}
+
+/// `islands_on`: as another kit reports after its boot ROM. false: as our stick does.
+priv layer Sim(islands_on: bool, defect: Defect): Bus, Hands {
+    let state: std.sync.Shared<std.sync.Mutex<Model>> = new_chip(islands_on, defect)
+
+    fn rd(at: u32) -> u32 { state.with_mutex { mut m => m.read(at) } }
+    fn wr(at: u32, v: u32) { state.with_mutex { mut m => m.write(at, v) } }
+    fn delay_us(us: u32) { state.with_mutex { mut m => m.log.push((0, us)) } }
+
+    fn set(at: u32, v: u32) { state.with_mutex { mut m => m.words.insert(at, v) } }
+    fn get(at: u32) -> u32 { state.with_mutex { mut m => m.get(at) } }
+    fn log() -> Vec<(u32, u32)> { state.with_mutex { mut m => m.log.clone() } }
+    fn reads() -> u32 { state.with_mutex { mut m => m.reads } }
+}
+
+priv fn new_chip(islands_on: bool, defect: Defect) -> std.sync.Shared<std.sync.Mutex<Model>> {
+    let m = Model { words: Map.new(), left: Vec.filled(12, 0u32), defect }
+    m.words.insert(0x10F0_0000, 0xE045_0BFF)
+    m.words.insert(0x20FC_0050, 0x1_0000)
+    m.words.insert(0x20EF_0020, if islands_on { 0 } else { 0x7FF8 })
+    m.words.insert(0x20EF_0024, if islands_on { 0xF_FFFF } else { 0xF_8007 })
+    m.words.insert(0x20EF_0028, if islands_on { 0xF_FFFF } else { 0xF_8007 })
+    std.sync.Shared.new_mutex(move m)
+}
+
+priv fn put(at: u32, words: [u32]) needs { Hands } {
+    for i in 0..words.len() { Hands.set(at + 4 * i.to_u32(), words[i]) }
+}
+
+priv fn got(at: u32, count: u32) -> Vec<u32> needs { Hands } { [Hands.get(at + 4 * i) for i in 0..count] }
+
+/// Bring up the first `count` SHAVEs.
+priv fn up(count: u32) needs { Bus } {
+    for n in 0..count { assert dispatch(1, n) == 0x600D }
+}
+
+/// Job `k` on SHAVE `n`: takes `reads` bus reads, then leaves n, n + 1000 + k and the mark.
+priv fn put_job(k: u32, n: u32, reads: u32) needs { Hands } {
+    let home: u32 = 0x7000_0000 + 0x2_0000 * n
+    let order = home + 0x7000 + 0x40 * k
+    let out = home + 0x7800 + 0x40 * k
+    put(home + 0x1000, [reads, 0])
+    put(order, [n, 1000 + k, out, 0xD07E_0000 + k])
+    put(P + 12 + 28 * k, [n, home + 0x1000, home + 0xF000, out + 8, 0xD07E_0000 + k, order, 1])
+}
+
+test "hello, and an operation that does not exist" {
+    provide { Sim(false, .None) } {
+        assert dispatch(0, 0) == 0x5348_5631
+        assert dispatch(11, 0) == 0xE001
+        assert Hands.reads() == 0
+        assert Hands.log() == []
+    }
+}
+
+test "whole words in the slices of the 12 SHAVEs" {
+    assert in_slices(0x7000_0000, 0x6_0000) && !in_slices(0x7000_0000, 0x6_0001)
+    assert in_slices(0x7017_FFFC, 1) && !in_slices(0x7017_FFFC, 2)
+    assert !in_slices(0x7018_0000, 0)
+    assert !in_slices(0x6FFF_FFFC, 1)
+    assert !in_slices(0x7000_0002, 1)
+    assert !in_slices(0x7000_0000, 0xFFFF_FFFF)
+}
+
+test "whole words in the memory that is not the LEON's" {
+    assert is_free(0x7000_0000, (END - 0x7000_0000) / 4) && !is_free(0x7000_0000, (END - 0x7000_0000) / 4 + 1)
+    assert is_free(END - 4, 1) && !is_free(END - 4, 2)
+    assert !is_free(END, 0)
+    assert !is_free(0x6FFF_FFFC, 1)
+    assert !is_free(0x7000_0002, 1)
+    assert !is_free(0x7000_0000, 0xFFFF_FFFF)
+}
+
+test "SHAVE 0 with its island off: these writes, in this order" {
+    provide { Sim(false, .None) } {
+        Hands.set(P, 0x504F_5752)
+        assert dispatch(1, 0) == 0x600D
+        let want: Vec<(u32, u32)> = [
+            (0x20FC_0058, 1), (0, 20),
+            (0x10F0_0028, 0x8000), (0, 20),
+            (0x20EF_0028, 0xF_800F), (0, 130),
+            (0x20EF_0024, 0xF_800F),
+            (0x10F0_0008, 0x8000), (0, 20),
+            (0x10F0_0010, 0x8000), (0, 20),
+            (0x20FC_0054, 0xFFFF_F000), (0, 20),
+            (0x20FC_0050, 0x1_0000), (0, 20),
+            (0x20FC_0050, 0xFFFF_FFFF), (0, 20),
+            (0x20FC_0054, 0xFFFF_F001), (0, 20),
+            (0x20EF_0020, 0x7FF0), (0, 20),
+            (0x20F0_1000, 0x804),
+            (0x20F0_0000, 0xFFFF_FFEA), (0x20F0_1058, 0x2AA), (0x20F0_0000, 0xFFFF_FFD7), (0, 20),
+            (0x20F0_0024, 0), (0x20F0_7000, 0), (0x20F0_0020, 0), (0x20F0_6000, 0x20), (0, 20),
+            (0x20F0_1000, 0x804),
+            (0x20F0_11C8, 0x1234_ABCD), (0x20F0_11C8, 0x55AA_00FF),
+        ]
+        assert Hands.log() == want
+        // the reset of the whole block is released once, not again for the next SHAVE
+        let before = Hands.log().len()
+        assert dispatch(1, 1) == 0x600D
+        for (at, _) in Hands.log().slice(before, Hands.log().len()) { assert at != 0x10F0_0010 }
+    }
+}
+
+test "the key is needed for an island that is off, and only then" {
+    provide { Sim(false, .None) } {
+        for n in 0..12u32 { assert dispatch(1, n) == 0xE003 }
+        assert Hands.log() == []
+    }
+    provide { Sim(true, .None) } {
+        up(12)
+        for (at, _) in Hands.log() { assert at >> 16 != 0x20EF }
+    }
+    // on, but still cut off from the rest of the chip: that is a write to the power controller too
+    provide { Sim(true, .None) } {
+        Hands.set(0x20EF_0020, 0x10)
+        assert dispatch(1, 1) == 0xE003 && Hands.log() == []
+        assert dispatch(1, 0) == 0x600D
+        Hands.set(P, 0x504F_5752)
+        assert dispatch(1, 1) == 0x600D && Hands.get(0x20EF_0020) == 0
+    }
+}
+
+test "a chip with a defect is noticed" {
+    for (defect, want) in [(Defect.DeadIsland(3), 0xE004u32), (Defect.BusyCache, 0xE005u32), (Defect.LostBit, 0xE006u32)] {
+        provide { Sim(false, defect) } {
+            Hands.set(P, 0x504F_5752)
+            assert dispatch(1, 3) == want
+            // it looks 20001 times before it gives up
+            assert want == 0xE006 || (Hands.reads() > 20_000 && Hands.reads() < 20_020)
+        }
+    }
+}
+
+test "there is no SHAVE 12" {
+    provide { Sim(true, .None) } {
+        put(P, [0x1180, 1])
+        for op in [1u32, 5, 6, 8, 9] { assert dispatch(op, 12) == 0xE002 }
+        assert Hands.log() == []
+    }
+}
+
+/// 270369, 67634689, .. are the published first numbers of xorshift32 (13, 17, 5) from 1.
+test "make, copy and fill words" {
+    provide { Sim(true, .None) } {
+        put(P, [0x7000_0100, 4, 1])
+        assert dispatch(4, 0) == 0x600D
+        assert got(0x7000_0100, 5) == [270_369, 67_634_689, 2_647_435_461, 307_599_695, 0]
+        assert next_random(0) == 0
+        put(P, [END - 16, 0x7000_0100, 4])
+        assert dispatch(2, 0) == 0x600D
+        assert got(END - 16, 4) == got(0x7000_0100, 4)
+        put(P, [0x7000_0100, 3, 0xEEEE_EEEE])
+        assert dispatch(3, 0) == 0x600D
+        assert got(0x7000_0100, 4) == [0xEEEE_EEEE, 0xEEEE_EEEE, 0xEEEE_EEEE, 307_599_695]
+        assert Hands.log() == []
+    }
+}
+
+test "no word outside the free memory is written" {
+    provide { Sim(true, .None) } {
+        for op in [2u32, 3, 4] {
+            for to in [0x6FFF_FFFCu32, 0x7000_0002, END - 4, END, P, 0x20F0_1000, 0xFFFF_FFFC] {
+                put(P, if op == 2 { [to, 0x7000_0000, 2] } else { [to, 2, 5] })
+                assert dispatch(op, 0) == 0xE002
+            }
+        }
+        // the source may be anywhere, but not between two words
+        put(P, [0x7000_0000, 0x7000_0102, 1])
+        assert dispatch(2, 0) == 0xE002
+        assert Hands.log() == []
+    }
+}
+
+test "registers of a SHAVE, all 32 and a block" {
+    provide { Sim(true, .None) } {
+        up(3)
+        put(P, [k * 7 + 1 for k in 0..32u32])
+        let before = Hands.log().len()
+        assert dispatch(5, 2) == 0x600D
+        assert Hands.log()[before] == (0x20F2_1000, 0x804)
+        assert got(0x20F2_1180, 32) == [k * 7 + 1 for k in 0..32u32]
+        assert dispatch(6, 2) == 0x600D
+        assert got(R, 33) == [if k < 32 { k * 7 + 1 } else { 0 } for k in 0..33u32]
+        // one halt and 32 registers; the reading writes to no register and does not halt
+        assert Hands.log().len() == before + 33
+
+        put(P, [0x1400, 3, 11, 22, 33])
+        assert dispatch(9, 1) == 0x600D
+        assert got(0x20F1_1400, 4) == [11, 22, 33, 0]
+        put(P, [0x1404, 2])
+        assert dispatch(8, 1) == 0x600D
+        assert got(R, 3) == [22, 33, 15]
+        Hands.set(0x20F1_1FFC, 99)
+        put(P, [0x1E00, 128])
+        assert dispatch(8, 1) == 0x600D && got(R + 4 * 127, 2) == [99, 0]
+        for (off, words) in [(0xFFCu32, 1u32), (0x2000, 1), (0x1402, 1), (0x1400, 129), (0xFFFF_FFFC, 1)] {
+            put(P, [off, words])
+            assert dispatch(8, 1) == 0xE002 && dispatch(9, 1) == 0xE002
+        }
+    }
+}
+
+test "12 SHAVEs together" {
+    provide { Sim(true, .None) } {
+        up(12)
+        put(P, [12, 1000, 0])
+        for n in 0..12u32 { put_job(n, n, 60 + 5 * n) }
+        assert dispatch(7, 3) == 0x600D
+        assert Hands.get(R + 4) == 12
+        for n in 0..12u32 {
+            let home: u32 = 0x7000_0000 + 0x2_0000 * n
+            assert got(home + 0x7800 + 0x40 * n, 3) == [n, 1000 + 2 * n, 0xD07E_0000 + n]
+            assert got(R + 8 + 12 * n, 3) == [0x3_F000, home + 0xF000, home + 0x7000 + 0x40 * n]
+            assert Hands.get(0x20F0_1000 + 0x1_0000 * n) == 0x804
+        }
+    }
+}
+
+test "two jobs together: all are made ready before the first one starts" {
+    provide { Sim(true, .None) } {
+        up(2)
+        put(P, [2, 1000, 0])
+        put_job(0, 1, 60)
+        put_job(1, 0, 60)
+        let before = Hands.log().len()
+        assert dispatch(7, 1) == 0x600D
+        let want: Vec<(u32, u32)> = [
+            (0x20F1_1000, 0x804), (0x20F1_6000, 0x20),
+            (0x20F1_11CC, 0x7003_FFF0), (0x20F1_11F8, 0x7002_F000), (0x20F1_11C8, 0x7002_7000),
+            (0x20F1_1010, 0xFFFF_FFFF), (0x20F1_1024, 0x7002_1000),
+            (0x20F0_1000, 0x804), (0x20F0_6000, 0x20),
+            (0x20F0_11CC, 0x7001_FFF0), (0x20F0_11F8, 0x7000_F000), (0x20F0_11C8, 0x7000_7040),
+            (0x20F0_1010, 0xFFFF_FFFF), (0x20F0_1024, 0x7000_1000),
+            (0x20F1_1000, 0x800), (0x20F0_1000, 0x800),
+            (0x20F1_1000, 0x804), (0x20F0_1000, 0x804),
+        ]
+        assert Hands.log().slice(before, Hands.log().len()) == want
+    }
+}
+
+/// SHAVE 1 runs for 60 bus reads: one for the start of SHAVE 0, 7 for job 0, and 52 looks at its mark, 51 of them too early.
+/// SHAVE 0 runs for 90: 7, 52 and 2 for job 0, 7 for job 1, and 22 looks at its mark, 21 of them too early.
+test "jobs together: one wait limit for all of them" {
+    provide { Sim(true, .None) } {
+        up(2)
+        put_job(0, 1, 60)
+        put_job(1, 0, 90)
+        put(P, [2, 51 + 21, 0])
+        assert dispatch(7, 1) == 0x600D
+        assert got(R, 2) == [51 + 21, 2]
+        put(P, [2, 51 + 20, 0])
+        assert dispatch(7, 1) == 0xE007
+        assert got(R, 2) == [51 + 20, 1]
+    }
+}
+
+test "24 jobs, but not 25" {
+    provide { Sim(true, .None) } {
+        up(12)
+        // all of them are good jobs, so only their number can be wrong
+        for k in 0..25u32 { put_job(k, k % 12, 40) }
+        put(P, [25, 1000, 1])
+        let before = Hands.log().len()
+        assert dispatch(7, 1) == 0xE002 && Hands.log().len() == before
+        Hands.set(P, 24)
+        assert dispatch(7, 1) == 0x600D
+        assert got(R, 2) == [24 * 39, 24]
+        assert got(R + 8 + 12 * 23, 4) == [0x3_F000, 0x7016_0000 + 0xF000, 0x7016_0000 + 0x7000 + 0x40 * 23, 0]
+    }
+}
+
+/// A program that ends with the 40th bus read is seen after 39 turns of the wait. If the stop of the run before counted,
+/// or an old mark, it would be fewer.
+test "one SHAVE, three jobs one after the other, two rounds" {
+    provide { Sim(true, .None) } {
+        up(1)
+        put(P, [3, 39, 1])
+        for k in 0..3u32 { put_job(k, 0, 40) }
+        assert dispatch(7, 2) == 0x600D
+        assert got(R, 2) == [6 * 39, 3]
+        for k in 0..3u32 { assert got(0x7000_7800 + 0x40 * k, 3) == [0, 1000 + k, 0xD07E_0000 + k] }
+    }
+}
+
+test "a job that does not end in time" {
+    provide { Sim(true, .None) } {
+        up(1)
+        for k in 0..3u32 { put_job(k, 0, 40) }
+        // one turn less than the test above needs: job 0 is given up
+        put(P, [3, 38, 1])
+        assert dispatch(7, 2) == 0xE007
+        assert got(R, 2) == [38, 0]
+        // one that never ends: no halt reason, the program counter still at the entry, no mark; halted by us
+        Hands.set(0x20F0_100C, 0)
+        for k in 0..3u32 { put_job(k, 0, 0) }
+        Hands.set(0x7000_7808, 0xD07E_0000)
+        assert dispatch(7, 2) == 0xE007
+        assert got(R, 5) == [38, 0, 0, 0x7000_1000, 0x7000_7000]
+        assert Hands.get(0x7000_7808) == 0
+        assert Hands.get(0x20F0_1000) == 0x804
+    }
+}
+
+/// The mark, the program counter at the stub, and the halt reason: all three. The counter may be a few bytes further, and
+/// the halt reason may have other bits set.
+test "when a SHAVE counts as stopped" {
+    provide { Sim(true, .None) } {
+        up(1)
+        let j = Job { s: 0x20F0_0000, stub: 0x7000_F000, mark: 0x7000_7808, want: 7, ..NO_JOB }
+        for (at, right, wrong) in [
+            (0x7000_7808u32, 7u32, 6u32), (0x20F0_1024, 0x7000_F00C, 0x7000_F010), (0x20F0_100C, 0x7_F001, 0x3_E000),
+        ] {
+            put(0x7000_7808, [7])
+            put(0x20F0_1024, [0x7000_F000])
+            put(0x20F0_100C, [0x3_F000])
+            assert stopped(j)
+            Hands.set(at, wrong)
+            assert !stopped(j)
+            Hands.set(at, right)
+            assert stopped(j)
+        }
+    }
+}
+
+/// As stage b of the bring-up runs its first program: nothing but the wait for the stop. Of the 40 bus reads 7 are the
+/// job, which is read again after the start. The program starts between two words: SHAVE code may.
+test "a job without a mark and without registers" {
+    provide { Sim(true, .None) } {
+        up(1)
+        put(0x7000_1003, [40, 0x7000_1100])
+        put(P, [1, 1000, 0, 0, 0x7000_1003, 0x7000_1100, 0, 0, 0, 0])
+        let before = Hands.log().len()
+        assert dispatch(7, 1) == 0x600D
+        assert got(R, 4) == [40 - 7 - 1, 1, 0x3_F000, 0x7000_1100]
+        let want: Vec<(u32, u32)> = [
+            (0x20F0_1000, 0x804), (0x20F0_6000, 0x20), (0x20F0_1010, 0xFFFF_FFFF), (0x20F0_1024, 0x7000_1003),
+            (0x20F0_1000, 0x800), (0x20F0_1000, 0x804),
+        ]
+        assert Hands.log().slice(before, Hands.log().len()) == want
+    }
+}
+
+test "a wrong job is refused before anything is written" {
+    provide { Sim(true, .None) } {
+        for (word, bad) in [
+            (0u32, 12u32), (1, 0x7018_0000), (1, 0x10F0_0000), (2, 0x7000_F002), (2, 0x7017_FFF4), (3, 0x701E_8000), (3, 0x7000_0001),
+        ] {
+            put(P, [2, 1000, 0])
+            put_job(0, 0, 40)
+            put_job(1, 1, 40)
+            Hands.set(P + 40 + 4 * word, bad)
+            assert dispatch(7, 1) == 0xE002
+        }
+        put_job(1, 1, 40)
+        for (count, rounds) in [(0u32, 1u32), (25, 1), (2, 0), (0xFFFF_FFFF, 1)] {
+            Hands.set(P, count)
+            assert dispatch(7, rounds) == 0xE002
+        }
+        assert Hands.log() == []
+    }
+}
+
+/// Where the programs of SHAVE `n` are in the network below; each SHAVE has its own.
+priv fn home(n: u32) -> u32 { 0x7000_1000 + 0x2_0000 * n }
+
+/// Parameters of a network run: a driver that takes `first` bus reads to its first stop and `then` to every other one. The
+/// words of the 12 counters hold something before. The program counter of a stopped SHAVE is somewhere in the 16 bytes of
+/// `stop`, here at another byte for each SHAVE.
+priv fn put_net(first: u32, then: u32, limit: u32, timer: u32) needs { Hands } {
+    for n in 0..12u32 {
+        put(home(n) + 0x40, [first, home(n) + 0x200 + n])
+        put(home(n) + 0x100, [then, home(n) + 0x200 + n])
+        Hands.set(P + 28 + 4 * n, home(n))
+    }
+    put(0x7000_2000, [n + 5 for n in 0..12u32])
+    put(P, [0x7000_3000, 0x40, 0x100, 0x200, 0x7000_2000, limit, timer])
+}
+
+test "a network: these writes, in this order" {
+    provide { Sim(true, .None) } {
+        up(12)
+        put_net(50, 40, 1000, 0)
+        let before = Hands.log().len()
+        assert dispatch(10, 2) == 0x600D
+        let want: Vec<(u32, u32)> = []
+        for n in 0..12u32 {
+            let s: u32 = 0x20F0_0000 + 0x1_0000 * n
+            want.push((s + 0x1000, 0x804))
+            want.push((s + 0x6000, 0x20))
+            want.push((s + 0x11C4, 8 * n))
+            want.push((s + 0x11C8, 0x7000_3000))
+            want.push((s + 0x11F8, home(n) + 0x200))
+        }
+        for label in [0x40u32, 0x100] {
+            for n in 0..12u32 {
+                want.push((0x20F0_1000 + 0x1_0000 * n, 0x804))
+                want.push((0x20F0_1010 + 0x1_0000 * n, 0xFFFF_FFFF))
+                want.push((0x20F0_1024 + 0x1_0000 * n, home(n) + label))
+            }
+            for n in 0..12u32 { want.push((0x20F0_1000 + 0x1_0000 * n, 0x800)) }
+        }
+        assert Hands.log().slice(before, Hands.log().len()) == want
+        assert got(0x7000_2000, 12) == Vec.filled(12, 0u32)
+    }
+}
+
+/// A driver that stops with the 50th bus read after the start: one read goes to the address of its programs, and 48 turns
+/// of the wait still see it run. A counter that counts bus reads: 12 of those addresses for the start, the 50, the halt
+/// reason, 3 for each of the other 11 SHAVEs, and the read of the counter.
+test "the count at every stop: turns of the wait, or a running counter" {
+    provide { Sim(true, .None) } {
+        up(12)
+        put_net(50, 40, 1000, 0)
+        // left from another run
+        put(R, [77, 77, 77])
+        assert dispatch(10, 3) == 0x600D
+        assert got(R, 6) == [3, 0, 48, 48 + 38, 48 + 2 * 38, 0]
+        put_net(50, 40, 1000, 0x10F2_00E8)
+        assert dispatch(10, 3) == 0x600D
+        assert got(R, 6) == [3, 0, 97, 97 + 87, 97 + 2 * 87, 0]
+    }
+}
+
+test "a network goes on behind its last stop" {
+    provide { Sim(true, .None) } {
+        up(12)
+        put_net(50, 40, 1000, 0)
+        assert dispatch(10, 1) == 0x600D && Hands.get(R + 8) == 48
+        put_net(50, 40, 1000, 0)
+        Hands.set(P, 0)
+        let before = Hands.log().len()
+        assert dispatch(10, 2) == 0x600D
+        assert got(R, 4) == [2, 0, 38, 2 * 38]
+        // the counters and registers of the driver stay as they are: only halt, and the start at `next`
+        assert got(0x7000_2000, 12) == [n + 5 for n in 0..12u32]
+        let log = Hands.log()
+        assert log.len() == before + 12 + 2 * 48
+        for n in 0..12u32 {
+            assert log[before + n.to_u64()] == (0x20F0_1000 + 0x1_0000 * n, 0x804)
+            assert log[before + 14 + 3 * n.to_u64()] == (0x20F0_1024 + 0x1_0000 * n, home(n) + 0x100)
+        }
+    }
+}
+
+test "SHAVEs that do not stop are named and halted" {
+    provide { Sim(true, .Stuck(0x880)) } {
+        up(12)
+        // 48 turns for SHAVE 0, the rest of the limit for SHAVE 7
+        put_net(50, 40, 60, 0)
+        assert dispatch(10, 3) == 0xE007
+        assert got(R, 2) == [0, 0x880]
+        for n in 0..12u32 { assert Hands.get(0x20F0_1000 + 0x1_0000 * n) == 0x804 }
+    }
+    provide { Sim(true, .None) } {
+        up(12)
+        // one turn less than SHAVE 0 needs; then as many as it needs, and a driver that never comes to its second stop
+        put_net(50, 40, 47, 0)
+        assert dispatch(10, 1) == 0xE007
+        put_net(50, 0, 48, 0)
+        put(R, [77, 77, 77, 77])
+        assert dispatch(10, 3) == 0xE007
+        assert got(R, 4) == [1, 0xFFF, 48, 77]
+    }
+}
+
+test "a wrong network is refused before anything is written" {
+    provide { Sim(true, .None) } {
+        put_net(50, 40, 1000, 0)
+        for stops in [0u32, 251, 0xFFFF_FFFF] { assert dispatch(10, stops) == 0xE002 }
+        // the list, the labels (0x1_F000 is too far for SHAVE 11 alone, the largest one goes around), the counters, the programs
+        for (word, bad) in [
+            (0u32, 0x7000_3002u32), (0, END - 12), (0, END), (0, 0x20F0_1000),
+            (1, 0x1_F000), (1, 0x9000_0000), (2, 0x1_F000), (2, 0xFFFF_EFFC),
+            (3, 0x1_F000), (3, 0x204), (3, 0x201), (3, 0x9000_0000),
+            (4, 0x7000_2002), (4, END - 44), (4, 0),
+            (7, 0x7000_1008), (7, 0x7000_1001), (12, 0), (18, 0x7018_0000), (18, 0x7017_FFC0),
+        ] {
+            put_net(50, 40, 1000, 0)
+            Hands.set(P + 4 * word, bad)
+            assert dispatch(10, 1) == 0xE002
+        }
+        assert Hands.log() == []
+        // the last places that are good, and the most stops
+        up(12)
+        put_net(3, 3, 1000, 0)
+        Hands.set(P, END - 16)
+        Hands.set(P + 16, END - 48)
+        assert dispatch(10, 250) == 0x600D
+        assert got(R, 2) == [250, 0] && got(R + 4 * 251, 2) == [250, 0]
+    }
+}
+
+/// On the chip a failed check of Blood resets the stick. So whatever numbers the host sends, there must be an answer.
+test "any request gets an answer" (seed: u64, mut t: std.Tape) {
+    let odd: Vec<u32> = [
+        0, 1, 2, 3, 4, 11, 12, 15, 16, 24, 25, 128, 129, 0xFFC, 0x1000, 0x1180, 0x1FFC, 0x2000, 0x6FFF_FFFC, 0x7000_0000,
+        0x7000_0002, 0x7000_1000, 0x7017_FFF0, 0x7017_FFFC, 0x7018_0000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFC, 0xFFFF_FFFF,
+    ]
+    provide { Sim(true, .None) } {
+        up(12)
+        for _ in 0..20 {
+            for k in 0..45u32 { Hands.set(P + 4 * k, odd[t.pick(odd.len())]) }
+            let op = t.pick(12).to_u32()
+            // runs take rounds or stops times the wait limit, so both stay small here; a good job or network now and then
+            let arg = if op == 7 || op == 10 { t.pick(4).to_u32() } else { odd[t.pick(odd.len())] }
+            if op == 7 {
+                put(P, [t.pick(4).to_u32(), t.pick(50).to_u32(), t.pick(2).to_u32()])
+                for k in 0..3u32 { if t.pick(4) > 0 { put_job(k, t.pick(12).to_u32(), t.pick(60).to_u32()) } }
+            }
+            if op == 10 {
+                let timer: u32 = if t.pick(2) == 0 { 0 } else { 0x10F2_00E8 }
+                put_net(t.pick(60).to_u32(), t.pick(60).to_u32(), t.pick(60).to_u32(), timer)
+                if t.pick(4) == 0 { Hands.set(P, 0) }
+                // one word may be wrong, but not the limit and the counter
+                let word = t.pick(17).to_u32()
+                if t.pick(4) == 0 { Hands.set(P + 4 * (if word < 5 { word } else { word + 2 }), odd[t.pick(odd.len())]) }
+            }
+            let answer = dispatch(op, arg)
+            assert answer == 0x600D || answer == 0x5348_5631 || (answer >= 0xE001 && answer <= 0xE007)
+        }
+    }
+}

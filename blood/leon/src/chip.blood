@@ -1,0 +1,31 @@
+/// The LEON side: real loads and stores for `leon.ctl`, and the function the entry code calls.
+namespace leon.chip
+
+/// What an application cannot say in Blood 0.0.26: an access that must happen exactly once and in order (the compiler has
+/// volatile loads and stores, but only `std` may name them, and it has no function for them yet), and a wait that is counted
+/// in instructions. Both are a few lines of LLVM IR in rt/leon_rt.ll. The accesses end up inline.
+priv extern service Hw {
+    fn rd32(at: u32) -> u32 = "hw_rd32"
+    fn wr32(at: u32, v: u32) = "hw_wr32"
+    fn wait_us(us: u32) = "hw_wait_us"
+}
+
+pub layer Chip: leon.ctl.Bus needs { Hw } {
+    fn rd(at: u32) -> u32 { Hw.rd32(at) }
+    fn wr(at: u32, v: u32) { Hw.wr32(at, v) }
+    fn delay_us(us: u32) { Hw.wait_us(us) }
+}
+
+/// The monitor calls the entry code in rt/leon_rt.ll as `f(op, arg)`, and that calls this on our own stack.
+/// `signal_safe` is the form of a C entry that is a bare call: no thread state, no arena, nothing of Blood's runtime.
+@c_fn("leon_main", signal_safe: true)
+pub fn leon_main(op: u32, arg: u32) -> u32 needs { Hw } { start(op, arg) }
+
+priv fn start(op: u32, arg: u32) -> u32 needs { Hw } {
+    provide { Chip } { leon.ctl.dispatch(op, arg) }
+}
+
+/// Never run. `blood build --emit ir` starts from a `main`, so this one names what we want in the output.
+pub fn main() {
+    let _ = provide { Hw } { leon_main(0, 0) }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "leon"
+    // The program is `leon_main` in src/chip.blood; `main` only makes the compiler keep it.
+    entry: "leon.chip.main"
+    // leon_main is what we give, the three hw_ functions are what we want from rt/leon_rt.ll
+    ffi: Ffi { symbols: ["leon_main", "hw_rd32", "hw_wr32", "hw_wait_us"] }
+}

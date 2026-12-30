@@ -1,0 +1,468 @@
+/// SHAVE bring-up for the Myriad 2 (MA2450): power, clock, reset, start, stop.
+///
+/// The same code runs on the LEON (src/chip.blood, with real loads and stores) and on the host against a model chip
+/// (src/ctl_tests.blood). It is reached through one function, `dispatch`, called by the USB monitor's `C` command.
+///
+/// It is the Rust crate `crates/shave-ctl` of myriad-fw once more, with the same numbers and the same order of bus
+/// accesses. The register facts come from Dirk Eibach's lab notes and programs (github.com/ZeroMips/aiy-myriad, MIT) and
+/// from our own measurements; docs/USB_BRINGUP_SPEC.md section 16 of myriad-fw says which is which.
+namespace leon.ctl
+
+/// 32-bit hardware and memory access, and a wait.
+pub service Bus {
+    fn rd(at: u32) -> u32
+    fn wr(at: u32, v: u32)
+    fn delay_us(us: u32)
+}
+
+// ---- registers
+
+/// Clock and reset block. +0x08 sets clock bits, +0x28 clears them, +0x10 holds resets (1 = released).
+pub const CPR: u32 = 0x10F0_0000
+/// Clock bit of the domain the SHAVEs hang on (called UPA in his notes).
+pub const CPR_UPA: u32 = 0x8000
+/// SHAVE group. +0x48 clock state, +0x50 resets (1 = released), +0x54 sets clocks, +0x58 clears clocks; bit n = SHAVE n.
+pub const SCK: u32 = 0x20FC_0000
+/// Bits above the 12 SHAVEs: always written as ones, as in every sequence of his that ran.
+pub const SCK_REST: u32 = 0xFFFF_F000
+/// Power islands. +0x20 isolation, +0x24 and +0x28 the two switch-on requests, +0x2C state; bit 3+n = SHAVE n.
+pub const PWR: u32 = 0x20EF_0000
+
+pub const SHAVES: u32 = 12
+pub const CMX: u32 = 0x7000_0000
+pub const SLICE: u32 = 0x2_0000
+/// End of the slices of the 12 SHAVEs.
+pub const SLICES_END: u32 = CMX + SHAVES * SLICE
+
+// Offsets in the register block of one SHAVE.
+pub const S_RESET: u32 = 0x0000
+pub const S_WINDOWS: u32 = 0x0020
+pub const S_CACHE: u32 = 0x0024
+pub const S_CTRL: u32 = 0x1000
+pub const S_HALT_REASON: u32 = 0x100C
+pub const S_CLEAR_STATUS: u32 = 0x1010
+pub const S_PC: u32 = 0x1024
+pub const S_RESET2: u32 = 0x1058
+/// i0; register i(k) is 4*k further on.
+pub const S_I0: u32 = 0x1180
+pub const S_ICACHE_CTRL: u32 = 0x6000
+pub const S_ICACHE_BUSY: u32 = 0x6010
+pub const S_L2_WINDOW: u32 = 0x7000
+
+pub const CTRL_HALT: u32 = 0x804
+pub const CTRL_RUN: u32 = 0x800
+/// Halt reason after BRU.SWIH 0x1f. Other bits of the register may be set too.
+pub const HALT_SWIH_1F: u32 = 0x3_F000
+
+pub fn shave(n: u32) -> u32 { 0x20F0_0000 + 0x1_0000 * n }
+pub fn slice(n: u32) -> u32 { CMX + SLICE * n }
+pub fn island(n: u32) -> u32 { 8 << n }
+
+// ---- memory of the LEON: the monitor and what it calls. The same numbers are in usb/usbmon.s and crates/shave-ctl of
+// myriad-fw; where this program and its stack lie is in build-leon-blood.sh.
+
+/// Which of the two places in memory: the last 48 KB (true), or as in the first bring-up the 512 KB above the SHAVEs'
+/// slices (false). `build-leon-blood.sh top` and `tools/test.sh` change this line in a copy.
+pub const TOP: bool = false
+/// Everything from here to the end of the memory belongs to the LEON; what lies below is free for networks.
+pub const LEON: u32 = if TOP { 0x701F_4000 } else { SLICES_END }
+pub const PARAM: u32 = if TOP { 0x701F_9000 } else { 0x701E_8000 }
+pub const RESULT: u32 = if TOP { 0x701F_9400 } else { 0x701E_8800 }
+
+// ---- operations
+
+pub const OP_HELLO: u32 = 0
+/// arg = SHAVE; PARAM[0] = POWER_KEY allows the writes to the power controller.
+pub const OP_BRING_UP: u32 = 1
+/// PARAM = destination, source, words.
+pub const OP_COPY: u32 = 2
+/// PARAM = destination, words, value.
+pub const OP_FILL: u32 = 3
+/// PARAM = destination, words, seed: xorshift32 numbers.
+pub const OP_GEN: u32 = 4
+/// arg = SHAVE, PARAM = i0..i31.
+pub const OP_SET_REGS: u32 = 5
+/// arg = SHAVE, RESULT = i0..i31.
+pub const OP_GET_REGS: u32 = 6
+/// arg = rounds, PARAM = jobs, wait limit, one after the other (1) or together (0), then JOB_WORDS per job.
+pub const OP_RUN: u32 = 7
+/// arg = SHAVE, PARAM = offset in its register block, words: copied to RESULT.
+pub const OP_GET_BLOCK: u32 = 8
+/// arg = SHAVE, PARAM = offset in its register block, words, then the words.
+pub const OP_SET_BLOCK: u32 = 9
+/// Largest block of the two operations above.
+pub const BLOCK_WORDS: u32 = 128
+/// arg = number of stops to run through; PARAM = list of records (0: go on behind the last stop), then where `start`,
+/// `next` and `stop` of the driver are in the programs of a SHAVE, address of the 12 counters, wait limit, address of a
+/// running counter (0: none), and the addresses of the programs of all 12 SHAVEs (each in its own slice). RESULT = stops
+/// done, SHAVEs that did not stop (one bit each), then the count at every stop since the start.
+pub const OP_NET: u32 = 10
+pub const NET_HEAD: u32 = 2
+/// Most stops of one call.
+pub const NET_STOPS: u32 = 250
+
+pub const HELLO: u32 = 0x5348_5631
+/// The host passes this only when it was started with --power-on.
+pub const POWER_KEY: u32 = 0x504F_5752
+
+/// Job: SHAVE, entry, stop stub, mark address (0 = none), mark value, i18, flags.
+pub const JOB_WORDS: u32 = 7
+pub const JOB_SET_REGS: u32 = 1
+/// RESULT of a run: loops waited, job that failed, then halt reason, pc and i18 per job.
+pub const RUN_HEAD: u32 = 2
+pub const RUN_WORDS: u32 = 3
+
+pub const OK: u32 = 0x600D
+pub const E_OP: u32 = 0xE001
+pub const E_ARG: u32 = 0xE002
+/// Island off or isolated, and no power key: nothing was written.
+pub const E_NEEDS_POWER: u32 = 0xE003
+/// The island did not report "on".
+pub const E_NO_POWER: u32 = 0xE004
+pub const E_ICACHE: u32 = 0xE005
+/// The register file of the SHAVE does not hold what was written.
+pub const E_REGFILE: u32 = 0xE006
+pub const E_TIMEOUT: u32 = 0xE007
+
+priv const POLLS: u32 = 20_000
+/// His 64 and 400 loop waits ran with the boot ROM's caches off, about 6.3 million loops per second (docs/HISTORY.md of
+/// myriad-fw, probe B): 10 and 63 us. Ours are twice that, in microseconds, so they do not shrink at 600 MHz with the cache on.
+priv const SETTLE_US: u32 = 20
+priv const SWITCH_US: u32 = 130
+
+/// `words` whole words from `at` on lie in the slices of the 12 SHAVEs.
+priv fn in_slices(at: u32, words: u32) -> bool {
+    at & 3 == 0 && at >= CMX && at < SLICES_END && words <= (SLICES_END - at) / 4
+}
+
+/// `words` whole words from `at` on lie in the memory that is not the LEON's.
+priv fn is_free(at: u32, words: u32) -> bool {
+    at & 3 == 0 && at >= CMX && at < LEON && words <= (LEON - at) / 4
+}
+
+/// Read a register until `bit` of it is `want` (true: not 0). False when it never comes.
+priv fn poll(at: u32, bit: u32, want: bool) -> bool needs { Bus } {
+    let left = POLLS
+    while (Bus.rd(at) & bit != 0) != want {
+        if left == 0 { return false }
+        left -= 1
+    }
+    true
+}
+
+/// Power (only with the key), clock, reset and a register-file check of SHAVE `n`; leaves it halted.
+pub fn bring_up(n: u32, key: u32) -> u32 needs { Bus } {
+    if n >= SHAVES { return E_ARG }
+    let bit: u32 = 1 << n
+    let isl = island(n)
+    let s = shave(n)
+    let off = Bus.rd(PWR + 0x2C) & isl == 0
+    let isolated = Bus.rd(PWR + 0x20) & isl != 0
+    if (off || isolated) && key != POWER_KEY { return E_NEEDS_POWER }
+    Bus.wr(SCK + 0x58, bit)
+    Bus.delay_us(SETTLE_US)
+    if off {
+        Bus.wr(CPR + 0x28, CPR_UPA)
+        Bus.delay_us(SETTLE_US)
+        Bus.wr(PWR + 0x28, Bus.rd(PWR + 0x28) | isl)
+        Bus.delay_us(SWITCH_US)
+        Bus.wr(PWR + 0x24, Bus.rd(PWR + 0x24) | isl)
+        if !poll(PWR + 0x2C, isl, true) { return E_NO_POWER }
+    }
+    Bus.wr(CPR + 0x08, CPR_UPA)
+    Bus.delay_us(SETTLE_US)
+    let held = Bus.rd(CPR + 0x10)
+    if held & CPR_UPA == 0 {
+        Bus.wr(CPR + 0x10, held | CPR_UPA)
+        Bus.delay_us(SETTLE_US)
+    }
+    Bus.wr(SCK + 0x54, SCK_REST)
+    Bus.delay_us(SETTLE_US)
+    // reset pulse of this SHAVE only; the others keep running or stay halted
+    Bus.wr(SCK + 0x50, Bus.rd(SCK + 0x50) & ~bit)
+    Bus.delay_us(SETTLE_US)
+    Bus.wr(SCK + 0x50, 0xFFFF_FFFF)
+    Bus.delay_us(SETTLE_US)
+    Bus.wr(SCK + 0x54, SCK_REST | bit)
+    Bus.delay_us(SETTLE_US)
+    if isolated {
+        Bus.wr(PWR + 0x20, Bus.rd(PWR + 0x20) & ~isl)
+        Bus.delay_us(SETTLE_US)
+    }
+
+    Bus.wr(s + S_CTRL, CTRL_HALT)
+    if !poll(s + S_ICACHE_BUSY, 1, false) { return E_ICACHE }
+    Bus.wr(s + S_RESET, 0xFFFF_FFEA)
+    Bus.wr(s + S_RESET2, 0x2AA)
+    Bus.wr(s + S_RESET, 0xFFFF_FFD7)
+    Bus.delay_us(SETTLE_US)
+    Bus.wr(s + S_CACHE, 0)
+    Bus.wr(s + S_L2_WINDOW, 0)
+    Bus.wr(s + S_WINDOWS, 0)
+    Bus.wr(s + S_ICACHE_CTRL, 0x20)
+    Bus.delay_us(SETTLE_US)
+    Bus.wr(s + S_CTRL, CTRL_HALT)
+    if !holds(s + S_I0 + 4 * 18, 0x1234_ABCD) || !holds(s + S_I0 + 4 * 18, 0x55AA_00FF) { return E_REGFILE }
+    OK
+}
+
+/// The register at `at` gives back what we write.
+priv fn holds(at: u32, v: u32) -> bool needs { Bus } {
+    Bus.wr(at, v)
+    Bus.rd(at) == v
+}
+
+@derive(Copy)
+priv struct Job {
+    s: u32
+    entry: u32
+    stub: u32
+    mark: u32
+    want: u32
+    arg: u32
+    flags: u32
+    stack: u32
+}
+
+/// Address of job `k` in the parameters. With `requires` the compiler knows that `k` is small: one check here instead of
+/// one for each word of a job.
+priv fn job_at(k: u32) -> u32 requires k < 2 * SHAVES { PARAM + 12 + 4 * JOB_WORDS * k }
+
+priv const NO_JOB: Job = Job { s: 0, entry: 0, stub: 0, mark: 0, want: 0, arg: 0, flags: 0, stack: 0 }
+
+/// Read job `k` into `j`. True if all its addresses lie in the slices.
+priv fn job(k: u32, mut j: Job) -> bool needs { Bus } {
+    let p = job_at(k)
+    let n = Bus.rd(p)
+    j.s = shave(n & 15)
+    j.entry = Bus.rd(p + 4)
+    j.stub = Bus.rd(p + 8)
+    j.mark = Bus.rd(p + 12)
+    j.want = Bus.rd(p + 16)
+    j.arg = Bus.rd(p + 20)
+    j.flags = Bus.rd(p + 24)
+    j.stack = slice(n & 15) + SLICE - 16
+    n < SHAVES && in_slices(j.entry & ~3, 1) && in_slices(j.stub, 4) && (j.mark == 0 || in_slices(j.mark, 1))
+}
+
+priv fn prepare(j: Job) needs { Bus } {
+    Bus.wr(j.s + S_CTRL, CTRL_HALT)
+    if j.mark != 0 { Bus.wr(j.mark, 0) }
+    Bus.wr(j.s + S_ICACHE_CTRL, 0x20)
+    if j.flags & JOB_SET_REGS != 0 {
+        Bus.wr(j.s + S_I0 + 4 * 19, j.stack)
+        Bus.wr(j.s + S_I0 + 4 * 30, j.stub)
+        Bus.wr(j.s + S_I0 + 4 * 18, j.arg)
+    }
+    Bus.wr(j.s + S_CLEAR_STATUS, 0xFFFF_FFFF)
+    Bus.wr(j.s + S_PC, j.entry)
+}
+
+/// The SHAVE with its registers at `s` has stopped at `stop`. The halt reason alone is not enough: right after a start it
+/// still shows the previous stop, so the program counter (set before the start) counts too.
+priv fn halted(s: u32, stop: u32) -> bool needs { Bus } {
+    Bus.rd(s + S_PC) & ~15 == stop && Bus.rd(s + S_HALT_REASON) & HALT_SWIH_1F == HALT_SWIH_1F
+}
+
+/// The job is done: its mark is in memory, and its SHAVE has stopped at the stub.
+priv fn stopped(j: Job) -> bool needs { Bus } {
+    (j.mark == 0 || Bus.rd(j.mark) == j.want) && halted(j.s, j.stub)
+}
+
+priv fn wait(j: Job, mut loops: u32, limit: u32) -> bool needs { Bus } {
+    while !stopped(j) {
+        if loops >= limit { return false }
+        loops += 1
+    }
+    true
+}
+
+/// Run all jobs once. The number of the job that did not finish, or `count`. `total` counts the loops waited.
+priv fn round(count: u32, limit: u32, serial: bool, mut total: u32) -> u32 needs { Bus } {
+    let j = NO_JOB
+    if !serial {
+        for k in 0..count {
+            if job(k, mut j) { prepare(j) }
+        }
+        for k in 0..count {
+            Bus.wr(shave(Bus.rd(job_at(k))) + S_CTRL, CTRL_RUN)
+        }
+    }
+    let loops: u32 = 0
+    for k in 0..count {
+        if job(k, mut j) {
+            if serial {
+                prepare(j)
+                Bus.wr(j.s + S_CTRL, CTRL_RUN)
+                loops = 0
+            }
+            let before = loops
+            let done = wait(j, mut loops, limit)
+            total = total.wrapping_add(loops - before)
+            if !done { return k }
+        }
+    }
+    count
+}
+
+priv fn run(rounds: u32) -> u32 needs { Bus } {
+    let count = Bus.rd(PARAM)
+    let limit = Bus.rd(PARAM + 4)
+    let serial = Bus.rd(PARAM + 8) != 0
+    if count == 0 || count > 2 * SHAVES || rounds == 0 { return E_ARG }
+    let j = NO_JOB
+    for k in 0..count {
+        if !job(k, mut j) { return E_ARG }
+    }
+    let total: u32 = 0
+    let failed = count
+    for _ in 0..rounds {
+        failed = round(count, limit, serial, mut total)
+        if failed != count { break }
+    }
+    Bus.wr(RESULT, total)
+    Bus.wr(RESULT + 4, failed)
+    for k in 0..count {
+        if job(k, mut j) {
+            let r = RESULT + 4 * (RUN_HEAD + RUN_WORDS * k)
+            Bus.wr(r, Bus.rd(j.s + S_HALT_REASON))
+            Bus.wr(r + 4, Bus.rd(j.s + S_PC))
+            Bus.wr(r + 8, Bus.rd(j.s + S_I0 + 4 * 18))
+            Bus.wr(j.s + S_CTRL, CTRL_HALT)
+        }
+    }
+    if failed == count { OK } else { E_TIMEOUT }
+}
+
+/// Address of the programs of SHAVE `n` in a network.
+priv fn code(n: u32) -> u32 needs { Bus } { Bus.rd(PARAM + 28 + 4 * n) }
+
+/// `label` of the programs at `at` lies in the slices.
+priv fn known(at: u32, label: u32) -> bool { in_slices(at.wrapping_add(label) & ~3, 1) }
+
+/// Let all 12 SHAVEs work through a list of records, `stops` times until they all stop.
+priv fn net(stops: u32) -> u32 needs { Bus } {
+    let list = Bus.rd(PARAM)
+    let start = Bus.rd(PARAM + 4)
+    let next = Bus.rd(PARAM + 8)
+    let stop = Bus.rd(PARAM + 12)
+    let flags = Bus.rd(PARAM + 16)
+    let limit = Bus.rd(PARAM + 20)
+    let timer = Bus.rd(PARAM + 24)
+    if stops == 0 || stops > NET_STOPS || !is_free(flags, SHAVES) || (list != 0 && !is_free(list, 4)) { return E_ARG }
+    for n in 0..SHAVES {
+        let at = code(n)
+        if (at | stop) & 15 != 0 || !known(at, start) || !known(at, next) || !known(at, stop) { return E_ARG }
+    }
+    for n in 0..SHAVES {
+        let s = shave(n)
+        Bus.wr(s + S_CTRL, CTRL_HALT)
+        if list != 0 {
+            let at = code(n)
+            Bus.wr(flags + 4 * n, 0)
+            Bus.wr(s + S_ICACHE_CTRL, 0x20)
+            Bus.wr(s + S_I0 + 4 * 17, 8 * n)
+            Bus.wr(s + S_I0 + 4 * 18, list)
+            Bus.wr(s + S_I0 + 4 * 30, at.wrapping_add(stop))
+        }
+    }
+    let begin = if timer != 0 { Bus.rd(timer) } else { 0 }
+    let count: u32 = 0
+    for k in 0..stops {
+        let first = if k == 0 && list != 0 { start } else { next }
+        for n in 0..SHAVES {
+            let at = code(n)
+            // one that stopped by itself still has CTRL_RUN there; every start proven on the chip goes from halted to running
+            Bus.wr(shave(n) + S_CTRL, CTRL_HALT)
+            Bus.wr(shave(n) + S_CLEAR_STATUS, 0xFFFF_FFFF)
+            Bus.wr(shave(n) + S_PC, at.wrapping_add(first))
+        }
+        for n in 0..SHAVES { Bus.wr(shave(n) + S_CTRL, CTRL_RUN) }
+        // one after another: all have to come anyway
+        let left = limit
+        for n in 0..SHAVES {
+            let end = code(n).wrapping_add(stop)
+            while !halted(shave(n), end) {
+                if left == 0 { return late(k, stop) }
+                left -= 1
+            }
+        }
+        count = if timer != 0 { Bus.rd(timer).wrapping_sub(begin) } else { count.wrapping_add(limit - left) }
+        Bus.wr(RESULT + 4 * (NET_HEAD + k), count)
+    }
+    Bus.wr(RESULT, stops)
+    Bus.wr(RESULT + 4, 0)
+    OK
+}
+
+/// Halt all SHAVEs and say which ones had not stopped.
+priv fn late(done: u32, stop: u32) -> u32 needs { Bus } {
+    let open: u32 = 0
+    for n in 0..SHAVES {
+        if Bus.rd(shave(n) + S_PC) & ~15 != code(n).wrapping_add(stop) { open |= 1 << n }
+        Bus.wr(shave(n) + S_CTRL, CTRL_HALT)
+    }
+    Bus.wr(RESULT, done)
+    Bus.wr(RESULT + 4, open)
+    E_TIMEOUT
+}
+
+/// Next number of the test data (xorshift32; never 0 for a seed that is not 0).
+pub fn next_random(seed: u32) -> u32 {
+    let x = seed ^ (seed << 13)
+    x = x ^ (x >> 17)
+    x ^ (x << 5)
+}
+
+priv fn copy(from: u32, to: u32, words: u32) needs { Bus } {
+    for i in 0..words {
+        Bus.wr(to + 4 * i, Bus.rd(from.wrapping_add(4 * i)))
+    }
+}
+
+/// The one entry of the LEON program.
+pub fn dispatch(op: u32, arg: u32) -> u32 needs { Bus } {
+    match op {
+        OP_HELLO => HELLO,
+        OP_BRING_UP => bring_up(arg, Bus.rd(PARAM)),
+        OP_COPY | OP_FILL | OP_GEN => {
+            let dst = Bus.rd(PARAM)
+            let x = Bus.rd(PARAM + 4)
+            let y = Bus.rd(PARAM + 8)
+            let words = if op == OP_COPY { y } else { x }
+            if !is_free(dst, words) || (op == OP_COPY && x & 3 != 0) { return E_ARG }
+            if op == OP_COPY {
+                copy(x, dst, words)
+                return OK
+            }
+            let v = y
+            for i in 0..words {
+                if op == OP_GEN { v = next_random(v) }
+                Bus.wr(dst + 4 * i, v)
+            }
+            OK
+        }
+        OP_SET_REGS | OP_GET_REGS => {
+            if arg >= SHAVES { return E_ARG }
+            let regs = shave(arg) + S_I0
+            if op == OP_SET_REGS {
+                Bus.wr(shave(arg) + S_CTRL, CTRL_HALT)
+                copy(PARAM, regs, 32)
+            } else {
+                copy(regs, RESULT, 32)
+            }
+            OK
+        }
+        OP_GET_BLOCK | OP_SET_BLOCK => {
+            let off = Bus.rd(PARAM)
+            let words = Bus.rd(PARAM + 4)
+            if arg >= SHAVES || off & 3 != 0 || off < 0x1000 || off >= 0x2000 || words > BLOCK_WORDS { return E_ARG }
+            let regs = shave(arg) + off
+            if op == OP_SET_BLOCK { copy(PARAM + 8, regs, words) } else { copy(regs, RESULT, words) }
+            OK
+        }
+        OP_RUN => run(arg),
+        OP_NET => net(arg),
+        _ => E_OP,
+    }
+}
