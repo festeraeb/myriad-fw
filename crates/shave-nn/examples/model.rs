@@ -1,5 +1,6 @@
 //! model FOLDER [N] [half] [timing] [weights=SLICES] [strips=LAYER,LAYER,N] [bytes=TENSOR] [more=FROM,TO] [threads=N]
-//! [calibrate=N] [save=FILE]: compile a test network and run N pictures in the model of the chip.
+//! [calibrate=N] [keep] [save=FILE]: compile a test network and run N pictures in the
+//! model of the chip. `keep` writes the measured ranges to the folder.
 use shave_nn::folder::{top, Folder, Score};
 use shave_nn::{compile::*, kernels, run};
 
@@ -10,11 +11,21 @@ fn main() -> Result<(), String> {
     let f = Folder::open(args.first().ok_or("which folder?")?)?;
     let n: usize = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1);
     let o = Options::from_words(args.iter().skip(1).map(String::as_str))?;
-    let image = compile(&f.net, &f.ranges(number("calibrate=")?)?, &kernels::programs()?, &o)?;
+    let calibrate = number("calibrate=")?;
+    let ranges = f.ranges(calibrate)?;
+    if args.iter().any(|a| a == "keep") {
+        f.keep(&ranges)?;
+    }
+    let t = std::time::Instant::now();
+    let image = compile(&f.net, &ranges, &kernels::programs()?, &o)?;
+    println!("compiled in {:.1} s", t.elapsed().as_secs_f64());
     println!("image: {} bytes in {} parts", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.parts.len());
     println!("{}\ninput {:x?}\noutput {:x?}", image.note("memory").unwrap_or(""), image.input, image.output);
     if let Some(file) = value("save=").first() {
         std::fs::write(file, image.to_bytes()).map_err(|e| format!("{file}: {e}"))?;
+    }
+    if n == 0 {
+        return Ok(());
     }
     let threads = number("threads=")?.unwrap_or(1).min(n);
     let one = |first: usize| -> Result<(Score, Vec<u64>), String> {

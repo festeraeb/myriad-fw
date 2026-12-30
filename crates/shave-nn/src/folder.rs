@@ -104,6 +104,11 @@ impl Folder {
         parts.for_each(|p| r.join(&p));
         Ok(r)
     }
+
+    pub fn keep(&self, r: &Ranges) -> R<()> {
+        let p = self.dir.join("ranges.txt");
+        std::fs::write(&p, r.text(&self.net)).map_err(|e| format!("{}: {e}", p.display()))
+    }
 }
 
 /// Number of the largest value.

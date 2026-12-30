@@ -3,8 +3,9 @@
 use crate::image::{Image, Port, Stop};
 use crate::net::{Net, Op, Shape, Window};
 use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, R, SLICE};
+use crate::strips::{choose, cut};
 use shave_asm::asm::Program;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 const CMX: u32 = 0x7000_0000;
 /// Sums inside the kernels are kept below this (the largest 16-bit float is 65504).
@@ -23,7 +24,8 @@ pub struct Options {
     pub more: Vec<(u32, u32)>,
     /// Stop after every step, to measure it.
     pub timing: bool,
-    /// Compute the steps from the first layer to the second in this many strips of rows (names of layers).
+    /// Compute the steps from the first layer to the second in this many strips of rows (names of layers). Without these
+    /// and without `bytes` the compiler chooses both.
     pub strips: Vec<(String, String, usize)>,
     /// Tensors kept with 1 byte per value (names).
     pub bytes: Vec<String>,
@@ -130,19 +132,19 @@ impl Ranges {
 
 /// A piece of memory that holds a tensor (or several, side by side in the channels), or some of its rows.
 #[derive(Clone, Debug)]
-struct Store {
-    name: String,
-    shape: Shape,
-    factor: f32,
-    bytes: bool,
+pub(crate) struct Store {
+    pub name: String,
+    pub shape: Shape,
+    pub factor: f32,
+    pub bytes: bool,
     /// Pixels of zeros needed around it: above, left, below, right.
-    border: [usize; 4],
-    view: View,
+    pub border: [usize; 4],
+    pub view: View,
     /// Bytes from its first to its last, and how far in the pixel (0, 0) is.
-    size: u32,
-    inner: u32,
+    pub size: u32,
+    pub inner: u32,
     /// First and last step that uses it.
-    life: (usize, usize),
+    pub life: (usize, usize),
 }
 
 impl Store {
@@ -155,16 +157,16 @@ impl Store {
 }
 
 #[derive(Clone, Debug)]
-struct Step {
-    layer: usize,
-    src: usize,
+pub(crate) struct Step {
+    pub layer: usize,
+    pub src: usize,
     /// First channel in the store that is read.
-    from: usize,
-    dst: usize,
+    pub from: usize,
+    pub dst: usize,
     /// First channel and row that is written.
-    to: (usize, usize),
-    out: Shape,
-    win: Windows,
+    pub to: (usize, usize),
+    pub out: Shape,
+    pub win: Windows,
 }
 
 /// Stores and steps of a network, tensors that are joined share a store.
@@ -217,55 +219,6 @@ fn lower(net: &Net) -> R<(Vec<Store>, Vec<Step>)> {
     Ok((stores, steps))
 }
 
-/// Rows of the input that rows `r` of the output need.
-fn rows_needed(s: &Step, r: (i64, i64), height: usize) -> (i64, i64) {
-    let a = s.win.top + r.0 * s.win.sh as i64;
-    let b = s.win.top + (r.1 - 1) * s.win.sh as i64 + s.win.kh as i64;
-    (a.max(0), b.min(height as i64))
-}
-
-/// Compute steps `a..=b` in `n` strips of rows. What is only used between them gets small stores, one per strip.
-fn strips(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: usize, n: usize) -> R<()> {
-    let last = steps[b].dst;
-    let height = stores[last].shape.h;
-    let inside = |s: usize| s != last && steps[a..=b].iter().any(|x| x.dst == s);
-    if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src)) {
-        return Err("a tensor inside the strips is read behind them".into());
-    }
-    let mut new = vec![];
-    for k in 0..n {
-        let mut need: BTreeMap<usize, (i64, i64)> = BTreeMap::new();
-        need.insert(last, ((height * k / n) as i64, (height * (k + 1) / n) as i64));
-        for s in steps[a..=b].iter().rev() {
-            let r = *need.get(&s.dst).ok_or("a step inside the strips computes something that is not needed")?;
-            let x = rows_needed(s, r, stores[s.src].shape.h);
-            let e = need.entry(s.src).or_insert(x);
-            *e = (e.0.min(x.0), e.1.max(x.1));
-        }
-        let mut own: BTreeMap<usize, usize> = BTreeMap::new();
-        for (&s, r) in need.iter().filter(|x| inside(*x.0)) {
-            let mut t = stores[s].clone();
-            t.name = format!("{} {k}", t.name);
-            t.shape.h = (r.1 - r.0) as usize;
-            own.insert(s, stores.len());
-            stores.push(t);
-        }
-        let base = |s: usize| if inside(s) { need[&s].0 } else { 0 };
-        for s in &steps[a..=b] {
-            let (from, to) = need[&s.dst];
-            let mut t = s.clone();
-            t.out.h = (to - from) as usize;
-            t.to.1 = (from - base(s.dst)) as usize;
-            t.win.top += from * s.win.sh as i64 - base(s.src);
-            t.src = *own.get(&s.src).unwrap_or(&s.src);
-            t.dst = *own.get(&s.dst).unwrap_or(&s.dst);
-            new.push(t);
-        }
-    }
-    steps.splice(a..=b, new);
-    Ok(())
-}
-
 /// Factors between stored and true values: sums must fit into 16-bit floats, bytes hold 0 to 1.
 fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, largest: &[f32]) {
     // a max pool keeps the values, so its input and output share the factor
@@ -309,7 +262,7 @@ fn scale(net: &Net, stores: &mut [Store], steps: &[Step], ranges: &Ranges, large
 }
 
 /// Zeros needed around every store, and from that its size.
-fn shapes(net: &Net, stores: &mut [Store], steps: &[Step]) -> R<()> {
+pub(crate) fn shapes(net: &Net, stores: &mut [Store], steps: &[Step]) -> R<()> {
     for s in steps {
         let t = &mut stores[s.src];
         let over = |first: i64, n: usize, step: usize, k: usize, size: usize| {
@@ -352,7 +305,7 @@ fn never_negative(net: &Net, layer: usize) -> bool {
 }
 
 /// Addresses for the stores: large ones first, each in the first place that is free while it is needed.
-fn place(stores: &mut [Store], rooms: &[(u32, u32)]) -> R<()> {
+pub(crate) fn place(stores: &mut [Store], rooms: &[(u32, u32)]) -> R<()> {
     let mut order: Vec<usize> = (0..stores.len()).filter(|&k| stores[k].life.0 != usize::MAX).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(stores[k].size), k));
     let mut done: Vec<usize> = vec![];
@@ -411,7 +364,8 @@ fn border(w: &mut Writer, t: &Store) -> R<()> {
     Ok(())
 }
 
-pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<Image> {
+/// Stores and steps with their factors and sizes, `o.strips` applied.
+pub(crate) fn arrange(net: &Net, ranges: &Ranges, o: &Options) -> R<(Vec<Store>, Vec<Step>)> {
     let (mut stores, mut steps) = lower(net)?;
     let layer = |name: &str| net.layers.iter().position(|l| l.name == name).ok_or(format!("no layer {name}"));
     for name in &o.bytes {
@@ -424,10 +378,16 @@ pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<
         let (a, b) = (layer(a)?, layer(b)?);
         let first = steps.iter().position(|s| s.layer == a).ok_or("strips begin at a layer that computes nothing")?;
         let last = steps.iter().rposition(|s| s.layer == b).ok_or("strips end at a layer that computes nothing")?;
-        strips(&mut stores, &mut steps, first, last, *n)?;
+        cut(&mut stores, &mut steps, first, last, *n)?;
     }
     shapes(net, &mut stores, &steps)?;
-    let output = steps.last().map(|s| s.dst).ok_or("the network computes nothing")?;
+    lives(&mut stores, &steps);
+    Ok((stores, steps))
+}
+
+/// First and last step that uses each store; the picture and the answer are there from the start and until the end.
+pub(crate) fn lives(stores: &mut [Store], steps: &[Step]) {
+    stores.iter_mut().for_each(|s| s.life = (usize::MAX, 0));
     for (k, s) in steps.iter().enumerate() {
         for t in [s.src, s.dst] {
             let l = &mut stores[t].life;
@@ -435,131 +395,167 @@ pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<
         }
     }
     stores[0].life.0 = 0;
-    stores[output].life.1 = steps.len();
+    if let Some(s) = steps.last() {
+        stores[s.dst].life.1 = steps.len();
+    }
+}
 
-    // everything is written twice: the first time to learn how much room the tables take
+/// Where everything but the tensors lies, known after the first pass.
+pub(crate) struct Layout {
+    flags: u32,
+    tables: Room,
+    list: u32,
+    weights: Room,
+    placed: HashMap<usize, Vec<u32>>,
+    /// Memory for tensors.
+    pub rooms: Vec<(u32, u32)>,
+    note: String,
+}
+
+/// One pass over all steps: tables, weights and work list go into `w`. In the first pass (`last` = false) the stores have
+/// no addresses yet and only the sizes count.
+fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer, flags: u32, last: bool) -> R<Vec<Stop>> {
+    let mut stops: Vec<Stop> = vec![];
+    // zeros around stores whose memory nothing else uses are written once, by the host
+    let used = |t: &Store| t.life.0 != usize::MAX;
+    let shared: Vec<bool> = (0..stores.len()).map(|k| {
+        stores.iter().enumerate().any(|(j, t)| j != k && used(t) && used(&stores[k]) && t.overlaps(&stores[k]))
+    }).collect();
+    if last {
+        for (_, t) in stores.iter().enumerate().filter(|(k, t)| *k != 0 && used(t) && !shared[*k] && t.border != [0; 4]) {
+            w.parts.push((t.begin(), vec![0; t.size as usize]));
+        }
+    }
+    // stores read and written since the SHAVEs last waited for each other
+    let mut open: Vec<(usize, bool)> = vec![];
+    for (k, s) in steps.iter().enumerate() {
+        let hit = open.iter().any(|&(t, written)| {
+            (written && t == s.src) || (!written && t == s.dst) || (t != s.dst && stores[t].overlaps(&stores[s.dst]))
+        });
+        if (hit || o.timing) && !open.is_empty() {
+            w.wait(flags)?;
+            open.clear();
+        }
+        open.extend([(s.src, false), (s.dst, true)]);
+        let (src, dst) = (&stores[s.src], &stores[s.dst]);
+        if dst.life.0 == k && (shared[s.dst] || !last) && dst.border != [0; 4] {
+            border(w, dst)?;
+        }
+        let shift = |t: &Store, c: usize, r: usize| View { at: t.view.at + r as u32 * t.view.row + c as u32 * t.view.size(), ..t.view };
+        let (a, b) = (shift(src, s.from, 0), shift(dst, s.to.0, s.to.1));
+        let l = &net.layers[s.layer];
+        match &l.op {
+            Op::Conv { win, depthwise, weights, bias, lo, hi } => {
+                let ins = weights.len() / bias.len() / win.kh / win.kw;
+                let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * ins + i) * win.kh + y) * win.kw + x];
+                let ws = Weights { ins, outs: bias.len(), at: &at, bias, scale: (src.factor, dst.factor), lo: *lo, hi: *hi };
+                if *depthwise {
+                    w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
+                } else {
+                    w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small)
+                }
+            }
+            Op::MaxPool(_) => w.largest(&a, &b, s.out.c, s.out.h, s.out.w, &s.win),
+            // an average over a small window is a depthwise convolution with equal weights
+            Op::AvgPool(win) if win.kh <= 3 && win.kw <= 3 => {
+                let at = |_: usize, _: usize, _: usize, _: usize| 1.0 / (win.kh * win.kw) as f32;
+                let far = f32::INFINITY;
+                let ws = Weights { ins: 1, outs: s.out.c, at: &at, bias: &vec![0.0; s.out.c], scale: (src.factor, dst.factor), lo: -far, hi: far };
+                w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
+            }
+            Op::AvgPool(_) if (s.out.h, s.out.w) == (1, 1) && s.win.top == 0 && s.win.left == 0 => {
+                w.mean(&a, &b, s.out.c, s.win.kh, s.win.kw, dst.factor / src.factor)
+            }
+            _ => Err("this window is not supported".into()),
+        }.map_err(|e| format!("{}: {e}", l.name))?;
+        let work = work(net, s);
+        if o.timing {
+            w.wait(flags)?;
+            w.halt()?;
+            open.clear();
+            let whole = s.to.1 == 0 && s.out.h == net.tensors[l.output].1.h;
+            let port = Port { view: b, shape: net.tensors[l.output].1, factor: dst.factor, memory: (dst.begin(), dst.size) };
+            stops.push(Stop { name: l.name.clone(), work, tensor: whole.then_some((l.output, port)) });
+        } else if let Some(all) = stops.last_mut() {
+            all.work += work;
+        } else {
+            stops.push(Stop { name: "all".into(), work, tensor: None });
+        }
+    }
+    if !o.timing {
+        w.wait(flags)?;
+        w.halt()?;
+    }
+    Ok(stops)
+}
+
+/// Multiply-adds of a step.
+pub(crate) fn work(net: &Net, s: &Step) -> u64 {
+    match &net.layers[s.layer].op {
+        Op::Conv { weights, .. } => (weights.len() * s.out.h * s.out.w) as u64,
+        _ => 0,
+    }
+}
+
+/// Room for tables, work list and weights, and what is left for tensors.
+pub(crate) fn layout(net: &Net, o: &Options, kernels: &Program, stores: &[Store], steps: &[Step]) -> R<Layout> {
     let code = kernels.base + kernels.bytes.len() as u32;
     let mut tables = Room { from: code.next_multiple_of(16), to: CMX + 12 * SLICE };
     let flags = tables.take(48, 16, "flags")?;
-    let mut list = 0;
-    let mut weights = Room { from: tables.to, to: tables.to };
-    let mut placed = Default::default();
-    let mut memory = String::new();
-    for last in [false, true] {
-        let mut w = Writer::new(kernels, tables, weights);
-        w.placed = std::mem::take(&mut placed);
-        let mut names: Vec<Stop> = vec![];
-        // zeros around stores whose memory nothing else uses are written once, by the host
-        let shared: Vec<bool> = (0..stores.len()).map(|k| {
-            stores.iter().enumerate().any(|(j, t)| j != k && t.life.0 != usize::MAX && stores[k].life.0 != usize::MAX && t.overlaps(&stores[k]))
-        }).collect();
-        if last {
-            for (_, t) in stores.iter().enumerate().filter(|(k, t)| *k != 0 && t.life.0 != usize::MAX && !shared[*k] && t.border != [0; 4]) {
-                w.parts.push((t.begin(), vec![0; t.size as usize]));
-            }
-        }
-        // stores read and written since the SHAVEs last waited for each other
-        let mut open: Vec<(usize, bool)> = vec![];
-        for (k, s) in steps.iter().enumerate() {
-            let hit = open.iter().any(|&(t, written)| {
-                (written && t == s.src) || (!written && t == s.dst) || (t != s.dst && stores[t].overlaps(&stores[s.dst]))
-            });
-            if (hit || o.timing) && !open.is_empty() {
-                w.wait(flags)?;
-                open.clear();
-            }
-            open.extend([(s.src, false), (s.dst, true)]);
-            let (src, dst) = (&stores[s.src], &stores[s.dst]);
-            if dst.life.0 == k && (shared[s.dst] || !last) && dst.border != [0; 4] {
-                border(&mut w, dst)?;
-            }
-            let shift = |t: &Store, c: usize, r: usize| View { at: t.view.at + r as u32 * t.view.row + c as u32 * t.view.size(), ..t.view };
-            let (a, b) = (shift(src, s.from, 0), shift(dst, s.to.0, s.to.1));
-            let l = &net.layers[s.layer];
-            let mut work = 0;
-            match &l.op {
-                Op::Conv { win, depthwise, weights, bias, lo, hi } => {
-                    let ins = weights.len() / bias.len() / win.kh / win.kw;
-                    let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * ins + i) * win.kh + y) * win.kw + x];
-                    let ws = Weights { ins, outs: bias.len(), at: &at, bias, scale: (src.factor, dst.factor), lo: *lo, hi: *hi };
-                    work = (weights.len() * s.out.h * s.out.w) as u64;
-                    if *depthwise {
-                        w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
-                    } else {
-                        w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small)
-                    }
-                }
-                Op::MaxPool(_) => w.largest(&a, &b, s.out.c, s.out.h, s.out.w, &s.win),
-                // an average over a small window is a depthwise convolution with equal weights
-                Op::AvgPool(win) if win.kh <= 3 && win.kw <= 3 => {
-                    let at = |_: usize, _: usize, _: usize, _: usize| 1.0 / (win.kh * win.kw) as f32;
-                    let far = f32::INFINITY;
-                    let ws = Weights { ins: 1, outs: s.out.c, at: &at, bias: &vec![0.0; s.out.c], scale: (src.factor, dst.factor), lo: -far, hi: far };
-                    w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
-                }
-                Op::AvgPool(_) if (s.out.h, s.out.w) == (1, 1) && s.win.top == 0 && s.win.left == 0 => {
-                    w.mean(&a, &b, s.out.c, s.win.kh, s.win.kw, dst.factor / src.factor)
-                }
-                _ => Err("this window is not supported".into()),
-            }.map_err(|e| format!("{}: {e}", l.name))?;
-            if o.timing {
-                w.wait(flags)?;
-                w.halt()?;
-                open.clear();
-                let whole = s.to.1 == 0 && s.out.h == net.tensors[l.output].1.h;
-                let port = Port { view: b, shape: net.tensors[l.output].1, factor: dst.factor, memory: (dst.begin(), dst.size) };
-                names.push(Stop { name: l.name.clone(), work, tensor: whole.then_some((l.output, port)) });
-            } else if let Some(all) = names.last_mut() {
-                all.work += work;
-            } else {
-                names.push(Stop { name: "all".into(), work, tensor: None });
-            }
-        }
-        if !o.timing {
-            w.wait(flags)?;
-            w.halt()?;
-        }
-        if !last {
-            list = w.tables.take(w.records.len(), 16, "the work list")?;
-            // weights at the end of slice 11: in whole slices, or as tight as they can be packed
-            let all = w.all_weights() as u32;
-            let least = all.div_ceil(SLICE);
-            let from = (12 - o.weights.unwrap_or(least).clamp(least, 12)) * SLICE;
-            let spare = if o.weights.is_some() { 0 } else { (12 * SLICE - from - all).min(SLICE - 16) / 1024 };
-            let ends = (0..=spare).rev().find_map(|k| {
-                w.weights = Room { from: CMX + from + 1024 * k, to: CMX + 12 * SLICE };
-                w.place_weights().ok()
-            }).ok_or_else(|| format!("no room for {all} bytes of weights"))?;
-            weights = w.weights;
-            placed = std::mem::take(&mut w.placed);
-            let mut rooms = vec![(w.tables.from, weights.from)];
-            rooms.extend(&o.more);
-            rooms.extend(ends);
-            rooms.retain(|r| r.1 > r.0);
-            let mut used: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
-            used.push(format!("code {}, work list {}, weights {all} from {:#x}", kernels.bytes.len(), w.records.len(), weights.from));
-            memory = used.join(", ");
-            place(&mut stores, &rooms).map_err(|e| format!("{e}; besides: {memory}"))?;
-            continue;
-        }
-        if w.tables.from > list {
-            return Err("the tables grew while they were written".into());
-        }
-        w.parts.push((kernels.base, kernels.bytes.clone()));
-        w.parts.push((list, std::mem::take(&mut w.records)));
-        let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
-        return Ok(Image {
-            parts: join(w.parts)?,
-            input: port(&stores[0]),
-            output: port(&stores[output]),
-            start: kernels.label("start")?,
-            next: kernels.label("next")?,
-            stop: kernels.label("stop")?,
-            flags,
-            list,
-            steps: names,
-            notes: vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), memory)],
-        });
+    let mut w = Writer::new(kernels, tables, Room { from: tables.to, to: tables.to });
+    pass(net, o, stores, steps, &mut w, flags, false)?;
+    let list = w.tables.take(w.records.len(), 16, "the work list")?;
+    // weights at the end of slice 11: in whole slices, or as tight as they can be packed
+    let all = w.all_weights() as u32;
+    let least = all.div_ceil(SLICE).max(1);
+    let from = 12u32.checked_sub(o.weights.unwrap_or(least).max(least)).ok_or(format!("no room for {all} bytes of weights"))? * SLICE;
+    let spare = if o.weights.is_some() { 0 } else { (12 * SLICE - from - all).min(SLICE - 16) / 1024 };
+    let ends = (0..=spare).rev().find_map(|k| {
+        w.weights = Room { from: CMX + from + 1024 * k, to: CMX + 12 * SLICE };
+        w.place_weights().ok()
+    }).ok_or_else(|| format!("no room for {all} bytes of weights"))?;
+    let mut rooms = vec![(w.tables.from, w.weights.from)];
+    rooms.extend(&o.more);
+    rooms.extend(ends);
+    rooms.retain(|r| r.1 > r.0);
+    let mut note: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
+    note.push(format!("code {}, work list {}, weights {all} from {:#x}", kernels.bytes.len(), w.records.len(), w.weights.from));
+    Ok(Layout { flags, tables, list, weights: w.weights, placed: w.placed, rooms, note: note.join(", ") })
+}
+
+/// Without strips in the options they are chosen here, where a network needs them.
+pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<Image> {
+    let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
+        choose(net, ranges, kernels, o)?
+    } else {
+        let (mut stores, steps) = arrange(net, ranges, o)?;
+        let l = layout(net, o, kernels, &stores, &steps)?;
+        place(&mut stores, &l.rooms).map_err(|e| format!("{e}; besides: {}", l.note))?;
+        (o.clone(), stores, steps, l)
+    };
+    let output = steps.last().map(|s| s.dst).ok_or("the network computes nothing")?;
+    let mut w = Writer::new(kernels, l.tables, l.weights);
+    w.placed = l.placed;
+    let stops = pass(net, &o, &stores, &steps, &mut w, l.flags, true)?;
+    if w.tables.from > l.list {
+        return Err("the tables grew while they were written".into());
     }
-    Err("not reached".into())
+    w.parts.push((kernels.base, kernels.bytes.clone()));
+    w.parts.push((l.list, std::mem::take(&mut w.records)));
+    let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
+    let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
+    notes.extend(o.strips.iter().map(|(a, b, n)| ("strips".into(), format!("{a} to {b}: {n}"))));
+    notes.extend(o.bytes.iter().map(|t| ("bytes".into(), t.clone())));
+    Ok(Image {
+        parts: join(w.parts)?,
+        input: port(&stores[0]),
+        output: port(&stores[output]),
+        start: kernels.label("start")?,
+        next: kernels.label("next")?,
+        stop: kernels.label("stop")?,
+        flags: l.flags,
+        list: l.list,
+        steps: stops,
+        notes,
+    })
 }
