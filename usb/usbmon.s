@@ -61,6 +61,14 @@
 	.equ STOP_STEP, 0		! test builds pass --defsym STOP_STEP=n to reset as soon as step n is reached
 	.endif
 
+	! The chip's own watchdog, for builds with --defsym WATCHDOG=address (0x10F2009C is the guess): resets the chip when the main
+	! loop stands still, whatever the reason. NOT TRIED ON THE CHIP. The registers are those of a later chip of the maker (Linux,
+	! drivers/watchdog/keembay_wdt.c): +0 count, +8 on, +12 key, to be written before every other write.
+	.equ WD_KEY, 0xF1D0DEAD
+	.ifndef WD_COUNT
+	.equ WD_COUNT, 2400000000	! 4 s if it counts at 600 MHz
+	.endif
+
 	! DWC3 registers, offsets from 0x1200C000
 	.equ GSBUSCFG0, 0x100
 	.equ GCTL, 0x110
@@ -197,6 +205,16 @@ _start:
 	ld [%l1 + 0x34], %g1
 	andn %g1, 1, %g1
 	st %g1, [%l1 + 0x34]
+	.ifdef WATCHDOG
+	set WATCHDOG, %g1
+	set WD_KEY, %g2
+	set WD_COUNT, %g3
+	st %g2, [%g1 + 12]
+	st %g3, [%g1]
+	mov 1, %g3
+	st %g2, [%g1 + 12]
+	st %g3, [%g1 + 8]
+	.endif
 
 	! Device clock enables.
 	ld [%l1 + 0x00], %g1
@@ -460,6 +478,13 @@ _start:
 
 ! ---- event loop ----
 main_loop:
+	.ifdef WATCHDOG
+	set WATCHDOG, %g1
+	set WD_KEY, %g2
+	st %g2, [%g1 + 12]
+	set WD_COUNT, %g2
+	st %g2, [%g1]
+	.endif
 	.ifndef NO_ABS_CAP
 	add %i4, 1, %i4			! absolute run-time cap (about 20 s): hand the stick back even if the host keeps the bus busy
 	.ifndef ABS_POLLS

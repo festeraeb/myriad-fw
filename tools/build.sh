@@ -16,6 +16,8 @@ cp "$TARGET/release/shave12" "$OUT/shave12"
 # Run-time cap of the monitor: about 60 s instead of 20 (0x03000000 polls), so a whole run fits; 0x5A000000 is 10 minutes, 0 is
 # no cap, for programs that keep the stick (it still resets itself after about 18 s without a request or a USB event).
 [ "${ABS_POLLS:-}" != 0 ] || DEFS+=(--defsym NO_ABS_CAP=1)
+# address of the chip's watchdog, see usb/usbmon.s
+[ -z "${WATCHDOG:-}" ] || DEFS+=(--defsym "WATCHDOG=$WATCHDOG")
 "$MC" --triple=sparcel -filetype=obj --defsym ABS_POLLS="${ABS_POLLS:-0x09000000}" "${DEFS[@]}" usb/usbmon.s -o "$OUT/usbmon.o"
 "$OUT/shave12" link "$OUT/usbmon.o" 0x70180000 .text "$OUT/usbmon.bin"
 "$OUT/shave12" stream "$OUT/usbmon.bin" 0x70180000 "$OUT/usbmon.mvcmd"
