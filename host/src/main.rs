@@ -8,8 +8,9 @@
 //!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
 //!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         neural networks (host/src/net.rs)
 //!   shave12 trial|fuzz STREAM PAYLOAD [..]             the chip against the model, program by program (host/src/trial.rs)
+//!   shave12 speed STREAM PAYLOAD                       waiting times of the memory (host/src/speed.rs)
 //!
-//! For `run`, `lab`, `net`, `trial` and `fuzz` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
+//! For `run`, `lab`, `net`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
 //! (host/src/leon.rs).
 
@@ -20,6 +21,7 @@ mod leon;
 mod link;
 mod monitor;
 mod net;
+mod speed;
 mod stages;
 mod trial;
 mod usb;
@@ -128,6 +130,7 @@ fn main() -> ExitCode {
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)?))(),
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
+        ["speed", stream, payload, ..] => connected(stream, payload, |m| speed::run(m, o.power)),
         ["trial", stream, payload, file, ref names @ ..] => {
             let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
             connected(stream, payload, |m| trial::trial(m, o.power, file, &names))
@@ -168,6 +171,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | net .. | trial .. | fuzz .. | lab .. | socket .. | link .. | stream ..");
+    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | net .. | trial .. | fuzz .. | speed .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }

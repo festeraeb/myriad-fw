@@ -102,18 +102,20 @@ fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), roo
     found
 }
 
+/// The options with what was chosen, and the plan they lead to.
+type Found = (Options, Vec<Store>, Vec<Step>, Layout);
+
 /// Strips (and tensors of 1 byte per value) with which everything fits, for the least work.
-pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<(Options, Vec<Store>, Vec<Step>, Layout)> {
+pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<Found> {
     // only a max pool writes bytes, and only convolutions read them
     let (whole, plain) = arrange(net, ranges, o)?;
     let small: Vec<String> = plain.iter().filter(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_))).map(|s| s.dst).filter(|&t| {
         whole[t].border == [0; 4] && plain.iter().filter(|s| s.src == t).all(|s| matches!(net.layers[s.layer].op, Op::Conv { depthwise: false, .. }))
     }).map(|t| whole[t].name.clone()).collect();
-    let mut found: Option<(u64, (Options, Vec<Store>, Vec<Step>, Layout))> = None;
-    let mut why = String::new();
-    // all sets of such tensors, the empty one first
-    for set in 0..1u32 << small.len().min(4) {
+    // one set of such tensors: what it costs, and all that belongs to it
+    let with = |set: u32| -> R<(u64, Found)> {
         let bytes: Vec<String> = small.iter().enumerate().filter(|(k, _)| set >> k & 1 != 0).map(|(_, t)| t.clone()).collect();
+        let mut why = String::new();
         // less room than there is, when the pieces do not fit into each other
         for less in 0..8 {
             let mut p = Options { bytes: bytes.clone(), ..o.clone() };
@@ -121,19 +123,29 @@ pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options)
                 Ok(r) => {
                     // values of 1 byte are less exact: they must save a twentieth of the work
                     let c = cost(net, &r.1) + cost(net, &r.1) / 20 * bytes.len() as u64;
-                    if found.as_ref().is_none_or(|f| c < f.0) {
-                        found = Some((c, (p, r.0, r.1, r.2)));
-                    }
-                    break;
+                    return Ok((c, (p, r.0, r.1, r.2)));
                 }
                 Err(e) => why = e,
             }
         }
-        if found.as_ref().is_some_and(|f| f.1 .0.strips.is_empty() && f.1 .0.bytes.is_empty()) {
-            break;
-        }
+        Err(why)
+    };
+    let none = with(0);
+    if none.as_ref().is_ok_and(|f| f.1 .0.strips.is_empty()) {
+        return none.map(|f| f.1);
     }
-    found.map(|f| f.1).ok_or(format!("the network does not fit: {why}"))
+    let sets: Vec<u32> = (1..1 << small.len().min(4)).collect();
+    let mut all = vec![none];
+    for some in sets.chunks(8) {
+        all.extend(std::thread::scope(|s| {
+            let started: Vec<_> = some.iter().map(|&set| s.spawn({ let with = &with; move || with(set) })).collect();
+            started.into_iter().map(|t| t.join().unwrap_or(Err("the search failed".into()))).collect::<Vec<_>>()
+        }));
+    }
+    let why = all.iter().filter_map(|r| r.as_ref().err()).next_back().cloned().unwrap_or_default();
+    // the first of equal ones
+    let best = all.into_iter().flatten().reduce(|a, b| if b.0 < a.0 { b } else { a });
+    best.map(|f| f.1).ok_or(format!("the network does not fit: {why}"))
 }
 
 /// Add strips to `o` wherever more than the room is needed; they leave `less` + 1 thirty-seconds of it aside.
