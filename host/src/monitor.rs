@@ -130,6 +130,17 @@ impl<L: Link> Monitor<L> {
         to_words(&reply).first().copied().ok_or(format!("reply of {} bytes instead of a word", reply.len()))
     }
 
+    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while: about 14 seconds, which was not
+    /// measured. Whoever wants the stick to stay as it is between two pieces of work calls this every 5 seconds.
+    pub fn echo(&mut self) -> R<()> {
+        if self.link.model() {
+            return Ok(());
+        }
+        // no request begins with a byte from 0x80 on
+        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
+        if self.link.ask(&hello)? == hello { Ok(()) } else { Err("the monitor does not echo what we send".into()) }
+    }
+
     pub fn peek(&mut self, at: u32) -> R<u32> {
         self.word(&request(b'P', &[at]))
     }

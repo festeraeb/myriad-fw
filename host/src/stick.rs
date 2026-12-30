@@ -97,15 +97,9 @@ impl Stick {
         Ok(s)
     }
 
-    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while: about 14 seconds, which was not
-    /// measured. Whoever wants the stick to stay as it is between two pieces of work calls this every 5 seconds.
+    /// See [`Monitor::echo`].
     pub fn echo(&mut self) -> R<()> {
-        if self.m.link.model() {
-            return Ok(());
-        }
-        // no request begins with a byte from 0x80 on
-        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
-        if self.m.link.ask(&hello)? == hello { Ok(()) } else { Err("the monitor does not echo what we send".into()) }
+        self.m.echo()
     }
 
     /// What a model saw that a real chip would have done wrong with our programs.

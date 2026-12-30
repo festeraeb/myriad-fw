@@ -78,7 +78,7 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 - One line of JSON per picture: `{"file":..,"picture":0,"ms":..,"found":[{"name":"dog","score":0.93,"box":[left,top,right,bottom]}]}`. Boxes are in pixels of the photo.
 - `save=FOLDER` also writes the pictures with the boxes drawn in.
 - `--power-on` switches on the power islands of the cores; without it the program stops when they are off.
-- Nothing is written to the stick for good. After the program ends the stick is back in its boot ROM.
+- Nothing is written to the stick for good. After the program ends the stick is back in its boot ROM; when it was stopped with Ctrl-C or killed, some seconds later.
 
 ## 6. How exact
 
