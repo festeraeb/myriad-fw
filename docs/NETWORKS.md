@@ -71,7 +71,7 @@ The model computes with 16-bit floats like the chip. It does not know how long t
 | Network | Cycles on the stick | In the model | One picture, both transfers included |
 |---|---|---|---|
 | digits | 116,000 | 36,500 | 0.8 ms |
-| person or not | 451,000 | 163,000 | 2.1 ms |
+| person or not | 451,000 | 166,000 | 2.1 ms |
 | SqueezeNet 1.1 (`top`) | 10.6 million | 5.8 million | 23 ms |
 | our camera network, 320 x 192 (`top`) | 10.6 million | 5.7 million | 25 ms |
 

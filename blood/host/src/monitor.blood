@@ -36,8 +36,8 @@ const PACKET: u64 = 512
 /// Loops of the LEON until it gives up a job or a stop of a network, about 0.1 to 1 s; every program here needs far less than
 /// 10 ms.
 const WAIT_LOOPS: u32 = 1_000_000
-/// Low word of the chip's running counter.
-const TIMER: u32 = 0x10F2_00E8
+/// The counter to read at every stop. 0: the LEON counts the turns of its waiting loop, 38 cycles each; the one at 0x10F200E8 stands still on our stick.
+const TIMER: u32 = 0
 
 /// A command: its letter, three zero bytes, then words.
 fn command(letter: u8, words: [u32]) -> Vec<u8> {
