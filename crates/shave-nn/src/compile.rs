@@ -167,6 +167,8 @@ pub(crate) struct Step {
     pub dst: usize,
     /// First channel and row that is written.
     pub to: (usize, usize),
+    /// The row of the whole tensor it begins with.
+    pub row: usize,
     pub out: Shape,
     pub win: Windows,
 }
@@ -208,7 +210,7 @@ fn lower(net: &Net) -> R<(Vec<Store>, Vec<Step>)> {
         let Window { kh, kw, sh, sw, pad } = *win;
         let ((src, from), (dst, channel)) = (place[l.inputs[0]], place[l.output]);
         let win = Windows { kh, kw, sh, sw, top: -(pad[0] as i64), left: -(pad[1] as i64) };
-        steps.push(Step { layer: n, src, from, dst, to: (channel, 0), out: net.tensors[l.output].1, win });
+        steps.push(Step { layer: n, src, from, dst, to: (channel, 0), row: 0, out: net.tensors[l.output].1, win });
     }
     // the input is the first store, the output the second in what follows
     let (a, b) = (place[net.input].0, place[net.output].0);
@@ -494,13 +496,13 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
             w.wait(flags)?;
             w.halt()?;
             open.clear();
-            let whole = s.to.1 == 0 && s.out.h == net.tensors[l.output].1.h;
-            let port = Port { view: b, shape: net.tensors[l.output].1, factor: dst.factor, memory: (dst.begin(), dst.size) };
-            stops.push(Stop { name: l.name.clone(), work, tensor: whole.then_some((l.output, port)) });
+            let part = if s.out.h == net.tensors[l.output].1.h { String::new() } else { format!(" rows {} to {}", s.row, s.row + s.out.h - 1) };
+            let port = Port { view: b, shape: s.out, factor: dst.factor, memory: (dst.begin(), dst.size) };
+            stops.push(Stop { name: l.name.clone() + &part, work, made: Some((l.output, s.row, port)) });
         } else if let Some(all) = stops.last_mut() {
             all.work += work;
         } else {
-            stops.push(Stop { name: "all".into(), work, tensor: None });
+            stops.push(Stop { name: "all".into(), work, made: None });
         }
     }
     if !o.timing {

@@ -48,6 +48,7 @@ pub(crate) fn cut(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: u
             let mut t = s.clone();
             t.out.h = (to - from) as usize;
             t.to.1 = (from - base(s.dst)) as usize;
+            t.row = from as usize;
             t.win.top += from * s.win.sh as i64 - base(s.src);
             t.src = *own.get(&s.src).unwrap_or(&s.src);
             t.dst = *own.get(&s.dst).unwrap_or(&s.dst);

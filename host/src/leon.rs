@@ -5,7 +5,7 @@
 use crate::board::Board;
 use crate::monitor::{to_words, Link};
 use crate::usb::R;
-use shave_ctl::{Bus, CMX};
+use shave_ctl::{Bus, CMX, SLICES_END};
 
 /// Where the boot ROM puts the monitor and starts it.
 const LOADED: u32 = 0x7018_0000;
@@ -241,6 +241,9 @@ impl Whole {
         if a >= CMX {
             if a - CMX > 0x20_0000 - size {
                 return Err(format!("trap: load from {a:#010x}"));
+            }
+            if a < SLICES_END {
+                self.board.finish();
             }
             return Ok(self.board.machine.bytes(a, size as usize).iter().rev().fold(0, |v, &b| v << 8 | b as u32));
         }

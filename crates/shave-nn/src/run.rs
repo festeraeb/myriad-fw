@@ -35,23 +35,29 @@ pub fn run(chip: &mut dyn Chip, image: &Image, picture: &[u8]) -> R<(Vec<f32>, V
     Ok((image.output.values(&out), cycles))
 }
 
-/// Largest difference of every tensor from `want`, stop by stop: name, difference, largest value.
+/// Largest difference of what every step computed from `want`: name, difference, largest value.
 pub fn compare(chip: &mut dyn Chip, image: &Image, picture: &[u8], want: &[Vec<f32>]) -> R<Vec<(String, f32, f32)>> {
     let (at, b) = image.input.picture(picture)?;
     chip.write(at, &b)?;
     let mut out = vec![];
     for (k, s) in image.steps.iter().enumerate() {
         chip.go(image, (k == 0).then_some(image.list))?;
-        let Some((t, port)) = &s.tensor else { continue };
+        let Some((t, row, port)) = &s.made else { continue };
         let got = port.values(&chip.read(port.view.at, port.span())?);
-        let far = got.iter().zip(&want[*t]).map(|(a, b)| (a - b).abs()).fold(0.0f32, |m, x| if x.is_nan() { x } else { m.max(x) });
-        out.push((s.name.clone(), far, want[*t].iter().fold(0.0f32, |m, x| m.max(x.abs()))));
+        let (h, w) = (port.shape.h, port.shape.w);
+        let plane = want[*t].len() / port.shape.c;
+        let part = (0..got.len()).map(|n| want[*t][n / (h * w) * plane + row * w + n % (h * w)]);
+        let (far, top) = got.iter().zip(part).fold((0.0f32, 0.0f32), |(far, top), (a, b)| {
+            let d = (a - b).abs();
+            (if d.is_nan() || far.is_nan() { f32::NAN } else { far.max(d) }, top.max(b.abs()))
+        });
+        out.push((s.name.clone(), far, top));
     }
     Ok(out)
 }
 
-/// The same picture on two chips: stop by stop the name, the bytes of the finished tensor and how many of them differ,
-/// and the cycles of both.
+/// The same picture on two chips: step by step the name, the bytes it computed and how many of them differ, and the cycles
+/// of both.
 pub struct Same {
     pub name: String,
     pub bytes: usize,
@@ -66,13 +72,9 @@ pub fn same(a: &mut dyn Chip, b: &mut dyn Chip, image: &Image, picture: &[u8]) -
     image.steps.iter().enumerate().map(|(k, s)| {
         let list = (k == 0).then_some(image.list);
         let cycles = [a.go(image, list)?, b.go(image, list)?];
-        let (bytes, different) = match &s.tensor {
-            None => (0, 0),
-            Some((_, port)) => {
-                let (x, y) = (a.read(port.view.at, port.span())?, b.read(port.view.at, port.span())?);
-                (x.len(), x.iter().zip(&y).filter(|(x, y)| x != y).count())
-            }
-        };
+        let (_, _, port) = s.made.as_ref().ok_or("the image does not say what its steps compute: compile it with timing")?;
+        let (x, y) = (port.own(&a.read(port.view.at, port.span())?), port.own(&b.read(port.view.at, port.span())?));
+        let (bytes, different) = (x.len(), x.iter().zip(&y).filter(|(x, y)| x != y).count());
         Ok(Same { name: s.name.clone(), bytes, different, cycles })
     }).collect()
 }

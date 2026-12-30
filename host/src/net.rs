@@ -5,7 +5,7 @@
 //!   shave12 net model - FOLDER [N] [options]                        the same without a stick
 //!
 //! FOLDER is a test network (`shave_nn::folder`). Options: those of the compiler (`shave_nn::compile::Options`),
-//! `exact` compares every tensor with the model byte by byte, `calibrate=N`.
+//! `exact` compares what every step computes with the model byte by byte, `calibrate=N`.
 
 use crate::board::Board;
 use crate::monitor::{name, Link, Monitor, Programs};
@@ -80,13 +80,15 @@ impl Job {
         let folder = Folder::open(*args.first().ok_or("which folder?")?)?;
         let pictures = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1);
         let mut o = compile::Options::from_words(args[1..].iter().copied())?;
+        let exact = args.contains(&"exact");
+        o.timing |= exact;
         if LEON > SLICES_END {
             o.more.push((SLICES_END, LEON));
         }
         let n = args.iter().find_map(|a| a.strip_prefix("calibrate=")).map(|n| n.parse().map_err(|_| "calibrate")).transpose()?;
         let image = folder.compile(&folder.ranges(n)?, &o)?;
         println!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
-        Ok(Job { folder, image, pictures, exact: args.contains(&"exact") })
+        Ok(Job { folder, image, pictures, exact })
     }
 
     pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
@@ -96,12 +98,13 @@ impl Job {
         if self.exact {
             let mut model = Board::new().machine;
             run::load(&mut model, &self.image)?;
-            let mut wrong = 0;
+            let (mut wrong, mut bytes) = (0, 0);
             for s in run::same(m, &mut model, &self.image, &f.picture(0)?)? {
                 println!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
                 wrong += s.different;
+                bytes += s.bytes;
             }
-            println!("{}", if wrong == 0 { "every tensor is exactly what the model computes" } else { "NOT what the model computes" });
+            println!("{}", if wrong == 0 { format!("all {bytes} bytes of all steps are what the model computes") } else { format!("NOT what the model computes: {wrong} of {bytes} bytes") });
         }
         let (mut score, mut whole, mut cycles) = (Score::default(), 0.0, vec![]);
         for k in 0..self.pictures {

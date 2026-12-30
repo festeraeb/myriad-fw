@@ -43,6 +43,11 @@ impl Port {
         }
         Ok((begin, out))
     }
+    /// The bytes of the values alone, from the bytes at `view.at`: what lies between the pixels belongs to others.
+    pub fn own(&self, b: &[u8]) -> Vec<u8> {
+        let (s, v) = (self.shape, self.view);
+        (0..s.h * s.w).flat_map(|k| &b[k / s.w * v.row as usize + k % s.w * v.pixel as usize..][..s.c * v.size() as usize]).copied().collect()
+    }
     /// True values in the order channel, row, column from the bytes at `view.at`.
     pub fn values(&self, b: &[u8]) -> Vec<f32> {
         let (s, v) = (self.shape, self.view);
@@ -61,8 +66,8 @@ pub struct Stop {
     pub name: String,
     /// Multiply-adds of its convolutions.
     pub work: u64,
-    /// The tensor of the network that is complete now, and where it lies until something else needs the memory.
-    pub tensor: Option<(usize, Port)>,
+    /// What was computed: the tensor, the first of its rows, and where they lie until something else needs the memory.
+    pub made: Option<(usize, usize, Port)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -207,7 +212,7 @@ impl Image {
         let mut lines = text.lines();
         let steps = (0..stops).map(|k| {
             let w = HEAD + 2 * parts + 2 * k;
-            Ok(Stop { name: lines.next().ok_or_else(short)?.into(), work: word(w)? as u64 | (word(w + 1)? as u64) << 32, tensor: None })
+            Ok(Stop { name: lines.next().ok_or_else(short)?.into(), work: word(w)? as u64 | (word(w + 1)? as u64) << 32, made: None })
         }).collect::<R<_>>()?;
         let image = Image {
             parts: list,
@@ -248,7 +253,7 @@ mod tests {
             stop: 32,
             flags: CMX + 0x400,
             list: CMX + 0x500,
-            steps: vec![Stop { name: "all of it".into(), work: 5 << 33, tensor: None }],
+            steps: vec![Stop { name: "all of it".into(), work: 5 << 33, made: None }],
             notes: vec![("class".into(), "a cat, or \"two\"".into())],
         }
     }

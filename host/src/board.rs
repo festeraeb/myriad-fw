@@ -30,7 +30,7 @@ impl Board {
     }
 
     /// The LEON looks after the SHAVEs: they have had all the time they needed.
-    fn finish(&mut self) {
+    pub fn finish(&mut self) {
         if let Err(e) = self.machine.run(300_000_000) {
             self.faults.push(e);
             self.machine.cores.iter_mut().for_each(|c| c.stopped = c.stopped.or(Some(0)));
@@ -45,6 +45,10 @@ fn shave_of(a: u32) -> Option<(usize, u32)> {
 impl Bus for Board {
     fn rd(&mut self, a: u32) -> u32 {
         if a >= CMX {
+            // a program may wait for a word in memory
+            if a < SLICES_END {
+                self.finish();
+            }
             return if self.in_memory(a, 4) { to_words(self.machine.bytes(a, 4))[0] } else { 0 };
         }
         match shave_of(a) {
