@@ -15,6 +15,7 @@ use shave_nn::folder::{top, Folder, Score};
 use shave_nn::image::Image;
 use shave_nn::run::{self, Chip};
 use shave_nn::compile;
+use std::io::{Read, Write};
 use std::time::Instant;
 
 /// Low word of the running counter; 0 as long as we do not know it.
@@ -66,6 +67,37 @@ pub fn start<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<f64> 
         }
     }
     Ok(ms)
+}
+
+/// A compiled network from its file.
+pub fn network(file: &str) -> R<Image> {
+    Image::from_bytes(&crate::stick::read(file)?).map_err(|e| format!("{file}: {e}"))
+}
+
+/// Pictures from standard input, answers to standard output, until there are no more. A picture has the size the network
+/// wants, 1 byte per value, colours of a pixel together; an answer is all its numbers as 32-bit floats, low byte first, in
+/// the order channel, row, column.
+pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<()> {
+    start(m, image, power)?;
+    let (mut from, mut to) = (std::io::stdin().lock(), std::io::BufWriter::new(std::io::stdout().lock()));
+    let (mut n, t) = (0, Instant::now());
+    loop {
+        let mut picture = vec![];
+        let size = image.input.shape.count();
+        from.by_ref().take(size as u64).read_to_end(&mut picture).map_err(|e| e.to_string())?;
+        if picture.is_empty() {
+            break;
+        }
+        if picture.len() < size {
+            return Err(format!("picture {n} is cut off: {} bytes of {size}", picture.len()));
+        }
+        let (y, _) = run::run(m, image, &picture)?;
+        y.iter().try_for_each(|v| to.write_all(&v.to_le_bytes())).map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    to.flush().map_err(|e| e.to_string())?;
+    tell!("{n} pictures in {:.1} s", t.elapsed().as_secs_f64());
+    Ok(())
 }
 
 pub struct Job {

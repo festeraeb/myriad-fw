@@ -8,11 +8,12 @@
 //!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
 //!   shave12 look STREAM PAYLOAD NETWORK [FILE..]       what a network sees in pictures and films (host/src/look.rs)
 //!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         a network against the answers of another program (host/src/net.rs)
+//!   shave12 raw STREAM PAYLOAD NETWORK < IN > OUT      pictures and answers as plain numbers, for other programs (host/src/net.rs)
 //!   shave12 trial|fuzz STREAM PAYLOAD [..]             the chip against the model, program by program (host/src/trial.rs)
 //!   shave12 speed STREAM PAYLOAD                       waiting times of the memory (host/src/speed.rs)
 //!   shave12 manners MONITOR                            the monitor as built, in the model, with odd requests (host/src/leon.rs)
 //!
-//! For `run`, `lab`, `look`, `net`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
+//! For `run`, `lab`, `look`, `net`, `raw`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
 //! (host/src/leon.rs).
 
@@ -82,6 +83,8 @@ fn main() -> ExitCode {
         // its standard output is for programs
         ["look", stream, payload, ref rest @ ..] => look::Job::new(rest)
             .and_then(|job| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| job.run(m, o.power))),
+        ["raw", stream, payload, file, ..] => net::network(file)
+            .and_then(|image| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| net::raw(m, &image, o.power))),
         ["socket", path, payload, ..] => {
             say!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));
@@ -112,6 +115,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    tell!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
+    tell!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | raw .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }

@@ -114,7 +114,7 @@ pub struct Job {
 impl Job {
     pub fn new(args: &[&str]) -> R<Job> {
         let file = args.first().ok_or("which network?")?;
-        let mut job = Job { eye: Eye::new(Image::from_bytes(&crate::stick::read(file)?).map_err(|e| format!("{file}: {e}"))?)?, files: vec![], fps: None, save: None };
+        let mut job = Job { eye: Eye::new(net::network(file)?)?, files: vec![], fps: None, save: None };
         for a in &args[1..] {
             match a.split_once('=') {
                 Some(("fps", n)) if n.parse::<f32>().is_ok_and(|n| n > 0.0) => job.fps = Some(format!("fps={n}")),
