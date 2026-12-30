@@ -70,8 +70,30 @@ struct Build<'a> {
     net: Net,
     /// ONNX name to tensor; several names may mean the same one.
     ids: HashMap<String, usize>,
-    /// How many nodes read a name.
-    uses: HashMap<&'a str, usize>,
+    /// Sizes of a name in the file: those of its tensor, or others after a reshape.
+    sizes: HashMap<String, Vec<usize>>,
+    /// How many nodes read the numbers behind a name.
+    uses: HashMap<String, usize>,
+    /// The tensor that goes into the softmax, and the names of what comes out.
+    soft: Option<usize>,
+    behind: Vec<String>,
+}
+
+/// `want` of a reshape: 0 stays as it is, -1 is what is left.
+fn reshaped(from: &[usize], want: &[i64]) -> Option<Vec<usize>> {
+    let count: usize = from.iter().product();
+    let mut to: Vec<usize> = vec![];
+    for (k, &d) in want.iter().enumerate() {
+        to.push(match d {
+            0 => *from.get(k)?,
+            -1 => 1,
+            _ => usize::try_from(d).ok()?,
+        });
+    }
+    if let Some(k) = want.iter().position(|&d| d == -1) {
+        to[k] = count / to.iter().product::<usize>().max(1);
+    }
+    (to.iter().product::<usize>() == count).then_some(to)
 }
 
 fn window(n: &Node, k: (usize, usize), input: Shape) -> R<Window> {
@@ -118,11 +140,29 @@ impl<'a> Build<'a> {
     fn tensor(&mut self, name: &str, s: Shape) -> usize {
         self.net.tensors.push((name.into(), s));
         self.ids.insert(name.into(), self.net.tensors.len() - 1);
+        self.sizes.insert(name.into(), vec![1, s.c, s.h, s.w]);
         self.net.tensors.len() - 1
     }
-    fn id(&self, n: &Node, k: usize) -> R<usize> {
+    /// Input `k` as a list of numbers: its tensor, and its sizes in the file.
+    fn list(&self, n: &Node, k: usize) -> R<(usize, &[usize])> {
         let name = n.inputs.get(k).ok_or(format!("{}: input {k} is missing", n.name))?;
-        self.ids.get(name).copied().ok_or(format!("{} ({}): its input {name} is not computed by a layer we know", n.name, n.op))
+        if self.behind.contains(name) {
+            return Err(format!("{} ({}): nothing can follow a softmax", n.name, n.op));
+        }
+        let id = self.ids.get(name).ok_or(format!("{} ({}): its input {name} is not computed by a layer we know", n.name, n.op))?;
+        Ok((*id, &self.sizes[name]))
+    }
+    /// Input `k` as channels, rows and columns.
+    fn id(&self, n: &Node, k: usize) -> R<usize> {
+        let (id, sizes) = self.list(n, k)?;
+        let s = self.net.tensors[id].1;
+        if sizes == [1, s.c, s.h, s.w] || (s.h * s.w == 1 && sizes == [1, s.c]) {
+            return Ok(id);
+        }
+        Err(format!("{} ({}): its input was reshaped from {} to {sizes:?}; only a matrix product or a softmax can follow", n.name, n.op, dims(s)))
+    }
+    fn channels(&self, n: &Node) -> R<usize> {
+        Ok(self.net.tensors[self.id(n, 0)?].1.c)
     }
     fn constant(&self, n: &Node, k: usize) -> R<&'a Tensor> {
         let name = n.inputs.get(k).ok_or(format!("{}: input {k} is missing", n.name))?;
@@ -138,15 +178,38 @@ impl<'a> Build<'a> {
     /// The convolution that made input 0 of `n`, if nothing else reads it: the place to fold `n` into.
     fn before(&mut self, n: &Node) -> R<&mut Layer> {
         let id = self.id(n, 0)?;
-        if self.uses.get(n.inputs[0].as_str()).copied().unwrap_or(0) != 1 {
+        if self.uses.get(&n.inputs[0]).copied().unwrap_or(0) != 1 {
             return Err(format!("{} ({}): its input is read by other nodes too", n.name, n.op));
         }
         self.net.layers.iter_mut().find(|l| l.output == id && matches!(l.op, Op::Conv { .. }))
             .ok_or(format!("{} ({}) does not follow a convolution", n.name, n.op))
     }
-    /// The same tensor under another name.
-    fn alias(&mut self, n: &Node, id: usize) {
-        self.ids.insert(n.outputs[0].clone(), id);
+    /// Weights and bias of the convolution before `n`, which has no activation yet.
+    fn sums(&mut self, n: &Node) -> R<(&mut [f32], &mut [f32])> {
+        let what = format!("{} ({})", n.name, n.op);
+        match &mut self.before(n)?.op {
+            Op::Conv { weights, bias, lo: f32::NEG_INFINITY, hi: f32::INFINITY, .. } => Ok((weights, bias)),
+            _ => Err(format!("{what}: after an activation it is not supported")),
+        }
+    }
+    /// The same tensor under another name, with other sizes if there are any.
+    fn alias(&mut self, n: &Node, id: usize, sizes: Option<Vec<usize>>) {
+        let (from, to) = (&n.inputs[0], &n.outputs[0]);
+        let others = self.uses.get(from).map_or(0, |u| u.saturating_sub(1));
+        *self.uses.entry(to.clone()).or_default() += others;
+        let sizes = sizes.unwrap_or_else(|| self.sizes[from].clone());
+        self.sizes.insert(to.clone(), sizes);
+        self.ids.insert(to.clone(), id);
+    }
+    /// Numbers of attribute `name`, or of input 1 (where newer files have them), with negative ones counted from `n` down.
+    fn axes(&self, n: &Node, rank: usize) -> R<Option<Vec<usize>>> {
+        let given = match n.ints("axes") {
+            Some(a) => a.to_vec(),
+            None if n.inputs.get(1).is_some_and(|x| !x.is_empty()) => self.constant(n, 1)?.ints.clone(),
+            None => return Ok(None),
+        };
+        let one = |a: i64| usize::try_from(if a < 0 { a + rank as i64 } else { a }).ok().filter(|&a| a < rank);
+        given.iter().map(|&a| one(a)).collect::<Option<Vec<usize>>>().map(Some).ok_or(format!("{}: axes {given:?} of {rank}", n.name))
     }
     /// Convolution over the whole input: a matrix product, `at(output, input)` in the order channel, row, column.
     fn full(&mut self, n: &Node, input: usize, outs: usize, at: impl Fn(usize, usize) -> f32, bias: Vec<f32>) {
@@ -173,7 +236,10 @@ impl<'a> Build<'a> {
                 if i * groups != s.c || (depthwise && (groups != s.c || o != s.c)) {
                     return Err(format!("{}: {o} x {i} channels in {groups} groups on {} inputs is not supported", n.name, s.c));
                 }
-                let bias = if n.inputs.len() > 2 { self.constant(n, 2)?.data.clone() } else { vec![0.0; o] };
+                let bias = if n.inputs.get(2).is_some_and(|x| !x.is_empty()) { self.constant(n, 2)?.data.clone() } else { vec![0.0; o] };
+                if bias.len() != o || w.data.len() != o * i * kh * kw {
+                    return Err(format!("{}: {} weights and {} numbers to add for {o} channels", n.name, w.data.len(), bias.len()));
+                }
                 let win = window(n, (kh, kw), s)?;
                 let op = Op::Conv { win, depthwise, weights: w.data.clone(), bias, lo: f32::NEG_INFINITY, hi: f32::INFINITY };
                 self.layer(n, op, vec![input], win.over(s, o)?);
@@ -181,27 +247,36 @@ impl<'a> Build<'a> {
             "BatchNormalization" => {
                 let c: Vec<Vec<f32>> = (1..5).map(|k| self.constant(n, k).map(|t| t.data.clone())).collect::<R<_>>()?;
                 let eps = n.attributes.get("epsilon").map_or(1e-5, |a| a.f);
-                let l = self.before(n)?;
-                let Op::Conv { weights, bias, .. } = &mut l.op else { return Err("not a convolution".into()) };
+                let id = self.id(n, 0)?;
+                let (weights, bias) = self.sums(n)?;
+                if c.iter().any(|x| x.len() != bias.len()) {
+                    return Err(format!("{}: not one number for each of {} channels", n.name, bias.len()));
+                }
                 let per = weights.len() / bias.len();
                 for o in 0..bias.len() {
                     let k = c[0][o] / (c[3][o] + eps).sqrt();
                     weights[o * per..][..per].iter_mut().for_each(|w| *w *= k);
                     bias[o] = (bias[o] - c[2][o]) * k + c[1][o];
                 }
-                let id = l.output;
-                self.alias(n, id);
+                self.alias(n, id, None);
             }
-            "Add" if self.is_constant(n, 1) => {
-                let t = self.constant(n, 1)?.data.clone();
-                let l = self.before(n)?;
-                let Op::Conv { bias, .. } = &mut l.op else { return Err("not a convolution".into()) };
-                if t.len() != bias.len() && t.len() != 1 {
-                    return Err(format!("{}: adds {} numbers to {} channels", n.name, t.len(), bias.len()));
+            "Add" if self.is_constant(n, 1) || self.is_constant(n, 0) => {
+                let mut n = n.clone();
+                if self.is_constant(&n, 0) {
+                    n.inputs.swap(0, 1);
                 }
-                bias.iter_mut().enumerate().for_each(|(o, b)| *b += t[o % t.len()]);
-                let id = l.output;
-                self.alias(n, id);
+                let n = &n;
+                let (id, c) = (self.id(n, 0)?, self.channels(n)?);
+                let t = self.constant(n, 1)?;
+                // the sizes count from the last one: a list of c numbers belongs to the columns, unless there are only channels
+                let each = if self.sizes[&n.inputs[0]].len() == 2 { vec![c] } else { vec![c, 1, 1] };
+                let wide: Vec<usize> = t.dims.iter().copied().skip_while(|&d| d == 1).collect();
+                if t.data.is_empty() || !(t.data.len() == 1 || wide == each) {
+                    return Err(format!("{}: adds numbers of size {:?} to {c} channels", n.name, t.dims));
+                }
+                let (_, bias) = self.sums(n)?;
+                bias.iter_mut().enumerate().for_each(|(o, b)| *b += t.data[o % t.data.len()]);
+                self.alias(n, id, None);
             }
             "Relu" | "Clip" => {
                 let bound = |k: usize, name: &str, none: f32| -> R<f32> {
@@ -213,11 +288,15 @@ impl<'a> Build<'a> {
                 let (a, b) = if n.op == "Relu" { (0.0, f32::INFINITY) } else {
                     (bound(1, "min", f32::NEG_INFINITY)?, bound(2, "max", f32::INFINITY)?)
                 };
+                if a.is_nan() || b.is_nan() || a > b {
+                    return Err(format!("{}: from {a} to {b}", n.name));
+                }
                 let l = self.before(n)?;
-                let Op::Conv { lo, hi, .. } = &mut l.op else { return Err("not a convolution".into()) };
-                (*lo, *hi) = (lo.max(a), hi.min(b));
                 let id = l.output;
-                self.alias(n, id);
+                let Op::Conv { lo, hi, .. } = &mut l.op else { return Err("not a convolution".into()) };
+                // right for a second clamp too, also when the two have nothing in common
+                (*lo, *hi) = (lo.clamp(a, b), hi.clamp(a, b));
+                self.alias(n, id, None);
             }
             "MaxPool" | "AveragePool" => {
                 let input = self.id(n, 0)?;
@@ -232,20 +311,37 @@ impl<'a> Build<'a> {
             "GlobalAveragePool" | "ReduceMean" => {
                 let input = self.id(n, 0)?;
                 let s = self.net.tensors[input].1;
+                if n.op == "ReduceMean" {
+                    let mut axes = self.axes(n, self.sizes[&n.inputs[0]].len())?.unwrap_or_default();
+                    axes.sort();
+                    if axes != [2, 3] {
+                        return Err(format!("{}: only an average of rows and columns is supported, not of {axes:?}", n.name));
+                    }
+                }
                 let win = Window { kh: s.h, kw: s.w, sh: 1, sw: 1, pad: [0; 4] };
                 self.layer(n, Op::AvgPool(win), vec![input], Shape { c: s.c, h: 1, w: 1 });
+                if n.op == "ReduceMean" && n.int("keepdims", 1) == 0 {
+                    self.sizes.insert(n.outputs[0].clone(), vec![1, s.c]);
+                }
             }
             "Concat" => {
                 let inputs: Vec<usize> = (0..n.inputs.len()).map(|k| self.id(n, k)).collect::<R<_>>()?;
                 let s: Vec<Shape> = inputs.iter().map(|&i| self.net.tensors[i].1).collect();
-                if n.int("axis", 1) != 1 || s.iter().any(|x| (x.h, x.w) != (s[0].h, s[0].w)) {
+                let rank = self.sizes[&n.inputs[0]].len();
+                if ![1, 1 - rank as i64].contains(&n.int("axis", 1)) || s.iter().any(|x| (x.h, x.w) != (s[0].h, s[0].w)) {
                     return Err(format!("{}: only channels can be joined", n.name));
                 }
                 self.layer(n, Op::Concat, inputs, Shape { c: s.iter().map(|x| x.c).sum(), ..s[0] });
+                if rank == 2 {
+                    self.sizes.insert(n.outputs[0].clone(), vec![1, s.iter().map(|x| x.c).sum()]);
+                }
             }
             "Gemm" | "MatMul" => {
-                let input = self.id(n, 0)?;
-                let count = self.net.tensors[input].1.count();
+                let (input, sizes) = self.list(n, 0)?;
+                let count = sizes.last().copied().unwrap_or(0);
+                if count != self.net.tensors[input].1.count() {
+                    return Err(format!("{}: a matrix product with inputs of size {sizes:?}; only with one list of numbers", n.name));
+                }
                 let w = self.constant(n, 1)?;
                 let &[a, b] = &w.dims[..] else { return Err(format!("{}: matrix of size {:?}", n.name, w.dims)) };
                 let turned = n.int("transB", 0) != 0;
@@ -255,18 +351,62 @@ impl<'a> Build<'a> {
                 }
                 let k = |name: &str| n.attributes.get(name).map_or(1.0, |x| x.f);
                 let (alpha, beta) = (k("alpha"), k("beta"));
-                let bias = if n.inputs.len() > 2 { self.constant(n, 2)?.data.iter().map(|x| x * beta).collect() } else { vec![0.0; outs] };
+                let c = if n.inputs.get(2).is_some_and(|x| !x.is_empty()) { self.constant(n, 2)?.data.clone() } else { vec![0.0] };
+                if w.data.len() != ins * outs || ![1, outs].contains(&c.len()) {
+                    return Err(format!("{}: {} weights and {} numbers to add for {outs} outputs", n.name, w.data.len(), c.len()));
+                }
+                let bias = (0..outs).map(|o| beta * c[o % c.len()]).collect();
                 self.full(n, input, outs, |o, i| alpha * w.data[if turned { o * ins + i } else { i * outs + o }], bias);
+                self.sizes.insert(n.outputs[0].clone(), vec![1, outs]);
             }
-            // the order channel, row, column stays, so these only give the tensor another name
+            // the order channel, row, column stays, so these only give the tensor another name and other sizes
             "Reshape" | "Flatten" | "Dropout" | "Identity" | "Squeeze" | "Unsqueeze" => {
-                let id = self.id(n, 0)?;
-                self.alias(n, id);
+                let name = n.inputs.first().cloned().unwrap_or_default();
+                if self.behind.contains(&name) {
+                    self.behind.push(n.outputs[0].clone());
+                    return Ok(());
+                }
+                let (id, from) = self.list(n, 0)?;
+                let to = match n.op.as_str() {
+                    "Reshape" => {
+                        let want = &self.constant(n, 1)?.ints;
+                        reshaped(from, want).ok_or(format!("{}: {from:?} cannot become {want:?}", n.name))?
+                    }
+                    "Flatten" => {
+                        let a = n.int("axis", 1);
+                        let a = usize::try_from(if a < 0 { a + from.len() as i64 } else { a }).unwrap_or(0).min(from.len());
+                        vec![from[..a].iter().product(), from[a..].iter().product()]
+                    }
+                    "Squeeze" => {
+                        let axes = self.axes(n, from.len())?;
+                        let gone = |k: usize| axes.as_ref().map_or(from[k] == 1, |a| a.contains(&k));
+                        (0..from.len()).filter(|&k| !gone(k)).map(|k| from[k]).collect()
+                    }
+                    "Unsqueeze" => {
+                        let new = n.ints("axes").map_or_else(|| self.constant(n, 1).map(|t| t.ints.len()), |a| Ok(a.len()))?;
+                        let axes = self.axes(n, from.len() + new)?.unwrap_or_default();
+                        let mut old = from.iter();
+                        (0..from.len() + new).map(|k| if axes.contains(&k) { 1 } else { old.next().copied().unwrap_or(1) }).collect()
+                    }
+                    _ => from.to_vec(),
+                };
+                if to.iter().product::<usize>() != self.net.tensors[id].1.count() {
+                    return Err(format!("{}: {from:?} cannot become {to:?}", n.name));
+                }
+                self.alias(n, id, Some(to));
             }
             "Softmax" => {
-                self.net.softmax = true;
-                let id = self.id(n, 0)?;
-                self.alias(n, id);
+                // over all numbers there are, which must lie along one axis
+                let (id, sizes) = self.list(n, 0)?;
+                let count = self.net.tensors[id].1.count();
+                let along = |a: i64| sizes.get(usize::try_from(if a < 0 { a + sizes.len() as i64 } else { a }).unwrap_or(9)) == Some(&count);
+                if !n.attributes.get("axis").map_or(along(1) || along(-1), |a| along(a.i)) {
+                    return Err(format!("{}: a softmax of {sizes:?} along one axis; only of one list of numbers", n.name));
+                }
+                if self.soft.replace(id).is_some() {
+                    return Err(format!("{}: a second softmax", n.name));
+                }
+                self.behind.push(n.outputs[0].clone());
             }
             op => return Err(format!("{}: operation {op} is not supported", n.name)),
         }
@@ -287,9 +427,7 @@ impl Net {
                 }
                 ("Reshape", Some(mut t)) => {
                     let want = n.inputs.get(1).and_then(|x| g2.constants.get(x)).map(|x| x.ints.clone()).ok_or("reshape without a size")?;
-                    let count: usize = t.dims.iter().product();
-                    let known: i64 = want.iter().filter(|&&d| d > 0).product();
-                    t.dims = want.iter().map(|&d| if d > 0 { d as usize } else { count / known.max(1) as usize }).collect();
+                    t.dims = reshaped(&t.dims, &want).ok_or(format!("{}: {:?} cannot become {want:?}", n.name, t.dims))?;
                     g2.constants.insert(n.outputs[0].clone(), t);
                 }
                 ("Identity", Some(t)) => {
@@ -303,17 +441,26 @@ impl Net {
             [1, c, h, w] | [c, h, w] => Shape { c, h, w },
             _ => return Err(format!("input of size {dims:?} instead of 1, channels, rows, columns")),
         };
-        let mut uses: HashMap<&str, usize> = HashMap::new();
+        let mut uses: HashMap<String, usize> = HashMap::new();
         for x in g2.nodes.iter().flat_map(|n| &n.inputs).chain(&g2.outputs) {
-            *uses.entry(x).or_default() += 1;
+            *uses.entry(x.clone()).or_default() += 1;
         }
-        let mut b = Build { g: &g2, net: Net::default(), ids: HashMap::new(), uses };
+        let mut b = Build { g: &g2, net: Net::default(), ids: HashMap::new(), sizes: HashMap::new(), uses, soft: None, behind: vec![] };
         b.net.input = b.tensor(name, shape);
         for n in &g2.nodes {
             b.node(n)?;
         }
-        let out = g2.outputs.first().ok_or("the network has no output")?;
-        b.net.output = *b.ids.get(out).ok_or(format!("output {out} is not computed"))?;
+        // several outputs only when they are the same numbers, before and after a softmax
+        let mut outputs: Vec<usize> = vec![];
+        for out in &g2.outputs {
+            let id = if b.behind.contains(out) { b.soft } else { b.ids.get(out).copied() };
+            outputs.push(id.ok_or(format!("output {out} is not computed"))?);
+        }
+        b.net.output = *outputs.first().ok_or("the network has no output")?;
+        if outputs.iter().chain(&b.soft).any(|&o| o != b.net.output) {
+            return Err(format!("the network has more than one output ({}); only one is supported", g2.outputs.join(", ")));
+        }
+        b.net.softmax = b.soft.is_some();
         Ok(b.net)
     }
 
@@ -431,4 +578,84 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
     let e: Vec<f32> = x.iter().map(|v| (v - top).exp()).collect();
     let sum: f32 = e.iter().sum();
     e.iter().map(|v| v / sum).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::Attribute;
+
+    /// A network in a few words, one node each: `Op input,input output name=1,2 ..`; upper case letters are constants.
+    fn build(text: &str, constants: &[(&str, &[usize], &[f32])], input: [usize; 4], outputs: &[&str]) -> R<Net> {
+        let nodes = text.split(';').map(|line| {
+            let mut w = line.split_whitespace();
+            let mut next = || w.next().unwrap_or_default().to_string();
+            let mut n = Node { op: next(), inputs: next().split(',').map(String::from).collect(), outputs: vec![next()], ..Node::default() };
+            for (k, v) in w.filter_map(|x| x.split_once('=')) {
+                let ints: Vec<i64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                n.attributes.insert(k.into(), Attribute { i: ints[0], ints, ..Attribute::default() });
+            }
+            n
+        }).collect();
+        let constant = |&(k, dims, data): &(&str, &[usize], &[f32])| {
+            let ints = data.iter().map(|&x| x as i64).collect();
+            (k.to_string(), Tensor { dims: dims.to_vec(), data: data.to_vec(), ints })
+        };
+        Net::from_onnx(&Graph {
+            nodes,
+            constants: constants.iter().map(constant).collect(),
+            inputs: vec![("x".into(), input.to_vec())],
+            outputs: outputs.iter().map(|o| o.to_string()).collect(),
+        })
+    }
+
+    /// What is folded into a convolution, or only renames a tensor, must be computed in the order of the file or refused.
+    #[test]
+    fn order_of_the_pieces() {
+        let one: &[(&str, &[usize], &[f32])] = &[
+            ("W", &[2, 2, 1, 1], &[1.0, 0.0, 0.0, 1.0]), ("V", &[1, 2, 1, 1], &[1.0, 10.0]), ("H", &[1], &[0.5]), ("P", &[2, 1, 1], &[1.0, 2.0]), ("Q", &[2], &[1.0, 2.0]),
+            ("ONE", &[2], &[1.0, 1.0]), ("NIL", &[2], &[0.0, 0.0]), ("A", &[], &[0.0]), ("B", &[], &[1.0]), ("C", &[], &[2.0]), ("D", &[], &[3.0]),
+            ("S1", &[4], &[1.0, 2.0, 1.0, 2.0]), ("S2", &[4], &[1.0, 1.0, 2.0, 2.0]), ("S3", &[2], &[0.0, -1.0]), ("M", &[4, 1], &[1.0, 1.0, 1.0, 1.0]), ("AX", &[2], &[-1.0, -2.0]),
+        ];
+        // two channels of two columns
+        let x = [-1.0, 0.25, 2.0, 5.0];
+        let run = |text: &str, outputs: &[&str]| build(text, one, [1, 2, 1, 2], outputs).map(|n| n.run(&x).swap_remove(n.output));
+        let good: &[(&str, &[f32])] = &[
+            ("Conv x,W c; Relu c y", &[0.0, 0.25, 2.0, 5.0]),
+            ("Conv x,W c; Add c,H y", &[-0.5, 0.75, 2.5, 5.5]),
+            ("Conv x,W c; Add P,c y", &[0.0, 1.25, 4.0, 7.0]),
+            ("Conv x,W c; BatchNormalization c,Q,Q,NIL,ONE y", &[0.0, 1.25, 6.0, 12.0]),
+            ("Conv x,W c; Clip c,A,B r; Clip r,C,D y", &[2.0; 4]),
+            ("Conv x,W c; Clip c,A,D r; Clip r,B,C y", &[1.0, 1.0, 2.0, 2.0]),
+            ("Conv x,W c; Reshape c,S3 f; Reshape f,S1 g; Conv g,V y", &[19.0, 50.25]),
+            ("Conv x,W c; Flatten c f; Gemm f,M y", &[6.25]),
+            ("Conv x,W c; ReduceMean c m axes=-1,2; Conv m,V y", &[34.625]),
+            ("Conv x,W c; ReduceMean c,AX m keepdims=0; Conv m,W y", &[-0.375, 3.5]),
+        ];
+        for (text, want) in good {
+            let got = run(text, &["y"]).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert!(got.iter().zip(*want).all(|(a, b)| (a - b).abs() < 1e-3) && got.len() == want.len(), "{text}: {got:?} instead of {want:?}");
+        }
+        let refused = [
+            ("Conv x,W c; Relu c r; Add r,H y", "after an activation"),
+            ("Conv x,W c; Relu c r; BatchNormalization r,Q,Q,NIL,ONE y", "after an activation"),
+            ("Conv x,W c; Add c,Q y", "adds numbers of size [2]"),
+            ("Conv x,W c; Identity c d; Relu d r; Concat r,c y", "read by other nodes"),
+            ("Conv x,W c; ReduceMean c y axes=1", "rows and columns"),
+            ("Conv x,W c; ReduceMean c y", "rows and columns"),
+            ("Conv x,W c; Reshape c,S2 r; MaxPool r y kernel_shape=1,1", "reshaped"),
+            ("Conv x,W c; Softmax c y axis=1", "one list of numbers"),
+            ("Conv x,W c; Flatten c f; Softmax f s; Gemm s,M y", "nothing can follow a softmax"),
+        ];
+        for (text, why) in refused {
+            let e = run(text, &["y"]).expect_err(text);
+            assert!(e.contains(why), "{text}: {e}");
+        }
+        // more than one output: only the numbers before and after the softmax
+        let soft = "Conv x,W c; Flatten c f; Softmax f s";
+        assert!(build(soft, one, [1, 2, 1, 2], &["f", "s"]).unwrap().softmax);
+        assert!(build(soft, one, [1, 2, 1, 2], &["s"]).unwrap().softmax);
+        assert!(run("Conv x,W c; Conv c,V y", &["y", "c"]).unwrap_err().contains("more than one output"));
+        assert!(run("Conv x,W c; Conv c,V y; Flatten c f; Softmax f s", &["y"]).unwrap_err().contains("more than one output"));
+    }
 }
