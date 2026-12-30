@@ -47,6 +47,12 @@ fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     both / (area(a) + area(b) - both).max(f32::MIN_POSITIVE)
 }
 
+/// How much of box `a` lies in box `b`.
+fn inside(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let area = |x: &[f32; 4]| (x[2] - x[0]).max(0.0) * (x[3] - x[1]).max(0.0);
+    area(&[a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]) / area(a).max(f32::MIN_POSITIVE)
+}
+
 impl Reader {
     pub fn new(i: &Image) -> R<Reader> {
         let all = |key: &str| i.notes.iter().filter(|n| n.0 == key).map(|n| n.1.clone()).collect::<Vec<_>>();
@@ -88,9 +94,30 @@ impl Reader {
             found.truncate(BEST);
             return found;
         };
+        Self::once(found, b.overlap)
+    }
+
+    /// Several looks at one picture as one: boxes in its pixels, and whether the edge of a look cut the thing off. What is cut
+    /// off and lies in a box of the same class that is not, is that thing: it leaves its score, if that is higher.
+    pub fn join(&self, looks: Vec<(Found, bool)>) -> Vec<Found> {
+        let (cut, mut found): (Vec<_>, Vec<_>) = looks.into_iter().partition(|(_, cut)| *cut);
+        for (f, _) in cut {
+            let whole = found.iter_mut().filter(|(w, cut)| !cut && w.class == f.class).find(|(w, _)| w.area.zip(f.area).is_some_and(|(w, f)| inside(&f, &w) > 0.7));
+            match whole {
+                Some((w, _)) => w.score = w.score.max(f.score),
+                None => found.push((f, true)),
+            }
+        }
+        let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Self::once(found, self.boxes.as_ref().map_or(1.0, |b| b.overlap))
+    }
+
+    /// Of boxes of one class that overlap only the surest.
+    fn once(found: Vec<Found>, most: f32) -> Vec<Found> {
         let mut kept: Vec<Found> = vec![];
         for f in found {
-            let again = |k: &&Found| k.class == f.class && k.area.zip(f.area).is_some_and(|(k, f)| overlap(&k, &f) > b.overlap);
+            let again = |k: &&Found| k.class == f.class && k.area.zip(f.area).is_some_and(|(k, f)| overlap(&k, &f) > most);
             if kept.iter().find(again).is_none() {
                 kept.push(f);
             }
@@ -136,6 +163,22 @@ mod tests {
         let port = |c, h, w| Port { view: View { at: 0, pixel: 0, row: 0, bytes: false }, shape: Shape { c, h, w }, factor: 1.0, memory: (0, 0) };
         let notes = notes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Image { parts: vec![], input: port(3, 32, 64), output: port(c, h, w), code: [0; 12], start: 0, next: 0, stop: 0, flags: 0, list: 0, end: 0, steps: vec![], notes }
+    }
+
+    #[test]
+    fn several_looks_at_one_picture() {
+        let notes = [("class", "person"), ("class", "car"), ("bar", "0.5"), ("bar", "0.5"), ("stride", "16"), ("box", "relu 8"), ("overlap", "0.5")];
+        let r = Reader::new(&image(&notes, 6, 2, 4)).unwrap();
+        let f = |class, score, area| Found { class, score, area: Some(area) };
+        let car = [100.0, 0.0, 300.0, 100.0];
+        let said = r.join(vec![
+            (f(1, 0.6, car), false),
+            (f(1, 0.9, [100.0, 0.0, 180.0, 100.0]), true), // the left piece of the car
+            (f(0, 0.8, [110.0, 10.0, 130.0, 90.0]), true), // another class
+            (f(1, 0.7, [310.0, 0.0, 380.0, 60.0]), true),  // a piece of a car nobody saw whole
+            (f(0, 0.7, [111.0, 10.0, 131.0, 90.0]), false), // the same person, not cut off: takes over the higher score
+        ]);
+        assert_eq!(said, [f(1, 0.9, car), f(0, 0.8, [111.0, 10.0, 131.0, 90.0]), f(1, 0.7, [310.0, 0.0, 380.0, 60.0])]);
     }
 
     #[test]

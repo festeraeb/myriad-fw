@@ -127,7 +127,7 @@ fn item(json: &str, name: &str) -> Option<String> {
 
 /// The facts for `found` and `picture`, one to a line of the compiled network's text (so none has a line break in it).
 fn notes(meta: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = item(meta, "fit").map(|f| ("fit".into(), f)).into_iter().collect();
+    let mut out: Vec<(String, String)> = ["fit", "parts"].iter().filter_map(|k| Some((k.to_string(), item(meta, k)?))).collect();
     for (from, to) in [("classes", "class"), ("bars", "bar")] {
         out.extend(list(meta, from).unwrap_or_default().into_iter().map(|x| (to.to_string(), x)));
     }
@@ -345,9 +345,9 @@ mod tests {
 
     #[test]
     fn facts_for_boxes() {
-        let j = "{\"classes\": [\"a\", \"b c\"],\n \"bars\": [0.5, 0.25],\n \"stride\": 16, \"box_function\": \"exp\",\n\"box_unit\": 8,\"overlap\": 0.5\n}";
+        let j = "{\"classes\": [\"a\", \"b c\"],\n \"bars\": [0.5, 0.25],\n \"stride\": 16, \"box_function\": \"exp\",\n\"box_unit\": 8,\"overlap\": 0.5, \"parts\": 0.6\n}";
         let text: Vec<String> = notes(j).iter().map(|(k, v)| format!("{k} {v}")).collect();
-        assert_eq!(text, ["class a", "class b c", "bar 0.5", "bar 0.25", "stride 16", "box exp 8", "overlap 0.5"]);
+        assert_eq!(text, ["parts 0.6", "class a", "class b c", "bar 0.5", "bar 0.25", "stride 16", "box exp 8", "overlap 0.5"]);
         assert_eq!(notes("{\"mean\": [0]}"), []);
     }
 }

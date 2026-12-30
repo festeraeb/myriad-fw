@@ -32,6 +32,7 @@ The build starts both images in a model of the chip and stops if they do not ans
 | `fit` | how a photo of another size is fitted: `"bars 114"` keeps the proportions and fills up with that grey, `"stretch"`, `"crop 0.875"` cuts out the middle |
 | `classes` | names, in the order of the output |
 | `bars` | only for networks that find things: from which score on a class counts, one number per class |
+| `parts` | only for networks with boxes: `0.6` = look at the whole picture and at its four corners, each 0.6 of the width and height. Five times the work, finds what is small. The `bars` have to be chosen for it. Only `look` does this, `raw` does not |
 | `stride`, `box_function`, `box_unit`, `overlap` | only for networks with boxes: pixels per cell; `exp` or `relu`; what the four distances are multiplied with; how much two boxes may overlap |
 
 A network with `bars` has one cell per `stride` x `stride` pixels and, in each cell, one number per class (before the sigmoid) and then the distances to the left, top, right and bottom side of a box.

@@ -130,6 +130,15 @@ impl Picture {
         to.write_all(&self.rgb)
     }
 
+    /// The four corners of the picture, each this share of its width and height, and where each begins.
+    pub fn corners(&self, share: f64) -> [(Picture, [f32; 2]); 4] {
+        let [w, h] = [self.w, self.h].map(|n| ((n as f64 * share) as usize).clamp(1, n));
+        [(0, 0), (0, self.h - h), (self.w - w, 0), (self.w - w, self.h - h)].map(|(x, y)| {
+            let rgb = (y..y + h).flat_map(|y| &self.rgb[3 * (y * self.w + x)..][..3 * w]).copied().collect();
+            (Picture { w, h, rgb }, [x as f32, y as f32])
+        })
+    }
+
     /// What the network gets: 1 byte per value, 3 colours or 1 grey. And where its pixels lie in this picture.
     pub fn fit(&self, to: Shape, how: Fit) -> (Vec<u8>, Place) {
         let (size, new) = ([self.w as f32, self.h as f32], [to.w, to.h]);
@@ -233,6 +242,16 @@ mod tests {
             assert_eq!(p.fit(Shape { c: 3, h: 4, w: 5 }, how).0, p.rgb);
         }
         assert_eq!(plain(4, 4, |x, _| [x as u8; 3]).fit(Shape { c: 3, h: 4, w: 4 }, Fit::Crop(1.0)).0[..12], [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
+    }
+
+    #[test]
+    fn four_corners() {
+        let p = plain(5, 4, |x, y| [x as u8, y as u8, 7]);
+        let c = p.corners(0.6);
+        assert_eq!(c.each_ref().map(|(p, at)| (p.w, p.h, p.rgb[0], p.rgb[1], *at)),
+            [(3, 2, 0, 0, [0.0, 0.0]), (3, 2, 0, 2, [0.0, 2.0]), (3, 2, 2, 0, [2.0, 0.0]), (3, 2, 2, 2, [2.0, 2.0])]);
+        assert_eq!(c[3].0.rgb[15..], [4, 3, 7]);
+        assert_eq!(plain(1, 1, |_, _| [9; 3]).corners(0.3)[3], (plain(1, 1, |_, _| [9; 3]), [0.0, 0.0]));
     }
 
     #[test]

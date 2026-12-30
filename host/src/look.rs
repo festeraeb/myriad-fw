@@ -30,6 +30,8 @@ pub struct Eye {
     pub image: Image,
     pub reader: Reader,
     fit: Fit,
+    /// Besides the whole picture also its four corners, each this share of its width and height: finds what is small.
+    parts: Option<f64>,
 }
 
 impl Eye {
@@ -39,12 +41,34 @@ impl Eye {
         if ![1, 3].contains(&c) {
             return Err(format!("the network wants {c} values per pixel, and a picture has 3 colours or 1 grey"));
         }
-        Ok(Eye { reader: Reader::new(&image)?, fit: Fit::of(&image)?, image })
+        let parts = image.note("parts").map(|t| t.parse().ok().filter(|s| (0.1..1.0).contains(s) && image.note("box").is_some()).ok_or(format!("the network says \"parts {t}\""))).transpose()?;
+        Ok(Eye { reader: Reader::new(&image)?, fit: Fit::of(&image)?, parts, image })
     }
 
     /// What is in the picture, with boxes in its own pixels, and the milliseconds the stick took with both transfers (a
     /// model: without them, at 600 MHz). The network must have been loaded (`net::start`).
     pub fn see<L: Link>(&self, m: &mut Monitor<L>, p: &Picture) -> R<(Vec<Found>, f64)> {
+        let (whole, mut ms) = self.look(m, p)?;
+        let Some(share) = self.parts else { return Ok((whole, ms)) };
+        let mut all: Vec<_> = whole.into_iter().map(|f| (f, false)).collect();
+        for (part, at) in p.corners(share) {
+            let (found, more) = self.look(m, &part)?;
+            ms += more;
+            // two pixels of the network's picture from an edge that is not one of the whole picture counts as cut off there
+            let near = 2.0 * (part.w as f32 / self.image.input.shape.w as f32).max(part.h as f32 / self.image.input.shape.h as f32);
+            let (part, size) = ([part.w as f32, part.h as f32], [p.w as f32, p.h as f32]);
+            all.extend(found.into_iter().map(|mut f| {
+                let a = f.area.unwrap_or_default();
+                let cut = (0..2).any(|k| (at[k] > 0.0 && a[k] < near) || (at[k] + part[k] < size[k] && a[k + 2] > part[k] - near));
+                f.area = f.area.map(|a| std::array::from_fn(|k| a[k] + at[k % 2]));
+                (f, cut)
+            }));
+        }
+        Ok((self.reader.join(all), ms))
+    }
+
+    /// One look of the network at the whole of a picture.
+    fn look<L: Link>(&self, m: &mut Monitor<L>, p: &Picture) -> R<(Vec<Found>, f64)> {
         let (bytes, place) = p.fit(self.image.input.shape, self.fit);
         let t = Instant::now();
         let (y, cycles) = run::run(m, &self.image, &bytes)?;
