@@ -372,7 +372,7 @@ crash payload (an all-zero instruction word, illegal instruction): the call ende
 
 Source: Dirk Eibach, https://github.com/ZeroMips/aiy-myriad, MIT, commit 1e8efaf. He runs the same chip (MA2450) on a Google Vision Bonnet, over
 SPI, with Google's start-up code for DDR. Only facts are used here; no line of his code is in this repo. The last column of the table is from
-before our first run; **since 2026-12-29 all 12 SHAVEs of our stick run with these facts** (16.3, 17.1). Files below are his; "ours" is section 15 or README.md.
+before our first run; **since 2026-12-29 all 12 SHAVEs of our stick run with these facts** (16.3, 17.1). Files below are his; "ours" is section 15 or HISTORY.md.
 
 ### 16.1 Facts
 
@@ -394,8 +394,8 @@ before our first run; **since 2026-12-29 all 12 SHAVEs of our stick run with the
 | SHAVE 0 runs from its own slice, not from 0x701C0000 | lab-notes.md:10 | new; our programs run from the own slice |
 | SHAVE 0 goes wrong while DMA and computing overlap, 1 to 11 do not | lab-notes.md:67 | new; we use no DMA |
 | 12 SHAVEs bit-exact at 222 to 600 MHz, without any voltage change | lab-notes.md:40, kit/t_clock.py:19 | our monitor runs PLL0 at 600 MHz, SHAVEs never tried |
-| PLL word: crystal 12 MHz, bits 11-17, 6-10, 4-5; 0x18810 = 600 MHz; status 0xB = locked | lab-notes.md:39 | agrees (README, section 14: status 0xB) |
-| The boot ROM leaves 222 MHz | lab-notes.md:39 | not compared: README only estimated about 25 MHz from an uncached loop, so that estimate is probably wrong |
+| PLL word: crystal 12 MHz, bits 11-17, 6-10, 4-5; 0x18810 = 600 MHz; status 0xB = locked | lab-notes.md:39 | agrees (HISTORY.md, section 14: status 0xB) |
+| The boot ROM leaves 222 MHz | lab-notes.md:39 | not compared: HISTORY.md only estimated about 25 MHz from an uncached loop, so that estimate is probably wrong |
 | A loaded register may be used 7 cycles later | host/mkmacloop.py:27 | new |
 | DMA at 0x78802000, start needs one 64-bit store | lab-notes.md:47, kit/cdma.py:10 | new, not used |
 

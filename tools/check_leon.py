@@ -237,7 +237,7 @@ def note_waits(step=chip.step):
     if w & 0xC1F83FFF == 0x80A02001 and chip.pc >= LEON and chip.load(chip.pc + 4, 4) == 0x12BFFFFF:
         loops = chip.reg(w >> 25 & 31)
         if not note_waits.inside:
-            chip.waits.append((len(chip.wlog), loops / 206.0))  # 206 loops per us at 600 MHz, README probe D
+            chip.waits.append((len(chip.wlog), loops / 206.0))  # 206 loops per us at 600 MHz, docs/HISTORY.md probe D
             note_waits.inside = True
             if len(chip.waits) > 3:
                 chip.set_reg(w >> 25 & 31, 1)

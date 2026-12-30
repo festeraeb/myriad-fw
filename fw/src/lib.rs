@@ -61,7 +61,7 @@ impl Bus for Chip {
     fn wr(&mut self, addr: u32, val: u32) {
         unsafe { (addr as *mut u32).write_volatile(val) }
     }
-    /// The loop of probe D: 206 million turns per second at 600 MHz with the instruction cache on (README).
+    /// The loop of probe D: 206 million turns per second at 600 MHz with the instruction cache on (docs/HISTORY.md).
     #[inline(never)]
     fn delay_us(&mut self, us: u32) {
         unsafe {

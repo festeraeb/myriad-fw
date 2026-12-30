@@ -136,7 +136,7 @@ pub const E_REGFILE: u32 = 0xE006;
 pub const E_TIMEOUT: u32 = 0xE007;
 
 const POLLS: u32 = 20_000;
-/// His 64 and 400 loop waits ran with the boot ROM's caches off, about 6.3 million loops per second (README, probe B):
+/// His 64 and 400 loop waits ran with the boot ROM's caches off, about 6.3 million loops per second (docs/HISTORY.md, probe B):
 /// 10 and 63 us. Ours are twice that, in microseconds, so they do not shrink at 600 MHz with the cache on.
 const SETTLE_US: u32 = 20;
 const SWITCH_US: u32 = 130;

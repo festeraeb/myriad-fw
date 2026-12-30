@@ -106,7 +106,7 @@ pub fn link(obj: &[u8], base: u32, first: &str) -> R<Vec<u8>> {
     Ok(image)
 }
 
-/// Boot stream for the boot ROM: load one image and start it (formats: README, `tools/mkmvcmd.py`).
+/// Boot stream for the boot ROM: load one image and start it (formats: docs/HISTORY.md, `tools/mkmvcmd.py`).
 pub fn boot_stream(image: &[u8], base: u32) -> R<Vec<u8>> {
     let words = u16::try_from(image.len() / 4).map_err(|_| format!("{} bytes are too many for one load command", image.len()))?;
     fn label(out: &mut Vec<u8>, text: &str) {
