@@ -48,7 +48,7 @@ cmu.min.i32            cmu  3   3  0x00080005c1  id@17+5 is@12+5 is@22+5
 cmu.cpvv               cmu  2   3  0x0000000681  vd@17+5 vs@12+5
 cmu.cpvv.i16.f16       cmu  2   3  0x0006000681  vd@17+5 vs@12+5
 cmu.cpvv.f16.i16s      cmu  2   3  0x0002000681  vd@17+5 vs@12+5
-cmu.cpvv.f16.u8fs      cmu  2   3  0x0000800681  vd@17+5 vs@12+5
+cmu.cpvv.f16.u8fs      cmu  2   3  0x0000800681  vd@17+5 vs@12+5   # writes the lower 8 bytes only
 cmu.cpivr.x16          cmu  2   3  0x0000800781  vd@17+5 is@12+5   # low 16 bits of an integer register in all lanes
 cmu.cpivr.x32          cmu  2   3  0x0000000781  vd@17+5 is@12+5
 cmu.cpii               cmu  2   3  0x0000000481  id@17+5 is@12+5
@@ -88,7 +88,7 @@ lsu.ldx.128.u8.f16     lsu  2   7  0x0010000882  vd@12+5 is@17+5 is@22+5
 lsu.ldx.32             lsu  2   7  0x00c8000882  id@12+5 is@17+5 is@22+5
 lsu.ldil               lsu  2   1  0x0000000282  id@11+5 u@16+16   # low half; clears the upper one
 lsu.ldih               lsu  2   1  0x0000000382  iy@11+5 u@16+16   # high half
-lsu.swzv8              lsu  3   0  0x0000002fc2  z@16+24   # which lane of its first operand each lane of the vau instruction in this packet gets
+lsu.swzv8              lsu  3   0  0x0000001fc2  z@16+24   # which lane of its first operand each lane of the vau instruction in this packet gets
 
 # integers
 iau.add                iau  3   1  0x00000000c6  id@18+5 is@13+5 is@23+5
@@ -96,7 +96,7 @@ iau.addi               iau  3   1  0x00800000c6  id@18+5 is@13+5 u@23+8
 iau.sub                iau  3   1  0x00000001c6  id@18+5 is@13+5 is@23+5
 iau.subi               iau  3   1  0x00800001c6  id@18+5 is@13+5 u@23+8
 iau.mul                iau  3   2  0x00000002c6  id@18+5 is@13+5 is@23+5
-iau.muli               iau  3   2  0x00800002c6  id@18+5 is@13+5 u@23+8
+iau.muli               iau  3   2  0x00800002c6  id@18+5 is@13+5 s@23+8   # -128..127, the numbers of addi and subi are 0..255
 iau.incs               iau  3   1  0x00000003c6  ix@13+5 s@18+14
 iau.mini               iau  2   1  0x0000000386  id@18+5 is@13+5 is@23+5
 iau.maxi               iau  2   1  0x0000000186  id@18+5 is@13+5 is@23+5
@@ -111,6 +111,7 @@ bru.bra                bru  3   0  0x00000000c7  l@10+14 n@24+8
 bru.jmp                bru  1   0  0x0000000147  is@11+5 n@16+8
 bru.swih               bru  1   0  0x0000000547  u@11+5   # stop
 
-# conditions for the rest of the packet, from the compare unit (pc1c) or the integer unit (pc1i)
+# conditions for the rest of the packet, from the compare unit (pc1c) or the integer unit (pc1i); the number is 1 for equal,
+# 2 for greater and 4 for less, added up: neq is 6
 peu.pc1c               peu  2   0  0x0000000b85  c@12+3
 peu.pc1i               peu  2   0  0x0000000985  c@12+3

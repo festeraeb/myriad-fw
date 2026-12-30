@@ -31,6 +31,7 @@ max9b_piece:
     iau.mul i8 i8 i31
     iau.mul i9 i9 i31
     iau.mul i25 i25 i31
+    nop 1
     iau.shli i0 i1 2
     iau.add i15 i15 i0
     iau.add i29 i29 i0
@@ -51,12 +52,12 @@ max9b_piece:
     lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
     lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
     lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
-    lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    lsu0.ldx.64.h v3 i9 i3
     nop 1
-    lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5
-    lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
-    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
-    lsu1.ldx.64.h v7 i10 i5
+    lsu0.ldx.64.h v4 i9 i5 | lsu1.ldx.64.l v4 i9 i4
+    lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.h v7 i10 i5 | lsu1.ldx.64.l v7 i10 i4
     nop 1
     lsu0.ldx.64.l v8 i10 i6
     cmu.max.f16 v9 v0 v1 | lsu1.ldx.64.h v8 i10 i7
@@ -65,12 +66,12 @@ max9b_piece:
     lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
     cmu.max.f16 v11 v4 v5 | lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
     cmu.max.f16 v12 v6 v7 | lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
-    lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    lsu0.ldx.64.h v3 i9 i3
     nop 1
-    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5
-    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
-    lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
-    lsu1.ldx.64.h v7 i10 i5
+    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.h v4 i9 i5 | lsu1.ldx.64.l v4 i9 i4
+    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.h v7 i10 i5 | lsu1.ldx.64.l v7 i10 i4
     cmu.max.f16 v15 v13 v8
     lsu0.ldx.64.l v8 i10 i6
 max9b_loop:
@@ -80,12 +81,12 @@ max9b_loop:
     lsu0.ldx.64.l v1 i8 i4 | lsu1.ldx.64.h v0 i8 i3 | iau.add i10 i8 i13
     cmu.max.f16 v11 v4 v5 | lsu0.ldx.64.l v2 i8 i6 | lsu1.ldx.64.h v1 i8 i5
     cmu.max.f16 v12 v6 v7 | lsu0.ldx.64.l v3 i9 i2 | lsu1.ldx.64.h v2 i8 i7
-    cmu.cmz.i32 i23 | lsu0.ldx.64.l v4 i9 i4 | lsu1.ldx.64.h v3 i9 i3
+    cmu.cmz.i32 i23 | lsu0.ldx.64.h v3 i9 i3
     bru.bra max9b_loop | peu.pc1c neq
-    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.l v5 i9 i6 | lsu1.ldx.64.h v4 i9 i5 | iau.add i25 i21 i24
-    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.l v6 i10 i2 | lsu1.ldx.64.h v5 i9 i7
-    cmu.cpvv.f16.u8fs v17 v16 | lsu0.ldx.64.l v7 i10 i4 | lsu1.ldx.64.h v6 i10 i3
-    lsu1.ldx.64.h v7 i10 i5
+    cmu.max.f16 v14 v11 v12 | lsu0.ldx.64.h v4 i9 i5 | lsu1.ldx.64.l v4 i9 i4 | iau.add i25 i21 i24
+    cmu.max.f16 v13 v9 v10 | lsu0.ldx.64.h v5 i9 i7 | lsu1.ldx.64.l v5 i9 i6
+    cmu.cpvv.f16.u8fs v17 v16 | lsu0.ldx.64.h v6 i10 i3 | lsu1.ldx.64.l v6 i10 i2
+    lsu0.ldx.64.h v7 i10 i5 | lsu1.ldx.64.l v7 i10 i4
     cmu.max.f16 v15 v13 v8
     lsu0.ldx.64.l v8 i10 i6 | lsu1.st.64.l v17 i25
     lsu0.ldo.32 i2 i16 36 | lsu1.ldil i1 0 | iau.addi i19 i19 1

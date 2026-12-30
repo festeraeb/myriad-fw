@@ -274,7 +274,13 @@ impl<L: Link> Monitor<L> {
         if code == E_TIMEOUT {
             let r = self.dump(RESULT, NET_HEAD)?;
             let open: Vec<String> = (0..SHAVES).filter(|n| r[1] >> n & 1 != 0).map(|n| n.to_string()).collect();
-            return Err(format!("the network did not stop in time after stop {}; still running: SHAVE {}", r[0], open.join(", ")));
+            let mut places = String::new();
+            for n in 0..SHAVES {
+                let (pc, reason, i) = (self.peek(shave(n) + sreg::PC)?, self.peek(shave(n) + sreg::HALT_REASON)?, self.regs(n)?);
+                let i: Vec<String> = i.iter().map(|v| format!("{v:x}")).collect();
+                places += &format!("\n  SHAVE {n}: {:#x} behind its first program, reason {reason:#x}, i0 to i31: {}", pc.wrapping_sub(p.code[n as usize]), i.join(" "));
+            }
+            return Err(format!("the network did not stop in time after stop {}; still running: SHAVE {}{places}", r[0], open.join(", ")));
         }
         if code != OK {
             return Err(format!("running the network: {}", name(code)));

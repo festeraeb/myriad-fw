@@ -5,7 +5,7 @@
 //! It checks the kernels against our own reading of the instructions. What the chip does is only known from the chip.
 
 use crate::f16;
-use crate::isa::{decode, isa, Kind, Op, Packet, Unit};
+use crate::isa::{decode, isa, Form, Kind, Op, Packet, Unit};
 use std::collections::HashMap;
 
 pub const CMX: u32 = 0x7000_0000;
@@ -15,6 +15,49 @@ const SLICE: usize = 128 << 10;
 const DELAY: u64 = crate::asm::BRANCH_DELAY;
 /// Waiting cycles needed between `macpw` and the next `macpz` (measured, spec section 18).
 const SUM_GAP: u64 = 7;
+
+/// What an instruction occupies inside its unit, one bit per cycle from its own on: the way for the results of the integer
+/// unit, that of the vector unit, its adder for 16-bit floats, its adder for everything else, the ways for vectors and for
+/// integers out of the compare unit. Two instructions that want the
+/// same thing in the same cycle spoil both results. Measured with pairs of instructions (spec section 18).
+pub type Uses = [u16; 6];
+
+pub fn uses(name: &str, unit: Unit, latency: u8) -> Uses {
+    let op = name.split('.').nth(1).unwrap_or("");
+    match (unit, op) {
+        (Unit::Iau, _) => [1 << latency, 0, 0, 0, 0, 0],
+        (Unit::Vau, "macpw") => [0, 1 << 5 | 1 << 10, 1 << 1 | 1 << 4, 1 << 1 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 8, 0, 0],
+        (Unit::Vau, "macp" | "macpz") => [0; 6],
+        // its result is on the way a cycle earlier than the next instruction may use it
+        (Unit::Vau, "xor") => [0, 1 << 1, 0, 0, 0, 0],
+        (Unit::Vau, "add" | "sub") if name.ends_with(".f16") => [0, 1 << 3, 1, 0, 0, 0],
+        (Unit::Vau, "add" | "sub") => [0, 1 << 3, 0, 1, 0, 0],
+        (Unit::Vau, _) => [0, 1 << 3, 0, 0, 0, 0],
+        // copies are on the way a cycle earlier than all the others
+        (Unit::Cmu, "cpii") => [0, 0, 0, 0, 0, 1 << 2],
+        (Unit::Cmu, "max" | "min") if name.ends_with(".i32") => [0, 0, 0, 0, 0, 1 << 3],
+        (Unit::Cmu, "cmz" | "cmii") => [0; 6],
+        (Unit::Cmu, "cpivr") => [0, 0, 0, 0, 1 << 2, 0],
+        (Unit::Cmu, _) if name == "cmu.cpvv" => [0, 0, 0, 0, 1 << 2, 0],
+        (Unit::Cmu, _) => [0, 0, 0, 0, 1 << 3, 0],
+        _ => [0; 6],
+    }
+}
+
+/// Do two instructions of one unit spoil each other if the second runs `k` cycles after the first?
+pub fn clash(first: &Uses, second: &Uses, k: i64) -> bool {
+    (0..16).contains(&k) && first.iter().zip(second).any(|(a, b)| a >> k & b != 0)
+}
+
+/// The compare unit reads integer registers through the ports of the second load/store unit: its first one where that unit
+/// reads the distance of an `ldx`, its second one where it reads the base (measured, spec section 18).
+pub fn ports_clash(a: (Unit, &Form), b: (Unit, &Form)) -> bool {
+    let integers = |f: &Form| f.fields.iter().filter(|x| matches!(x.kind, Kind::IntRead | Kind::IntBoth)).count();
+    let one = |a: (Unit, &Form), b: (Unit, &Form)| {
+        a.0 == Unit::Cmu && b.0 == Unit::Lsu1 && (integers(a.1) > 1 && integers(b.1) > 0 || integers(a.1) > 0 && b.1.name.starts_with("lsu.ldx"))
+    };
+    one(a, b) || one(b, a)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
@@ -229,6 +272,11 @@ pub struct Core {
     free_at: u64,
     v_ready: [[u64; 2]; 32],
     i_ready: [u64; 32],
+    /// The unit that stepped a base register last, and when the other units see it.
+    stepped: [(u8, u64); 32],
+    /// What is occupied from the cycle `used_at` on.
+    used: Uses,
+    used_at: u64,
     jump: Option<(u32, u64)>,
     sums: [[u16; 8]; 3],
     /// Cycle of the last term of a running sum, and of the last total.
@@ -254,6 +302,9 @@ impl Core {
             free_at: 0,
             v_ready: [[0; 2]; 32],
             i_ready: [0; 32],
+            stepped: [(0, 0); 32],
+            used: [0; 6],
+            used_at: 0,
             jump: None,
             sums: [[0x7E00; 8]; 3],
             last_term: None,
@@ -308,6 +359,7 @@ struct Decoded {
     /// Condition number and flag of the packet.
     when: Option<(i32, usize)>,
     vector_ops: u64,
+    uses: Uses,
 }
 
 /// An instruction, small: the packets of a loop should fit into the cache of the processor that runs this.
@@ -316,6 +368,7 @@ struct Act {
     what: Do,
     /// Its number in the table.
     form: u16,
+    unit: u8,
     latency: u32,
     args: [i32; 3],
 }
@@ -326,6 +379,8 @@ struct Effects {
     v: Vec<(usize, usize, usize, Vector, u64)>,
     i: Vec<(usize, u32, u64)>,
     stores: Vec<(u32, [u8; 8], usize)>,
+    /// Base registers that are stepped, and by which unit.
+    steps: Vec<(usize, u8)>,
     jump: Option<u32>,
 }
 
@@ -463,7 +518,7 @@ impl Machine {
 
 /// One packet of core `c`; `e` is room to work in.
 fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around) -> Result<(), String> {
-    (e.v.clear(), e.i.clear(), e.stores.clear());
+    (e.v.clear(), e.i.clear(), e.stores.clear(), e.steps.clear());
     e.jump = None;
     let now = c.clock - 1;
     let lanes = &packet.lanes;
@@ -471,14 +526,29 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
         None => true,
         Some((number, flag)) => {
             let f = c.flags[flag];
-            match number { 0 => f == 0, 1 => f != 0, 2 => f < 0, 3 => f <= 0, 4 => f > 0, 5 => f >= 0, _ => return Err("condition number".into()) }
+            number & match f { 0 => 1, 1.. => 2, _ => 4 } != 0
         }
     };
+    if packet.uses != [0; 6] {
+        let past = now - c.used_at;
+        for (old, new) in c.used.iter_mut().zip(&packet.uses) {
+            *old = if past < 16 { *old >> past } else { 0 };
+            if *old & new != 0 {
+                return Err("two results of one unit meet".into());
+            }
+            *old |= new;
+        }
+        c.used_at = now;
+    }
     for a in &packet.acts {
         let name = || &isa().forms[a.form as usize].name;
         let late = |what: String, ready: u64| format!("{} uses {what} {} cycles too early", name(), ready - now);
         let int_at = |c: &Core, k: usize| {
             let r = a.args[k] as usize;
+            let (unit, seen) = c.stepped[r];
+            if seen > now && unit != a.unit {
+                return Err(format!("{} uses i{r} right after another unit has stepped it", name()));
+            }
             if c.i_ready[r] > now { Err(late(format!("i{r}"), c.i_ready[r])) } else { Ok(c.i[r]) }
         };
         let vec_at = |c: &Core, k: usize, from: usize, to: usize| {
@@ -521,13 +591,20 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                 c.last_term = Some(now);
                 if a.what == Do::SumOut {
                     let s = &c.sums;
-                    set(0, vector(std::array::from_fn(|l| f16::add(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l]))));
+                    // a total of nothing has no sign (seen on the stick)
+                    let plus = |h: u16| if h == 0x8000 { 0 } else { h };
+                    set(0, vector(std::array::from_fn(|l| plus(f16::add(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l])))));
                     (c.last_term, c.last_total) = (None, Some(now));
                 }
             }
             Do::Max | Do::Min => set(0, pick(&whole(c, 1)?, &whole(c, 2)?, a.what == Do::Max)),
             Do::Clamp0 => set(0, pick(&pick(&whole(c, 1)?, &[0; 16], true), &whole(c, 2)?, false)),
-            Do::ClampAb => set(0, pick(&pick(&whole(c, 0)?, &whole(c, 1)?, true), &whole(c, 2)?, false)),
+            Do::ClampAb => {
+                let (v, low, high) = (halves(&whole(c, 0)?), halves(&whole(c, 1)?), halves(&whole(c, 2)?));
+                let less = |a: u16, b: u16| f16::to_f32(a) < f16::to_f32(b);
+                // also right when the limits are the wrong way round
+                set(0, vector(std::array::from_fn(|k| if less(v[k], low[k]) { low[k] } else if less(high[k], v[k]) { high[k] } else { v[k] })));
+            }
             Do::Copy => set(0, whole(c, 1)?),
             Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),
             Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).trunc() as i16 as u16))),
@@ -535,7 +612,7 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                 let h = halves(&whole(c, 1)?);
                 let mut v = [0; 16];
                 (0..8).for_each(|k| v[k] = (f16::to_f64(h[k]) * 255.0).round_ties_even() as u8);
-                set(0, v);
+                e.v.push((a.args[0] as usize, 0, 1, v, done));
             }
             Do::Splat16 => set(0, vector([int_at(c, 1)? as u16; 8])),
             Do::Splat32 => set(0, from_words([int_at(c, 1)?; 4])),
@@ -575,6 +652,7 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                 }
                 if how == 1 {
                     e.i.push((a.args[1] as usize, base.wrapping_add(size as u32), now + 1));
+                    e.steps.push((a.args[1] as usize, a.unit));
                 }
                 let r = a.args[0] as usize;
                 if let Do::Store(..) = a.what {
@@ -616,7 +694,13 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
         if c.i_ready[r] > done {
             return Err(format!("i{r} is written by two instructions, the later one is finished first"));
         }
+        if c.stepped[r].1 > now && !e.steps.contains(&(r, c.stepped[r].0)) {
+            return Err(format!("i{r} is written right after another unit has stepped it"));
+        }
         (c.i[r], c.i_ready[r]) = (v, done);
+    }
+    for &(r, unit) in &e.steps {
+        c.stepped[r] = (unit, now + 2);
     }
     for &(r, from, to, v, done) in &e.v {
         if c.v_ready[r][from..to].iter().any(|t| *t > done) {
@@ -654,6 +738,9 @@ fn prepare(packet: Packet, bytes: usize) -> Result<Decoded, String> {
     };
     for o in &ops {
         let f = o.form();
+        if ops.iter().any(|p| ports_clash((o.unit, f), (p.unit, p.form()))) {
+            return Err("the compare unit and the second load/store unit read integers through the same port".into());
+        }
         let what = meaning(&f.name).ok_or(format!("the model does not know {}", f.name))?;
         let mut args = [0; 3];
         for k in 0..f.fields.len().min(3) {
@@ -675,7 +762,9 @@ fn prepare(packet: Packet, bytes: usize) -> Result<Decoded, String> {
             _ => {}
         }
         d.vector_ops += u64::from(o.unit == Unit::Vau);
-        d.acts.push(Act { what, form: o.form as u16, latency: f.latency as u32, args });
+        let mine = uses(&f.name, o.unit, f.latency as u8);
+        d.uses.iter_mut().zip(mine).for_each(|(all, one)| *all |= one);
+        d.acts.push(Act { what, form: o.form as u16, unit: o.unit as u8, latency: f.latency as u32, args });
     }
     Ok(d)
 }
@@ -764,6 +853,43 @@ mod tests {
         let two = |gap: &str| format!("vau.macpz.f16 v1 v2\nvau.macpw.f16 v9 v1 v2\n{gap}\nvau.macpz.f16 v1 v2");
         assert!(error(&two("nop 6")).contains("after the last total"));
         after(&two("nop 7"));
+    }
+
+    #[test]
+    fn results_that_meet() {
+        // measured on the stick: cycles behind a total in which an instruction spoils it
+        for (op, bad) in [("add.f16", &[1u32, 2, 4, 7][..]), ("mul.f16", &[2, 7]), ("xor", &[4, 9]), ("add.i16", &[1, 2, 3, 4, 6, 7, 8]), ("mul.i16", &[2, 7])] {
+            for k in 1..15 {
+                let wait = if k > 1 { format!("nop {}", k - 1) } else { String::new() };
+                let r = machine(&format!("vau.macpz.f16 v1 v2\nvau.macpw.f16 v9 v1 v2\n{wait}\nvau.{op} v10 v3 v4\nnop 14")).run(1000);
+                assert_eq!(r.is_err(), bad.contains(&k), "{op} at {k}: {r:?}");
+            }
+        }
+        assert!(error("vau.add.f16 v5 v1 v2\nnop 1\nvau.xor v6 v1 v2").contains("meet"));
+        after("vau.xor v6 v1 v2\nvau.add.f16 v5 v1 v2\nvau.xor v6 v1 v2");
+        assert!(error("iau.mul i5 i1 i2\niau.add i6 i1 i2").contains("meet"));
+        assert!(error("cmu.max.f16 v5 v1 v2\ncmu.cpvv v6 v1").contains("meet"));
+        after("cmu.cpvv v6 v1\ncmu.max.f16 v5 v1 v2\ncmu.cpii i6 i1\ncmu.cpvv v7 v1");
+        after("iau.mul i5 i1 i2\niau.mul i7 i1 i2\nnop 1\niau.add i6 i1 i2");
+    }
+
+    #[test]
+    fn units_that_share_ports() {
+        for bad in ["cmu.cmz.i32 i1 | lsu1.ldx.64.l v1 i2 i3", "cmu.cmii.i32 i1 i2 | lsu1.ld.64.l v1 i2", "cmu.max.i32 i5 i1 i2 | lsu1.ldi.32 i6 i2"] {
+            assert!(error(bad).contains("same port"), "{bad}");
+        }
+        for good in ["cmu.cmz.i32 i1 | lsu1.ld.64.l v1 i2", "cmu.cmii.i32 i1 i2 | lsu1.ldil i6 5", "cmu.max.f16 v5 v1 v2 | lsu1.ldi.32 i6 i2", "cmu.max.i32 i5 i1 i2 | lsu0.ldi.32 i6 i2"] {
+            after(good);
+        }
+    }
+
+    #[test]
+    fn a_step_is_seen_late_by_other_units() {
+        for second in ["lsu1.ld.32 i2 i1", "lsu1.ldi.32 i2 i1", "iau.addi i2 i1 0", "iau.addi i1 i2 0"] {
+            assert!(error(&format!("lsu0.ldi.32 i3 i1\n{second}")).contains("right after another unit"), "{second}");
+            after(&format!("lsu0.ldi.32 i3 i1\nnop 1\n{second}"));
+        }
+        after("lsu0.ldi.32 i3 i1\nlsu0.ldi.32 i4 i1\nlsu0.ld.32 i5 i1");
     }
 
     #[test]

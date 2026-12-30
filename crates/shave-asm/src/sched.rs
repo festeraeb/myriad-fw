@@ -3,8 +3,8 @@
 //! into packets and waits, in the given order. Both write the text form of [`crate::asm`]; [`crate::sim`] checks it.
 
 use crate::asm::BRANCH_DELAY;
-use crate::isa::{isa, Unit};
-use crate::sim::registers;
+use crate::isa::{isa, Unit, LONG_HEADER};
+use crate::sim::{clash, ports_clash, registers, uses, Uses};
 use std::collections::HashMap;
 
 struct Placed {
@@ -20,6 +20,8 @@ pub struct Grid {
     pub period: i64,
     /// Cycle at which a pass begins; an instruction at `at` runs in pass `(at - start) / period` of its item.
     pub start: i64,
+    /// The load/store unit that is taken if both are free.
+    pub prefer: Unit,
     placed: Vec<Placed>,
     /// Packets that hold nothing but what is already there (a branch and its condition).
     closed: Vec<i64>,
@@ -34,6 +36,22 @@ pub fn unit_of(text: &str) -> Unit {
     isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}")).1
 }
 
+fn uses_of(text: &str) -> Uses {
+    let name = text.split_whitespace().next().unwrap_or("").replacen("lsu.", "lsu0.", 1);
+    let (form, unit) = isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}"));
+    let f = &isa().forms[form];
+    uses(&f.name, unit, f.latency as u8)
+}
+
+/// Do two instructions of one packet read through the same port?
+fn ports_meet(a: (Unit, &str), b: (Unit, &str)) -> bool {
+    let form = |t: &str| {
+        let name = t.split_whitespace().next().unwrap_or("").replacen("lsu.", "lsu0.", 1);
+        &isa().forms[isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {t}")).0]
+    };
+    ports_clash((a.0, form(a.1)), (b.0, form(b.1)))
+}
+
 fn body_bits(text: &str) -> u32 {
     let name = text.split_whitespace().next().unwrap_or("").replacen("lsu.", "lsu0.", 1);
     let (form, unit) = isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}"));
@@ -42,34 +60,59 @@ fn body_bits(text: &str) -> u32 {
 
 impl Grid {
     pub fn new(period: i64, start: i64) -> Self {
-        Grid { period, start, placed: vec![], closed: vec![] }
+        Grid { period, start, prefer: Unit::Lsu1, placed: vec![], closed: vec![] }
     }
 
     fn row(&self, at: i64) -> i64 {
         (at - self.start).rem_euclid(self.period)
     }
 
-    fn free(&self, row: i64, unit: Unit, bits: u32, copies: u8) -> bool {
+    /// Results that would meet inside the unit, also with those of the pass before and the next one, whichever copy it is.
+    fn meets(&self, row: i64, text: &str) -> bool {
+        let (unit, mine) = (unit_of(text), uses_of(text));
+        self.placed.iter().filter(|p| p.unit == unit).any(|p| {
+            let (other, k) = (uses_of(&p.text), (row - self.row(p.at)).rem_euclid(self.period));
+            (0..16).step_by(self.period as usize).any(|n| k + n > 0 && clash(&other, &mine, k + n) || clash(&mine, &other, self.period - k + n))
+        })
+    }
+
+    fn free(&self, row: i64, unit: Unit, text: &str, bits: u32, copies: u8) -> bool {
         let here: Vec<&Placed> = self.placed.iter().filter(|p| self.row(p.at) == row).collect();
         // the longest of the copies must still fit into one fetch, with the header that names every unit
         let fits = |c: u8| {
             let mine = here.iter().filter(|p| p.copies >> c & 1 != 0);
-            20 + bits + mine.map(|p| body_bits(&p.text)).sum::<u32>() <= FETCH_BITS
+            LONG_HEADER + bits + mine.map(|p| body_bits(&p.text)).sum::<u32>() <= FETCH_BITS
         };
-        here.iter().all(|p| p.unit != unit || p.copies & copies == 0) && (0..8).filter(|c| copies >> c & 1 != 0).all(fits)
+        here.iter().all(|p| p.copies & copies == 0 || p.unit != unit && !ports_meet((p.unit, &p.text), (unit, text))) && (0..8).filter(|c| copies >> c & 1 != 0).all(fits)
+    }
+
+    /// As `put`, for an instruction with the base register that the one at `step` has stepped: the same unit may use it in the
+    /// next cycle, everything else one later.
+    pub fn follow(&mut self, text: &str, step: i64, from: i64, to: i64, copies: u8) -> i64 {
+        let base = text.split_whitespace().nth(2).unwrap_or("");
+        let before = self.placed.iter().find(|p| p.at == step && matches!(p.unit, Unit::Lsu0 | Unit::Lsu1) && p.text.split_whitespace().nth(2) == Some(base));
+        let unit = before.unwrap_or_else(|| panic!("nothing steps {base} at {step}")).unit;
+        let bits = body_bits(text);
+        let row = self.row(step + 1);
+        if from <= step + 1 && step < to && !self.closed.contains(&row) && self.free(row, unit, text, bits, copies) {
+            let text = text.replacen("lsu.", if unit == Unit::Lsu0 { "lsu0." } else { "lsu1." }, 1);
+            self.placed.push(Placed { at: step + 1, unit, text, copies });
+            return step + 1;
+        }
+        self.put(text, from.max(step + 2), to, copies)
     }
 
     /// Place in the first free slot of cycles `from..=to`; `lsu.` stands for either load/store unit.
     pub fn put(&mut self, text: &str, from: i64, to: i64, copies: u8) -> i64 {
         let any = text.starts_with("lsu.");
-        let units = if any { vec![Unit::Lsu1, Unit::Lsu0] } else { vec![unit_of(text)] };
+        let units = if any && self.prefer == Unit::Lsu0 { vec![Unit::Lsu0, Unit::Lsu1] } else if any { vec![Unit::Lsu1, Unit::Lsu0] } else { vec![unit_of(text)] };
         let bits = body_bits(text);
         for at in from..=to {
             let row = self.row(at);
-            if self.closed.contains(&row) {
+            if self.closed.contains(&row) || self.meets(row, text) {
                 continue;
             }
-            if let Some(&unit) = units.iter().find(|u| self.free(row, **u, bits, copies)) {
+            if let Some(&unit) = units.iter().find(|u| self.free(row, **u, text, bits, copies)) {
                 let text = if any { text.replacen("lsu.", if unit == Unit::Lsu0 { "lsu0." } else { "lsu1." }, 1) } else { text.into() };
                 self.placed.push(Placed { at, unit, text, copies });
                 return at;
@@ -134,9 +177,10 @@ pub fn pack(source: &str) -> String {
     let mut out = String::new();
     let mut rows: Vec<Vec<(Unit, String)>> = vec![];
     let (mut written, mut read): (HashMap<usize, i64>, HashMap<usize, i64>) = (HashMap::new(), HashMap::new());
+    let mut stepped: HashMap<usize, (i64, Unit)> = HashMap::new();
     let mut last = 0i64;
-    let flush = |rows: &mut Vec<Vec<(Unit, String)>>, written: &mut HashMap<usize, i64>, read: &mut HashMap<usize, i64>, out: &mut String| {
-        let end = written.values().copied().max().unwrap_or(0).max(rows.len() as i64);
+    let flush = |rows: &mut Vec<Vec<(Unit, String)>>, stepped: &mut HashMap<usize, (i64, Unit)>, written: &mut HashMap<usize, i64>, read: &mut HashMap<usize, i64>, out: &mut String| {
+        let end = written.values().copied().chain(stepped.values().map(|s| s.0 + 2)).max().unwrap_or(0).max(rows.len() as i64);
         rows.resize(end as usize, vec![]);
         let lines: Vec<String> = rows.iter_mut().map(|r| {
             r.sort();
@@ -145,6 +189,7 @@ pub fn pack(source: &str) -> String {
         *out += &join_waits(&lines);
         rows.clear();
         written.clear();
+        stepped.clear();
         read.clear();
     };
     for line in source.lines() {
@@ -153,14 +198,14 @@ pub fn pack(source: &str) -> String {
             continue;
         }
         if t.ends_with(':') || t.starts_with('.') {
-            flush(&mut rows, &mut written, &mut read, &mut out);
+            flush(&mut rows, &mut stepped, &mut written, &mut read, &mut out);
             last = 0;
             out += &format!("{t}\n");
             continue;
         }
         if t.contains("bru.") || t.starts_with("nop") {
             // the packet of a branch stands alone; a comparison may come right before it
-            flush(&mut rows, &mut written, &mut read, &mut out);
+            flush(&mut rows, &mut stepped, &mut written, &mut read, &mut out);
             last = 0;
             out += &format!("    {t}\n");
             if t.contains("bru.") {
@@ -178,6 +223,9 @@ pub fn pack(source: &str) -> String {
         let latency = ops[0].form().latency as i64;
         let ready = |x: &usize| written.get(x).copied().unwrap_or(0);
         let mut at = r.iter().chain(&w).map(ready).max().unwrap_or(0).max(last);
+        // a stepped register: only the unit that did it may use it in the very next cycle
+        let fresh = |at: i64, unit: Unit| r.iter().chain(&w).any(|x| stepped.get(x).is_some_and(|s: &(i64, Unit)| s.1 != unit && at < s.0 + 2));
+        let mine = uses_of(t);
         // an old value is still read by an instruction that stands later
         at = w.iter().map(|x| read.get(x).copied().unwrap_or(0)).max().unwrap_or(0).max(at);
         let units = if any { vec![Unit::Lsu0, Unit::Lsu1] } else { vec![ops[0].unit] };
@@ -185,7 +233,8 @@ pub fn pack(source: &str) -> String {
             while rows.len() <= at as usize {
                 rows.push(vec![]);
             }
-            match units.iter().find(|u| rows[at as usize].iter().all(|x| x.0 != **u)) {
+            let meets = |u: Unit| (1..16.min(at + 1)).any(|k| rows[(at - k) as usize].iter().any(|x| x.0 == u && clash(&uses_of(&x.1), &mine, k)));
+            match units.iter().find(|u| rows[at as usize].iter().all(|x| x.0 != **u && !ports_meet((x.0, &x.1), (**u, t))) && !fresh(at, **u) && !meets(**u)) {
                 Some(u) => break *u,
                 None => at += 1,
             }
@@ -198,11 +247,16 @@ pub fn pack(source: &str) -> String {
         }
         for x in w {
             // a base register that is stepped is ready in the next cycle, whatever the load itself takes
-            let stepped = x < 32 && ops[0].form().fields.iter().enumerate().any(|(k, f)| f.kind == crate::isa::Kind::IntBoth && ops[0].arg(k) as usize == x);
-            written.insert(x, at + if stepped { 1 } else { latency });
+            let steps = x < 32 && ops[0].form().fields.iter().enumerate().any(|(k, f)| f.kind == crate::isa::Kind::IntBoth && ops[0].arg(k) as usize == x);
+            written.insert(x, at + if steps { 1 } else { latency });
+            if steps {
+                stepped.insert(x, (at, unit));
+            } else {
+                stepped.remove(&x);
+            }
         }
     }
-    flush(&mut rows, &mut written, &mut read, &mut out);
+    flush(&mut rows, &mut stepped, &mut written, &mut read, &mut out);
     out
 }
 
