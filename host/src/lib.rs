@@ -2,6 +2,8 @@
 //! [`net`] runs neural networks on it and [`look`] says what they see. The rest brings the chip up step by step and
 //! compares it with models of it. `main.rs` makes commands of all this.
 
+pub use shave_nn;
+
 pub mod board;
 pub mod chip;
 pub mod lab;

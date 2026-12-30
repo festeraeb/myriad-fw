@@ -19,7 +19,7 @@ use shave_nn::found::{Found, Reader};
 use shave_nn::image::Image;
 use shave_nn::picture::{Fit, Picture};
 use shave_nn::run;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -63,13 +63,13 @@ pub fn json(t: &str) -> String {
 }
 
 impl Eye {
-    pub fn line(&self, file: Option<&str>, n: usize, (time, ms): (&str, f64), found: &[Found]) -> String {
+    /// What was found, as a list in JSON.
+    pub fn list(&self, found: &[Found]) -> String {
         let one = |f: &Found| {
             let area = f.area.map(|a| format!(",\"box\":[{}]", a.map(|x| format!("{x:.0}")).join(","))).unwrap_or_default();
             format!("{{\"name\":{},\"score\":{:.3}{area}}}", json(self.reader.name(f)), f.score)
         };
-        let file = file.map(|f| format!("\"file\":{},", json(f))).unwrap_or_default();
-        format!("{{{file}\"picture\":{n},\"{time}\":{ms:.2},\"found\":[{}]}}", found.iter().map(one).collect::<Vec<_>>().join(","))
+        format!("[{}]", found.iter().map(one).collect::<Vec<_>>().join(","))
     }
 
     /// The picture with its boxes and names, written by ffmpeg.
@@ -146,11 +146,12 @@ impl Job {
         Ok(())
     }
 
-    fn stream<L: Link>(&self, m: &mut Monitor<L>, file: Option<&str>, from: &mut impl BufRead, all: &mut Sum) -> R<()> {
+    fn stream<L: Link>(&self, m: &mut Monitor<L>, file: Option<&str>, from: &mut impl Read, all: &mut Sum) -> R<()> {
         let mut n = 0;
         while let Some(p) = Picture::read(from)? {
             let (found, ms) = self.eye.see(m, &p)?;
-            println!("{}", self.eye.line(file, n, (if m.link.model() { "model_ms" } else { "ms" }, ms), &found));
+            let (name, clock) = (file.map(|f| format!("\"file\":{},", json(f))).unwrap_or_default(), if m.link.model() { "model_ms" } else { "ms" });
+            println!("{{{name}\"picture\":{n},\"{clock}\":{ms:.2},\"found\":{}}}", self.eye.list(&found));
             std::io::stdout().flush().map_err(|e| e.to_string())?;
             if let Some(dir) = &self.save {
                 self.eye.save(&p, &found, &dir.join(format!("{:06}.jpg", all.pictures)))?;

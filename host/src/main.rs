@@ -15,7 +15,7 @@
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
 //! (host/src/leon.rs).
 
-use shave12::monitor::{to_words, Link, Monitor};
+use shave12::monitor::{to_words, AnyLink, Monitor};
 use shave12::stick::{read, Stick};
 use shave12::usb::R;
 use shave12::{chip, lab, link, look, net, speed, stages, trial};
@@ -31,11 +31,11 @@ fn number(text: &str) -> R<u32> {
 }
 
 /// Work with the stick, or with a model of it, with what goes on said on standard output.
-fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Box<dyn Link>>) -> R<()>) -> R<()> {
+fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
     with(Stick::open(stream, payload, |t| println!("{t}"))?, work)
 }
 
-fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<Box<dyn Link>>) -> R<()>) -> R<()> {
+fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
     work(&mut s.m).and_then(|()| s.faults())
 }
 

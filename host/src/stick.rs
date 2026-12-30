@@ -1,13 +1,13 @@
 //! The stick from its boot ROM to our running firmware, and back.
 
-use crate::monitor::{to_words, Link, Monitor};
+use crate::monitor::{to_words, AnyLink, Link, Monitor};
 use crate::usb::{self, Usb, OURS, R, ROM, STOCK};
 use crate::{board, leon};
 use std::time::{Duration, Instant};
 
 /// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
 pub struct Stick {
-    pub m: Monitor<Box<dyn Link>>,
+    pub m: Monitor<AnyLink>,
     say: fn(String),
 }
 
@@ -42,10 +42,7 @@ impl Stick {
         say(format!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display()));
         std::thread::sleep(Duration::from_millis(1500));
         let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, say };
-        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
-        if s.m.link.ask(&hello)? != hello {
-            return Err("the monitor does not echo what we send".into());
-        }
+        s.echo()?;
         s.m.install(&to_words(payload))?;
         say("LEON program loaded and answering\n".into());
         Ok(s)
@@ -64,6 +61,17 @@ impl Stick {
         let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, say };
         s.m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
         Ok(s)
+    }
+
+    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for about 27 seconds; whoever wants the
+    /// stick to stay as it is between two pieces of work calls this now and then.
+    pub fn echo(&mut self) -> R<()> {
+        if self.m.link.model() {
+            return Ok(());
+        }
+        // no request begins with a byte from 0x80 on
+        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
+        if self.m.link.ask(&hello)? == hello { Ok(()) } else { Err("the monitor does not echo what we send".into()) }
     }
 
     /// What a model saw that a real chip would have done wrong with our programs.

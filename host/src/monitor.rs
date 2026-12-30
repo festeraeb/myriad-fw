@@ -27,7 +27,10 @@ pub trait Link {
     fn reset(&mut self) {}
 }
 
-impl Link for Box<dyn Link> {
+/// The stick or a model, whichever it is.
+pub type AnyLink = Box<dyn Link + Send>;
+
+impl Link for AnyLink {
     fn ask(&mut self, request: &[u8]) -> R<Vec<u8>> {
         (**self).ask(request)
     }

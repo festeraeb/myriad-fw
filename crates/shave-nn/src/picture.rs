@@ -6,7 +6,7 @@
 use crate::image::Image;
 use crate::net::Shape;
 use crate::plan::R;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
@@ -76,8 +76,9 @@ fn weights(n: usize, from: f32, step: f32, old: usize) -> Vec<(usize, Vec<f32>)>
 }
 
 impl Picture {
-    /// The next picture of the stream, or nothing at its end.
-    pub fn read(from: &mut impl BufRead) -> R<Option<Picture>> {
+    /// The next picture of the stream, or nothing at its end. The first lines are read byte by byte: a file or a pipe wants a
+    /// buffer in front.
+    pub fn read(from: &mut impl Read) -> R<Option<Picture>> {
         let mut numbers = vec![];
         let mut word = |first: bool| -> R<Option<String>> {
             let mut t = String::new();
@@ -117,7 +118,7 @@ impl Picture {
             return Err(format!("a picture of {w} x {h} pixels"));
         }
         let mut rgb = vec![];
-        from.take((3 * w * h) as u64).read_to_end(&mut rgb).map_err(|e| e.to_string())?;
+        from.by_ref().take((3 * w * h) as u64).read_to_end(&mut rgb).map_err(|e| e.to_string())?;
         if rgb.len() != 3 * w * h {
             return Err(format!("a picture of {w} x {h} pixels ends after {} bytes", rgb.len()));
         }
