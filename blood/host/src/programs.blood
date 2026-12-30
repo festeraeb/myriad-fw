@@ -1,0 +1,105 @@
+/// The test programs. SHAVE n runs from its own CMX slice; every address is passed in, nothing is position dependent.
+///
+/// Slice: +0 stop stub, +0x40 second stop stub, +0x100 code, +0x8000 data.
+/// Timing rules used (spec section 17): a loaded value is used 8 or more cycles after the last load, a jump has 6
+/// delay cycles which hold nothing but NOP 6, and stores get 8 cycles before the SHAVE stops.
+namespace shave12
+
+pub const STUB: u32 = 0
+pub const STUB2: u32 = 0x40
+pub const CODE: u32 = 0x100
+pub const DATA: u32 = 0x8000
+
+/// i18: argument. i30: address of the stop stub. Both set by the LEON.
+const ARG: u32 = 18
+const RET: u32 = 30
+
+const STOP: [Insn; 2] = [swih(0x1F), nop(6)]
+const DONE: Insn = nop(8)
+
+/// A program that ends in its own stop.
+pub struct Program {
+    pub code: Vec<u32>
+    /// Offset of the stop.
+    pub stop: u32
+}
+
+/// The stop stub, padded to a fetch line.
+pub fn stub_code() -> Vec<u32> fails { Trouble } {
+    let c = Code.of(STOP)?
+    let _ = c.align()?
+    c.words()
+}
+
+/// Only instructions known on the MA2450: a row of NOP 6, then the stop. Proves that a SHAVE fetches and runs.
+pub fn sled_code() -> Program fails { Trouble } {
+    let c = Code.of([nop(6) for _ in 0..64])?
+    let stop = c.align()?
+    c.put(STOP)?
+    Program { code: c.words(), stop: stop }
+}
+
+/// One instruction, a long wait, then the stop.
+pub fn probe_code(i: Insn) -> Program fails { Trouble } {
+    let c = Code.of([i])?
+    // only the NOP known on the MA2450
+    while c.bytes.len() < 32 { c.put([nop(6)])? }
+    c.put(STOP)?
+    Program { code: c.words(), stop: 32 }
+}
+
+/// Stage b and c: store the word in i17 at [i18], stop.
+pub fn store_code() -> Program fails { Trouble } { probe_code(sto32(.L0, 17, ARG, 0))? }
+
+/// Stage d. i18 -> { index, addend, out address, done mark }. Writes index and index + addend, then the mark.
+pub fn sum_code() -> Vec<u32> fails { Trouble } {
+    let c = Code.of([
+        ldo32(.L0, 1, ARG, 0),
+        ldo32(.L0, 2, ARG, 4),
+        ldo32(.L0, 3, ARG, 8),
+        ldo32(.L0, 4, ARG, 12),
+        DONE,
+        add(5, 1, 2),
+        nop(2),
+        sto32(.L0, 1, 3, 0),
+        sto32(.L0, 5, 3, 4),
+        DONE,
+        sto32(.L0, 4, 3, 8),
+        DONE,
+        jmp(RET, 1),
+        nop(6),
+    ])?
+    c.words()
+}
+
+/// Words one turn of `add_blocks_code` adds.
+pub const TURN: u32 = 4
+
+/// Code and the two offsets in it where a turn may go on.
+pub struct AddBlocks { pub code: Vec<u32>, pub turn: u32, pub finish: u32 }
+
+/// Stage e. out[i] = a[i] + b[i] on 32-bit words.
+/// i18 -> { a, b, out, address of the turn list, mark address, mark }.
+/// The turn list holds the address to jump to after each turn: `turn` for one more, `finish` at the end. That way the
+/// loop needs no compare and no conditional branch, two instruction kinds less to guess.
+pub fn add_blocks_code() -> AddBlocks fails { Trouble } {
+    let a: u32 = 1
+    let b: u32 = 2
+    let out: u32 = 3
+    let list: u32 = 4
+    let mark_at: u32 = 5
+    let mark: u32 = 6
+    let next: u32 = 7
+    let c = Code.of([ldo32(.L0, r, ARG, 4 * (r - a)) for r in a..=mark])?
+    c.put([DONE])?
+    let turn = c.align()?
+    for k in 0..TURN { c.put([ldo32(.L0, 8 + k, a, 4 * k), ldo32(.L0, 12 + k, b, 4 * k)])? }
+    c.put([ldo32(.L0, next, list, 0), DONE])?
+    for k in 0..TURN { c.put([add(20 + k, 8 + k, 12 + k)])? }
+    c.put([add_imm(a, a, 16), add_imm(b, b, 16), add_imm(list, list, 4), nop(2)])?
+    for k in 0..TURN { c.put([sto32(.L0, 20 + k, out, 4 * k)])? }
+    c.put([nop(2), add_imm(out, out, 16), nop(2), jmp(next, 1), nop(6)])?
+    let finish = c.align()?
+    c.put([DONE, sto32(.L0, mark, mark_at, 0), DONE, jmp(RET, 1), nop(6)])?
+    AddBlocks { code: c.words(), turn: turn, finish: finish }
+}

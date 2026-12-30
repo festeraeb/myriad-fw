@@ -1,0 +1,23 @@
+/// Machine code for one place in memory.
+namespace shave12
+
+pub struct Code { pub bytes: Vec<u8> }
+
+pub fn Code.of(list: [Insn]) -> Code fails { Trouble } {
+    let c = Code { bytes: [] }
+    c.put(list)?
+    c
+}
+
+pub fn Code.put(mut c: Code, list: [Insn]) fails { Trouble } {
+    for i in list { c.bytes.push_bytes(i.encode()?) }
+}
+
+/// Fills with NOPs up to a 16-byte line and gives the offset: jump targets start a fetch line.
+pub fn Code.align(mut c: Code) -> u32 fails { Trouble } {
+    while c.bytes.len() % 16 != 0 { c.put([nop(1)])? }
+    c.bytes.len().to_u32()
+}
+
+/// Little-endian words, padded with zeros.
+pub fn Code.words(c: Code) -> Vec<u32> { to_words(padded(c.bytes)) }

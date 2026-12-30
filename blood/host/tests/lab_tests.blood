@@ -1,0 +1,86 @@
+namespace shave12
+
+test "lines the lab cannot use are refused before anything is sent" {
+    provide { Replay([]) } {
+        let lab = Lab.new(false)
+        for (line, words) in [
+            ("i 32 1", "no such register"),
+            ("i 5 12x", "12x: invalid digit found in string"),
+            ("i x 1", "x: invalid digit found in string"),
+            ("p 70000000 4294967295", "4294967295 words are more than the memory of the chip"),
+            ("w 0 524289", "524289 words are more than the memory of the chip"),
+            ("f 0 524289 00000000", "524289 words are more than the memory of the chip"),
+            ("r 0 524289", "524289 words are more than the memory of the chip"),
+            ("v 32 000102030405060708090a0b0c0d0e0f", "bad vector register line: v 32 000102030405060708090a0b0c0d0e0f"),
+            ("v 1 00010203", "bad vector register line: v 1 00010203"),
+            ("v 1 0001", "not whole words"),
+            ("m 0 001", "not hex bytes: 001"),
+            ("x name", "cannot read this line: x name"),
+            ("x name 00 00", "cannot read this line: x name 00 00"),
+            ("y", "cannot read this line: y"),
+        ] { assert why(try lab.line(line)) == words }
+        for line in ["", "  ", "# x name 00", "#y"] { assert lab.line(line)? == .None }
+        assert Told.verdict() == ""
+    }
+}
+
+/// What the lab asks for when it begins, then these.
+fn begun(list: [Exchange]) -> Vec<Exchange> {
+    let all: Vec<Exchange> = [said('L', [LOW.param, 0, 0, 0], [4]), said('C', [LOW.payload, OP_BRING_UP, 0], [OK])]
+    for e in list { all.push(e.clone()) }
+    all
+}
+
+fn one_word(value: u32) -> Exchange { said('D', [0x7000_0000, 4], [value]) }
+
+const PRINT: str = "p 70000000 1\n"
+
+test "while a line is late the stick hears from the lab every 2 seconds" {
+    let second: u64 = 1_000_000_000
+    let hello: Vec<Exchange> = []
+    provide { std.sys.Host } { hello.push(whole_log("run")?[1].clone()) }
+    let list = begun([one_word(1), hello[0].clone(), hello[0].clone(), one_word(2), hello[0].clone(), hello[0].clone(), one_word(3)])
+    let pieces: Vec<(u64, Vec<u8>)> = [
+        (0, std.bytes.of_str(PRINT)), (5 * second, std.bytes.of_str(PRINT)), (second, std.bytes.of_str("p 700")), (3 * second, std.bytes.of_str("00000 1")),
+    ]
+    provide { Replay(list), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow(pieces) } {
+        assert why(try run_lab(false)) == "no failure"
+        assert Told.verdict() == ""
+        assert std.sys.Stdio.Capture.stdout_text()? == "p 70000000 01000000\np 70000000 02000000\np 70000000 03000000\n"
+    }
+}
+
+test "how a line of the lab may end, and how long it may be" {
+    let long = std.text.repeat("#", LINE - 1)
+    let too_long = "a line of more than 8388608 characters"
+    for (input, answers, words) in [
+        ("p 70000000 1", 1u64, "no failure"),
+        ("\n\r\np 70000000 1\r\n\n#", 1, "no failure"),
+        ("$PRINT$PRINT", 2, "no failure"),
+        ("", 0, "no failure"),
+        // the end counts as a character of the line
+        ("$long\n$PRINT", 1, "no failure"),
+        ("$long#\n$PRINT", 0, "$too_long"),
+        ("$PRINT$long#", 1, "no failure"),
+        ("$PRINT$long##", 1, "$too_long"),
+    ] {
+        provide { Replay(begun([one_word(7) for _ in 0..answers])), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow([(0, std.bytes.of_str(input))]) } {
+            assert why(try run_lab(false)) == words
+            assert Told.verdict() == "" && std.sys.Stdio.Capture.stdout_text()?.lines().len() == answers
+        }
+    }
+}
+
+test "a line that is no text ends the lab" {
+    for (bytes, words) in [
+        ([0xFFu8, 0xFE, '\n'], "invalid utf-8 sequence of 1 bytes from index 0"),
+        (['#', 0xE2, 0x82], "incomplete utf-8 byte sequence from index 1"),
+    ] {
+        let input = std.bytes.of_str(PRINT)
+        input.push_bytes(bytes)
+        provide { Replay(begun([one_word(1)])), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow([(0, input)]) } {
+            assert why(try run_lab(false)) == words
+            assert Told.verdict() == "" && std.sys.Stdio.Capture.stdout_text()? == "p 70000000 01000000\n"
+        }
+    }
+}

@@ -1,0 +1,96 @@
+/// What several test files use.
+namespace shave12
+
+/// The words of a failure.
+fn why<T>(r: Result<T, Trouble>) -> str { match r { .Ok(_) => "no failure", .Err(e) => e.text.clone() } }
+
+/// One request and the reply it got.
+struct Exchange { request: Vec<u8>, reply: Vec<u8> }
+
+/// How far the replay is, and the first request that was not the expected one.
+struct Tape { list: Vec<Exchange>, next: u64, wrong: str }
+
+/// Test hook: how the replay went.
+service Told {
+    /// Empty when every request came as expected and none is left.
+    fn verdict() -> str
+}
+
+fn tape(list: [Exchange]) -> std.sync.Shared<std.sync.Mutex<Tape>> {
+    std.sync.Shared.new_mutex(Tape { list: [e.clone() for e in list], next: 0, wrong: "" })
+}
+
+/// The recording as far as `at`, and then its last `end` exchanges: 4 for the echo, the parameter, the halt and its answer, 5
+/// with the reset.
+fn cut_short(list: [Exchange], at: u64, end: u64) -> Vec<Exchange> {
+    let out = [e.clone() for e in list[..at]]
+    for e in list[list.len() - end..] { out.push(e.clone()) }
+    out
+}
+
+/// The reply to this request. It must be the next one of the list, byte for byte.
+fn Tape.answer(mut t: Tape, request: [u8]) -> Vec<u8> {
+    let k = t.next
+    t.next += 1
+    if k < t.list.len() && request == t.list[k].request.view_of() { return t.list[k].reply.clone() }
+    if t.wrong == "" { t.wrong = "request $k is ${spaced(request[..std.num.min(request.len(), 512)])}" }
+    []
+}
+
+/// Plays exchanges back in place of the stick.
+layer Replay(list: Vec<Exchange>): Link, Told {
+    let state: std.sync.Shared<std.sync.Mutex<Tape>> = tape(list)
+
+    fn ask(request: [u8]) -> Vec<u8> fails { Trouble } { state.with_mutex { mut t => t.answer(request) } }
+
+    /// A stream stands in the list as one request: the command and what follows it.
+    fn ask_with(request: [u8], data: [u8]) -> Vec<u8> fails { Trouble } {
+        let whole = request.to_vec()
+        whole.push_bytes(data)
+        state.with_mutex { mut t => t.answer(whole) }
+    }
+
+    fn ask_for(request: [u8], _count: u64) -> Vec<u8> fails { Trouble } { state.with_mutex { mut t => t.answer(request) } }
+
+    fn layout() -> Layout { LOW }
+
+    fn verdict() -> str {
+        state.with_mutex { mut t =>
+            if t.wrong != "" { t.wrong.clone() } else if t.next != t.list.len() { "${t.next} of ${t.list.len()} requests came" } else { "" }
+        }
+    }
+}
+
+/// An exchange written as words: the letter, the words after it, and the words of the reply.
+fn said(letter: u8, words: [u32], reply: [u32]) -> Exchange { Exchange { request: command(letter, words), reply: to_bytes(reply) } }
+
+/// Standard input that is there at once.
+layer Fed: Source needs { std.sys.Stdio } {
+    fn read_within(mut into: std.bytes.Bytes, _most: u64) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+}
+
+fn still_to_come(pieces: [(u64, Vec<u8>)]) -> std.sync.Shared<std.sync.Mutex<Vec<(u64, Vec<u8>)>>> {
+    std.sync.Shared.new_mutex([(p.0, p.1.clone()) for p in pieces])
+}
+
+/// Standard input that comes in pieces, each after so many nanoseconds.
+layer Slow(pieces: Vec<(u64, Vec<u8>)>): Source needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<(u64, Vec<u8>)>>> = still_to_come(pieces)
+
+    fn read_within(mut into: std.bytes.Bytes, most: u64) -> u64 fails { std.sys.IoError } {
+        let left: u64 = state.with_mutex { mut p => if p.is_empty() { 0 } else { p[0].0 } }
+        let wait = std.num.min(left, most)
+        std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        if left > most {
+            state.with_mutex { mut p => p[0].0 -= most }
+            fail std.sys.io(.TimedOut, "standard input")
+        }
+        state.with_mutex { mut p =>
+            if p.is_empty() { return 0 }
+            let n = p[0].1.len()
+            into.push_bytes(p[0].1)
+            p.drop_front(1)
+            n
+        }
+    }
+}

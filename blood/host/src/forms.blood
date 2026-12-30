@@ -1,0 +1,121 @@
+/// The SHAVE instructions we can write, as a table: one instruction per packet.
+///
+/// Every form here was run on our MA2450 with each bit of its register and number fields (stage b, spec section 17, which
+/// also says where each form was first published). Stop, wait, jump and add are read as on the newer NPU 5000. Load and
+/// store are not: they have the layout of the NPU 3720, register fields one bit lower.
+///
+/// Form of a one-unit packet, little endian: low 4 bits say which pair of units, then two 2-bit sizes, then the body.
+///
+/// To add an instruction: a name in `Op`, a row in `FORMS`, a short function under the table. Writing, reading, printing
+/// and the comparison with the Rust encoder work from the table.
+namespace shave12
+
+@derive(Copy, Eq, Show)
+pub enum Op { Nop, Swih, Jmp, Add, AddImm, Ldo32L0, Ldo32L1, Sto32L0, Sto32L1 }
+
+/// One operand: `bits` bits of the packet from bit `at` on (0 bits: there is no operand). It takes the numbers from `low`
+/// to `high` in steps of `step` and stores them less `low`.
+@derive(Copy)
+pub struct Field { pub register: bool, pub at: u64, pub bits: u64, pub low: u64, pub high: u64, pub step: u64 }
+
+/// One instruction: the bits that never change, its length in bytes, and its operands in the order we write them.
+pub struct Form { pub op: Op, pub name: str, pub fixed: u64, pub len: u64, pub fields: [Field; 3] }
+
+/// Largest load and store offset we use; stage b tries every bit of it. The field goes on above.
+pub const MAX_OFFSET: u32 = 2044
+
+pub const FORMS: [Form; 9] = [
+    // wait 1 to 8 cycles
+    Form { op: .Nop,     name: "NOP",         fixed: 0,           len: 1, fields: [number(4, 4, 1, 8), NONE, NONE] },
+    // stop with a reason
+    Form { op: .Swih,    name: "BRU.SWIH",    fixed: 0x547,       len: 3, fields: [number(11, 5, 0, 31), NONE, NONE] },
+    // jump to the address in a register; six delay cycles follow. The number is the size of the delay code
+    Form { op: .Jmp,     name: "BRU.JMP",     fixed: 0x147,       len: 3, fields: [register(11), number(16, 8, 0, 255), NONE] },
+    // d = a + b
+    Form { op: .Add,     name: "IAU.ADD",     fixed: 0xC6,        len: 4, fields: [register(18), register(13), register(23)] },
+    // d = a + 0 to 127
+    Form { op: .AddImm,  name: "IAU.ADD",     fixed: 0x8000_00C6, len: 4, fields: [register(18), register(13), number(23, 7, 0, 127)] },
+    // d = [base + offset]
+    Form { op: .Ldo32L0, name: "LSU0.LDO.32", fixed: 0x0140_02C2, len: 5, fields: [register(12), register(17), OFFSET] },
+    Form { op: .Ldo32L1, name: "LSU1.LDO.32", fixed: 0x0140_02C9, len: 5, fields: [register(12), register(17), OFFSET] },
+    // [base + offset] = s
+    Form { op: .Sto32L0, name: "LSU0.STO.32", fixed: 0x0140_06C2, len: 5, fields: [register(12), register(17), OFFSET] },
+    Form { op: .Sto32L1, name: "LSU1.STO.32", fixed: 0x0140_06C9, len: 5, fields: [register(12), register(17), OFFSET] },
+]
+
+const NONE: Field = number(0, 0, 0, 0)
+/// A load or store offset counts bytes and is a whole number of words.
+const OFFSET: Field = Field { register: false, at: 25, bits: 15, low: 0, high: 2044, step: 4 }
+
+fn register(at: u64) -> Field { Field { register: true, at: at, bits: 5, low: 0, high: 31, step: 1 } }
+fn number(at: u64, bits: u64, low: u64, high: u64) -> Field { Field { register: false, at: at, bits: bits, low: low, high: high, step: 1 } }
+
+/// An instruction: its operands stand in the order of the table.
+@derive(Copy, Eq)
+pub struct Insn { pub op: Op, pub args: [u32; 3] }
+
+/// The two load and store units.
+@derive(Copy, Eq)
+pub enum Lsu { L0, L1 }
+
+pub fn nop(cycles: u32) -> Insn { Insn { op: .Nop, args: [cycles, 0, 0] } }
+pub fn swih(reason: u32) -> Insn { Insn { op: .Swih, args: [reason, 0, 0] } }
+pub fn jmp(to: u32, delay: u32) -> Insn { Insn { op: .Jmp, args: [to, delay, 0] } }
+pub fn add(d: u32, a: u32, b: u32) -> Insn { Insn { op: .Add, args: [d, a, b] } }
+pub fn add_imm(d: u32, a: u32, v: u32) -> Insn { Insn { op: .AddImm, args: [d, a, v] } }
+pub fn ldo32(unit: Lsu, d: u32, base: u32, offset: u32) -> Insn {
+    Insn { op: if unit is .L0 { .Ldo32L0 } else { .Ldo32L1 }, args: [d, base, offset] }
+}
+pub fn sto32(unit: Lsu, s: u32, base: u32, offset: u32) -> Insn {
+    Insn { op: if unit is .L0 { .Sto32L0 } else { .Sto32L1 }, args: [s, base, offset] }
+}
+
+fn Field.takes(f: Field, v: u64) -> bool { v >= f.low && v <= f.high && (v - f.low) % f.step == 0 }
+
+fn row(op: Op) -> u64 {
+    for i in 0..FORMS.len() { if FORMS[i].op == op { return i } }
+    0
+}
+
+/// The packet. Fails for an operand that does not fit into its field.
+pub fn Insn.encode(i: Insn) -> Vec<u8> fails { Trouble } {
+    let f = FORMS[row(i.op)]
+    let word = f.fixed
+    for k in 0..3 {
+        let v = i.args[k].to_u64()
+        if !f.fields[k].takes(v) { fail Trouble { text: "${i.text()}: $v does not fit" } }
+        word = word | (v - f.fields[k].low) << f.fields[k].at
+    }
+    [(word >> (8 * k) & 255).to_u8() for k in 0..f.len]
+}
+
+/// Reads one instruction and its length; `.None` for anything the table does not have, down to a single unknown bit.
+pub fn decode(code: [u8]) -> Option<(Insn, u64)> {
+    for f in FORMS {
+        if code.len() < f.len { continue }
+        let word: u64 = 0
+        for k in 0..f.len { word = word | code[k].to_u64() << (8 * k) }
+        let i = Insn { op: f.op, args: [0; 3] }
+        let good = true
+        for k in 0..3 {
+            let field = f.fields[k]
+            let raw = word >> field.at & ((1 << field.bits) - 1)
+            // what is left in the end must be the fixed bits and nothing else
+            word = word ^ raw << field.at
+            good = good && field.takes(raw + field.low)
+            i.args[k] = (raw + field.low).to_u32()
+        }
+        if good && word == f.fixed { return .Some((i, f.len)) }
+    }
+    .None
+}
+
+/// As we write it: `IAU.ADD i5 i6 100`.
+pub fn Insn.text(i: Insn) -> str {
+    let f = FORMS[row(i.op)]
+    let out = f.name.clone()
+    for k in 0..3 {
+        if f.fields[k].bits > 0 { out.push(if f.fields[k].register { " i${i.args[k]}" } else { " ${i.args[k]}" }) }
+    }
+    out
+}

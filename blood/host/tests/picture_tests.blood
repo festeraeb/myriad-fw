@@ -1,0 +1,110 @@
+namespace shave12
+
+/// The pictures of a stream that comes in pieces of `most` bytes: size, then the pixels.
+fn pictures(stream: [u8], most: u64) -> Vec<str> fails { Trouble } {
+    let f = Film.new()
+    let at: u64 = 0
+    let out: Vec<str> = []
+    loop {
+        let more = f.next({ mut into =>
+            let n = std.num.min(most, stream.len() - at)
+            into.push_bytes(stream[at..at + n])
+            at += n
+            n
+        })?
+        if !more { return out }
+        out.push("${f.w}x${f.h} ${spaced(f.pixels())}")
+    }
+}
+
+/// A picture as PPM.
+fn ppm(w: u64, h: u64, rgb: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("P6\n$w $h\n255\n")
+    out.push_bytes(rgb)
+    out
+}
+
+test "pictures one after the other, in pieces of any size" {
+    let s = ppm(3, 2, [0, 0, '#', 1, 0, '#', 2, 0, '#', 0, 1, '#', 1, 1, '#', 2, 1, '#'])
+    // the pixels of the second begin with a line end, those of the third with P6
+    s.push_bytes("P6 # made by hand\n# another line\n1\t+1 255\n\n\r ")
+    s.push_bytes(ppm(1, 1, "P6\n"))
+    s.push_bytes("\n# nothing more")
+    let want = ["3x2 00 00 23 01 00 23 02 00 23 00 01 23 01 01 23 02 01 23", "1x1 0a 0d 20", "1x1 50 36 0a"]
+    for most in [1u64, 7, 1000] { assert pictures(s, most)? == want }
+    assert pictures([], 1)?.is_empty()
+}
+
+test "what is no picture has its words" {
+    let cases = [
+        ("P5\n1 1\n255\n\0", "this is not a PPM picture (P6)"),
+        ("GIF89a_and_so_on", "this is not a PPM picture"),
+        ("P6\n1 1\n65535\n\0\0\0\0\0\0", "a PPM picture must have 1 byte per colour"),
+        ("P6\n2 1\n255\nabc", "a picture of 2 x 1 pixels ends after 3 bytes"),
+        ("P6\n0 1\n255\n", "a picture of 0 x 1 pixels"),
+        ("P6\n99999999 20001\n255\n", "a picture of 99999999 x 20001 pixels"),
+        ("P6\n20000 20000\n255\nabcdef", "a picture of 20000 x 20000 pixels ends after 6 bytes"),
+        ("P6\n1", "the picture ends in its first line"),
+        ("P", "the picture ends in its first line"),
+        ("P6\n1 -1 255\n", "a PPM picture with the size \"-1\""),
+        ("P6\n1 1x 255\n", "a PPM picture with the size \"1x\""),
+        ("P6\n100000000 1 255\n", "this is not a PPM picture"),
+    ]
+    for (stream, words) in cases { assert why(try pictures(stream, 5)) == words }
+    // bytes above 7f, one character each
+    assert why(try pictures([0x50, 0x36, 0x0A, 0xFF, 0xE9, 0x0A], 9)) == "a PPM picture with the size \"\u{ff}\u{e9}\""
+}
+
+fn shape(c: u64, h: u64, w: u64) -> Tensor {
+    Tensor { at: 0, pixel: c, row: c * w, bytes: true, c: c, h: h, w: w, factor: 1.0, memory: 0, size: c * h * w }
+}
+
+test "a wide picture gets bars" {
+    // 8 x 2 into 4 x 4: 4 x 1 pixels, each the middle of 2 x 2, and one and a half rows of grey above, rounded down
+    let rgb = [(10 * (k / 3 % 8 / 2) + 50).to_u8() for k in 0u64..48]
+    let (b, place) = fit(rgb, 8, 2, shape(3, 4, 4), .Bars(114))
+    let grey = Vec.filled<u8>(12, 114)
+    assert b.view_of()[0..12] == grey && b.view_of()[24..36] == grey && b.view_of()[36..] == grey
+    // the triangle reaches into the neighbours; the middle of the steps stays
+    assert b[15] == 60 && b[18] == 70
+    assert place.back([1.0, 1.0, 3.0, 2.0]) == [2.0, 0.0, 6.0, 2.0] && place.back([-5.0, 0.0, 99.0, 99.0]) == [0.0, 0.0, 8.0, 2.0]
+}
+
+test "the same size changes nothing" {
+    let rgb = [(k * 37 % 251).to_u8() for k in 0u64..60]
+    for how in [Fit.Stretch, Fit.Bars(1), Fit.Crop(1.0)] {
+        assert fit(rgb, 5, 4, shape(3, 4, 5), how).0 == rgb
+    }
+}
+
+test "the middle of the picture, and grey" {
+    // 6 x 4, the inner 2 x 2 is red, all else blue
+    let rgb: Vec<u8> = []
+    for k in 0u64..24 { rgb.push_bytes(if k % 6 / 2 == 1 && (k / 6 + 1) / 2 == 1 { [255, 0, 0] } else { [0, 0, 255] }) }
+    let (b, place) = fit(rgb, 6, 4, shape(3, 2, 2), .Crop(0.5))
+    assert b == [255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0] && place.back([0.0, 0.0, 2.0, 2.0]) == [2.0, 1.0, 4.0, 3.0]
+    assert fit(rgb, 6, 4, shape(1, 2, 2), .Crop(0.5)).0 == [76, 76, 76, 76]
+}
+
+test "how a picture is fitted stands in the network" {
+    let good = [
+        ("fit stretch", "stretch"),
+        ("fit bars 7", "bars 7"),
+        ("fit crop 0.875", "crop 0.875"),
+        ("fit crop 1e-1\nfit stretch", "crop 0.1"),
+        ("box exp 16", "bars 114"),
+        ("box exp 16\nfit stretch", "stretch"),
+        ("class a", "stretch"),
+    ]
+    for (notes, want) in good {
+        assert match Fit.of(with_notes(notes)?)? { .Stretch => "stretch", .Bars(g) => "bars $g", .Crop(s) => "crop $s" } == want
+    }
+    for text in ["bars", "bars 256", "bars -1", "bars 1 ", "crop", "crop 0.09", "crop 1.1", "crop nan", "stretch it", "Stretch", ""] {
+        assert why(try Fit.of(with_notes("fit $text")?)) == "the network says \"fit $text\""
+    }
+}
+
+fn with_notes(notes: str) -> Network fails { Trouble } {
+    Network.from_bytes(with_checksum(made_up(tensor_words(CMX + 0x200, 1), tensor_words(CMX + 0x300, 0), notes)))?
+}

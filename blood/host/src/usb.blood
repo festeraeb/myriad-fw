@@ -1,0 +1,163 @@
+/// The stick through Linux' usbfs, without any library.
+namespace shave12
+
+@derive(Copy)
+pub struct Id { pub vendor: u32, pub product: u32 }
+
+/// Boot ROM of the Myriad 2.
+pub const ROM: Id = Id { vendor: 0x03E7, product: 0x2150 }
+/// A stick that runs the stock firmware.
+pub const STOCK: Id = Id { vendor: 0x03E7, product: 0xF63B }
+/// Our own firmware.
+pub const OURS: Id = Id { vendor: 0x1209, product: 0x0001 }
+
+/// `03e7:2150`
+pub fn Id.text(id: Id) -> str { "${std.text.fmt_hex_u64(id.vendor.to_u64(), 4)}:${std.text.fmt_hex_u64(id.product.to_u64(), 4)}" }
+
+/// `struct usbdevfs_bulktransfer` of the kernel.
+@derive(Copy)
+@repr(C)
+pub struct Bulk { ep: u32, len: u32, timeout_ms: u32, data: std.ffi.MutPtr<u8> }
+
+const USBDEVFS_BULK: u64 = 0xC018_5502
+const USBDEVFS_CLAIMINTERFACE: u64 = 0x8004_550F
+/// Largest piece one call may move.
+const PIECE: u64 = 16384
+
+pub shareable extern service Usbfs {
+    fn claim(fd: i32, request: u64, ...mut interface: u32) -> i32 fails { std.os.Errno } = "ioctl"
+    fn bulk(fd: i32, request: u64, ...b: Bulk) -> i32 fails { std.os.Errno } = "ioctl"
+    /// memset of no bytes: it writes nothing and returns the address of the buffer, which `Bulk` has to hold.
+    fn address(@ptr mut b: [u8], value: i32, count: u64) -> std.ffi.MutPtr<u8> = "memset"
+}
+
+/// What we ask the kernel for. In the tests a list of answers stands in its place.
+pub service Kernel {
+    /// Takes interface 0 for us.
+    fn claim(fd: i32) fails { std.os.Errno }
+    /// One transfer in the direction of the endpoint; how many bytes moved.
+    fn bulk(fd: i32, ep: u32, mut data: [u8], timeout_ms: u32) -> u64 fails { std.os.Errno }
+}
+
+pub layer Linux: Kernel needs { Usbfs } {
+    fn claim(fd: i32) fails { std.os.Errno } {
+        let interface: u32 = 0
+        let _ = Usbfs.claim(fd, USBDEVFS_CLAIMINTERFACE, mut interface)?
+    }
+    fn bulk(fd: i32, ep: u32, mut data: [u8], timeout_ms: u32) -> u64 fails { std.os.Errno } {
+        let b = Bulk { ep: ep, len: data.len().to_u32(), timeout_ms: timeout_ms, data: Usbfs.address(mut data, 0, 0) }
+        Usbfs.bulk(fd, USBDEVFS_BULK, b)?.to_u64()
+    }
+}
+
+/// Device node of the stick with this id (the last one, if there are more).
+pub fn find_usb(id: Id) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(devices) = try std.sys.Fs.list("/sys/bus/usb/devices") else { return .None }
+    let found: Option<str> = .None
+    for e in devices {
+        let dir = "/sys/bus/usb/devices/${e.name}"
+        if sysfs_number(dir, "idVendor", 16) != .Some(id.vendor) || sysfs_number(dir, "idProduct", 16) != .Some(id.product) { continue }
+        match (sysfs_number(dir, "busnum", 10), sysfs_number(dir, "devnum", 10)) {
+            (.Some(bus), .Some(dev)) => { found = .Some("/dev/bus/usb/${three(bus)}/${three(dev)}") }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn sysfs_number(dir: str, file: str, radix: u8) -> Option<u32> needs { std.sys.Fs } {
+    let v: Option<u64> = try { std.num.parse_u64_radix(std.sys.Fs.read_text("$dir/$file")?.trim(), radix)? }
+    .Some(v?.to_u32())
+}
+
+fn three(v: u32) -> str {
+    let s = "$v"
+    while s.len() < 3 { s = "0$s" }
+    s
+}
+
+pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - start).to_f64() / 1e9 }
+
+/// Waits until a device with this id is there; its device node.
+pub fn wait_for_usb(id: Id, seconds: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let start = std.sys.Clock.now()
+    while true {
+        if find_usb(id) is .Some(p) { return p.clone() }
+        if seconds_since(start) > seconds.to_f64() { break }
+        pause(100)
+    }
+    fail Trouble { text: "no ${id.text()} on the USB bus after $seconds s" }
+}
+
+/// An open stick with interface 0 claimed. It must be closed.
+pub linear struct Usb { priv fd: std.os.Fd }
+
+/// Tries for a few seconds, udev may still be setting the permissions.
+pub fn Usb.open(path: str) -> Usb needs { std.sys.Fs, std.sys.Clock, Kernel } fails { Trouble } {
+    let start = std.sys.Clock.now()
+    loop {
+        let fd = std.sys.Fs.open(path, .ReadWrite) catch {
+            e => {
+                if seconds_since(start) > 3.0 { fail Trouble { text: "$path: ${io_text(e)}" } }
+                pause(100)
+                continue
+            }
+        }
+        Kernel.claim(fd.borrow().raw_fd()) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail Trouble { text: "claim $path: ${errno_text(e)}" }
+            }
+        }
+        return Usb { fd: move fd }
+    }
+}
+
+pub fn Usb.close(move u: Usb) needs { std.sys.Fs } {
+    let Usb { fd } = move u
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn Usb.bulk(u: Usb, ep: u32, mut data: [u8], timeout_ms: u32) -> u64 needs { Kernel } fails { Trouble } {
+    Kernel.bulk(u.fd.borrow().raw_fd(), ep, mut data, timeout_ms) catch {
+        e => fail Trouble { text: "USB endpoint 0x${std.text.fmt_hex_u64(ep.to_u64(), 2)}: ${errno_text(e)}" }
+    }
+}
+
+pub fn Usb.send(u: Usb, data: [u8]) needs { Kernel } fails { Trouble } {
+    let copy = data.to_vec()
+    // the kernel reads the buffer by its address: it has to live until all is sent
+    defer keep(copy)
+    let at: u64 = 0
+    while at < copy.len() {
+        let piece = copy.slice_mut(at, std.num.min((at / PIECE + 1) * PIECE, copy.len()))
+        let n = u.bulk(0x01, mut piece, 3000)?
+        if n == 0 { fail Trouble { text: "USB: nothing sent" } }
+        at += n
+    }
+}
+
+pub fn Usb.receive(u: Usb, timeout_ms: u32) -> Vec<u8> needs { Kernel } fails { Trouble } {
+    let buf = Vec.filled<u8>(512, 0)
+    let n = u.bulk(0x81, mut buf, timeout_ms)?
+    buf.truncate(n)
+    buf
+}
+
+/// `count` bytes, or as many as came until the stick ended the transfer.
+pub fn Usb.receive_long(u: Usb, count: u64, timeout_ms: u32) -> Vec<u8> needs { Kernel } fails { Trouble } {
+    let buf = Vec.filled<u8>(count, 0)
+    let at: u64 = 0
+    while at < count {
+        let end = std.num.min(at + PIECE, count)
+        let piece = buf.slice_mut(at, end)
+        at += u.bulk(0x81, mut piece, timeout_ms)?
+        if at < end { break }
+    }
+    buf.truncate(at)
+    buf
+}
+
+fn keep<T>(_v: T) {}

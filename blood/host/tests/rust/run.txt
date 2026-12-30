@@ -1,0 +1,80 @@
+stick in its boot ROM: /dev/bus/usb/001/007
+our firmware answers as 1209:0001 after 0.0 s: /dev/bus/usb/001/008
+LEON program loaded and answering
+
+STAGE a  SHAVE 0: power, clock, reset
+  registers before:
+    clocks    10f00000:  +0=e0450bff  +4=000000c4  +10=00000000  +14=00000000  +34=00000000  +54=00000000
+    power     20ef0000:  +20=00007ff8  +24=000f8007  +28=000f8007  +2c=ff6f8007
+    SHAVE clk 20fc0000:  +48=00000000  +50=00010000
+    SHAVE 0   20f00000:  +1000=00000000  +1004=00000000  +100c=00000000  +1024=00000000  +6010=00000000
+  SHAVE power islands on: none
+  yes SHAVE 0 is powered, clocked, out of reset and holds register values: ok
+  registers after:
+    clocks    10f00000:  +0=e0458bff  +4=000000c4  +10=00008000  +14=00000000  +34=00000000  +54=00000000
+    power     20ef0000:  +20=00007ff0  +24=000f800f  +28=000f800f  +2c=ff6f800f
+    SHAVE clk 20fc0000:  +48=fffff001  +50=ffffffff
+    SHAVE 0   20f00000:  +1000=00000804  +1004=00000000  +100c=00000000  +1024=00000000  +6010=00000000
+  yes slice 0 of the CMX holds what we write
+STAGE a  PASS
+
+STAGE b  SHAVE 0 runs our code and writes to CMX
+  yes it runs a row of waits and stops at their end (machine code known on this chip): halt reason 0x3f000, pc 0x70000140, i18 0x55aa00ff
+  yes IAU.ADD i5 i6 i7 does what we think: i5=0xe00140d0 (halt reason 0x3f000, pc 0x70000120, i18 0x7000a120)
+  yes IAU.ADD i5 i6 100 does what we think: i5=0x7000a0c4 (halt reason 0x3f000, pc 0x70000120, i18 0x7000a120)
+  yes LSU0.LDO.32 i5 i6 4 does what we think: i5=0x5a001919 (halt reason 0x3f000, pc 0x70000120, i18 0x7000a120)
+  yes BRU.JMP i9 does what we think: nothing changed (halt reason 0x3f000, pc 0x70000040, i18 0x7000a120)
+  yes NOP 1 to 8 does what we think: 8 of 8
+  yes IAU.ADD, every field does what we think: 24 of 24
+  yes IAU.ADD with a number, every field does what we think: 24 of 24
+  yes BRU.JMP, register field does what we think: 8 of 8
+  yes LSU0.LDO.32, every field does what we think: 27 of 27
+  yes LSU1.LDO.32, every field does what we think: 27 of 27
+  yes LSU0.STO.32, every field does what we think: 27 of 27
+  yes LSU1.STO.32, every field does what we think: 27 of 27
+  yes LSU0.STO.32 writes the known word to CMX: [0x7000a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70000120, i18 0x7000a120)
+STAGE b  PASS
+
+STAGE c  the other 11, one after the other
+  yes SHAVE 1 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 1 runs and stops: halt reason 0x3f000, pc 0x70020140, i18 0x55aa00ff
+  yes SHAVE 1 writes the known word to its CMX: [0x7002a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70020120, i18 0x7002a120)
+  yes SHAVE 2 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 2 runs and stops: halt reason 0x3f000, pc 0x70040140, i18 0x55aa00ff
+  yes SHAVE 2 writes the known word to its CMX: [0x7004a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70040120, i18 0x7004a120)
+  yes SHAVE 3 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 3 runs and stops: halt reason 0x3f000, pc 0x70060140, i18 0x55aa00ff
+  yes SHAVE 3 writes the known word to its CMX: [0x7006a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70060120, i18 0x7006a120)
+  yes SHAVE 4 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 4 runs and stops: halt reason 0x3f000, pc 0x70080140, i18 0x55aa00ff
+  yes SHAVE 4 writes the known word to its CMX: [0x7008a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70080120, i18 0x7008a120)
+  yes SHAVE 5 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 5 runs and stops: halt reason 0x3f000, pc 0x700a0140, i18 0x55aa00ff
+  yes SHAVE 5 writes the known word to its CMX: [0x700aa120]=0xc0de5a7e (halt reason 0x3f000, pc 0x700a0120, i18 0x700aa120)
+  yes SHAVE 6 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 6 runs and stops: halt reason 0x3f000, pc 0x700c0140, i18 0x55aa00ff
+  yes SHAVE 6 writes the known word to its CMX: [0x700ca120]=0xc0de5a7e (halt reason 0x3f000, pc 0x700c0120, i18 0x700ca120)
+  yes SHAVE 7 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 7 runs and stops: halt reason 0x3f000, pc 0x700e0140, i18 0x55aa00ff
+  yes SHAVE 7 writes the known word to its CMX: [0x700ea120]=0xc0de5a7e (halt reason 0x3f000, pc 0x700e0120, i18 0x700ea120)
+  yes SHAVE 8 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 8 runs and stops: halt reason 0x3f000, pc 0x70100140, i18 0x55aa00ff
+  yes SHAVE 8 writes the known word to its CMX: [0x7010a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70100120, i18 0x7010a120)
+  yes SHAVE 9 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 9 runs and stops: halt reason 0x3f000, pc 0x70120140, i18 0x55aa00ff
+  yes SHAVE 9 writes the known word to its CMX: [0x7012a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70120120, i18 0x7012a120)
+  yes SHAVE 10 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 10 runs and stops: halt reason 0x3f000, pc 0x70140140, i18 0x55aa00ff
+  yes SHAVE 10 writes the known word to its CMX: [0x7014a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70140120, i18 0x7014a120)
+  yes SHAVE 11 is powered, clocked, out of reset and holds register values: ok
+  yes SHAVE 11 runs and stops: halt reason 0x3f000, pc 0x70160140, i18 0x55aa00ff
+  yes SHAVE 11 writes the known word to its CMX: [0x7016a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70160120, i18 0x7016a120)
+STAGE c  PASS
+
+STAGE d  all 12 together
+  yes all 12 started together write their own index and the right sum: right rounds of 10 per SHAVE: 10 10 10 10 10 10 10 10 10 10 10 10
+STAGE d  PASS
+
+12 SHAVEs halted
+chip reset, the stick is back in its boot ROM: /dev/bus/usb/001/009
+exit 0

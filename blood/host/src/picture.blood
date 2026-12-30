@@ -1,0 +1,245 @@
+/// Pictures: read from a stream, and fitted into the size a network wants. The stream is one PPM file after the other ("P6",
+/// one byte per colour), as ffmpeg writes it from any picture or film.
+namespace shave12
+
+/// The stream, and the picture read last.
+pub struct Film {
+    /// What has come in and is not done with.
+    priv bytes: std.bytes.Bytes
+    /// Where the pixels of the picture begin there.
+    priv at: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Largest side of a picture that is read.
+const LARGEST: u64 = 20_000
+
+pub fn Film.new() -> Film { Film { bytes: std.bytes.Bytes.new(), at: 0, w: 0, h: 0 } }
+
+fn Film.size(f: Film) -> u64 { 3 * f.w * f.h }
+
+/// 3 bytes per pixel, row by row.
+pub fn Film.pixels(f: Film) -> [u8] { f.bytes.view_range(f.at, f.at + f.size()) }
+
+/// Goes on to the next picture; false when there is none. `more` puts the next bytes of the stream behind those it is given and
+/// says how many, 0 at the end. What was read stays until the next call: no second copy of a large picture.
+pub fn Film.next(mut f: Film, more: (mut std.bytes.Bytes) -> u64 fails E) -> bool fails { Trouble, E } {
+    f.bytes.consume(f.at + f.size())
+    f.at = 0
+    f.w = 0
+    f.h = 0
+    match f.word(true, more)? {
+        "" => return false
+        "P6" => {}
+        _ => fail Trouble { text: "this is not a PPM picture (P6)" }
+    }
+    let (w, h, most) = (f.number(more)?, f.number(more)?, f.number(more)?)
+    if most != 255 { fail Trouble { text: "a PPM picture must have 1 byte per colour" } }
+    if w == 0 || w > LARGEST || h == 0 || h > LARGEST { fail Trouble { text: "a picture of $w x $h pixels" } }
+    f.w = w
+    f.h = h
+    while f.bytes.len() - f.at < f.size() {
+        if more(mut f.bytes)? == 0 { fail Trouble { text: "a picture of $w x $h pixels ends after ${f.bytes.len() - f.at} bytes" } }
+    }
+    true
+}
+
+fn Film.number(mut f: Film, more: (mut std.bytes.Bytes) -> u64 fails E) -> u64 fails { Trouble, E } {
+    let t = f.word(false, more)?
+    std.num.parse_u64(t) catch { _ => fail Trouble { text: "a PPM picture with the size \"$t\"" } }
+}
+
+/// The next word of the first lines. `first`: here the stream may be at its end, then it is "".
+fn Film.word(mut f: Film, first: bool, more: (mut std.bytes.Bytes) -> u64 fails E) -> str fails { Trouble, E } {
+    let t = ""
+    let remark = false
+    while f.byte(more)? is .Some(c) {
+        if remark {
+            remark = c != '\n'
+        } else if c == '#' && t.is_empty() {
+            remark = true
+        } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 {
+            if !t.is_empty() { return t }
+        } else if t.len() < 8 {
+            t.push_char(std.text.Char(c.to_u32()))
+        } else {
+            fail Trouble { text: "this is not a PPM picture" }
+        }
+    }
+    if !first || !t.is_empty() { fail Trouble { text: "the picture ends in its first line" } }
+    ""
+}
+
+fn Film.byte(mut f: Film, more: (mut std.bytes.Bytes) -> u64 fails E) -> Option<u8> fails E {
+    if f.at == f.bytes.len() {
+        // a remark may be longer than our memory
+        f.bytes.consume(f.at)
+        f.at = 0
+        if more(mut f.bytes)? == 0 { return .None }
+    }
+    f.at += 1
+    .Some(f.bytes.byte(f.at - 1))
+}
+
+/// How a picture gets the size of the network's input.
+@derive(Copy)
+pub enum Fit {
+    /// All of it, proportions kept, the rest filled with this grey.
+    Bars(u8)
+    /// All of it, proportions not kept.
+    Stretch
+    /// The middle: the input covers this share of the shorter side.
+    Crop(f32)
+}
+
+/// From the network's text: `fit bars 114`, `fit stretch`, `fit crop 0.875`. When it says nothing, a network that finds things
+/// gets bars, any other the whole picture stretched.
+pub fn Fit.of(n: Network) -> Fit fails { Trouble } {
+    let text = n.note("fit") ?? if n.note("box").is_some() { "bars 114" } else { "stretch" }
+    let (kind, rest) = in_two(text, " ") ?? (text.clone(), "")
+    let grey: Option<u8> = try { std.num.parse_u8(rest)? }
+    let share: Option<f32> = try { std.num.parse_f32(rest)? }
+    match kind {
+        "stretch" => if rest == "" { return .Stretch }
+        "bars" => if grey is .Some(g) { return .Bars(g) }
+        "crop" => if share is .Some(s) && s >= 0.1 && s <= 1.0 { return .Crop(s) }
+        _ => {}
+    }
+    fail Trouble { text: "the network says \"fit $text\"" }
+}
+
+/// Where a pixel of the network's input lies in the picture: x = (column - from[0]) * step[0], y the same with row and [1].
+@derive(Copy)
+pub struct Place { from: [f32; 2], step: [f32; 2], size: [f32; 2] }
+
+/// A box in the network's input (left, top, right, bottom) as a box in the picture.
+pub fn Place.back(p: Place, area: [f32; 4]) -> [f32; 4] {
+    let out = area
+    for k in 0u64..4 { out[k] = ((area[k] - p.from[k % 2]) * p.step[k % 2]).clamp(0.0, p.size[k % 2]) }
+    out
+}
+
+/// One direction, across or down.
+@derive(Copy)
+struct Axis {
+    /// Pixels of the input that show the picture; the others are grey.
+    part: u64
+    /// Pixels of the picture for one of them, and the first one that is shown.
+    step: f32
+    first: f32
+}
+
+/// `old` pixels of the picture go into `new` ones. `common`: the step in both directions, when the proportions are kept.
+fn axis(old: u64, new: u64, common: f32, how: Fit) -> Axis {
+    let (size, all) = (old.to_f32(), new.to_f32())
+    match how {
+        .Stretch => Axis { part: new, step: size / all, first: 0.0 }
+        .Bars(_) => {
+            let part = std.num.clamp((size / common).round().to_u64(), 1, new)
+            Axis { part: part, step: size / part.to_f32(), first: 0.0 }
+        }
+        .Crop(_) => Axis { part: new, step: common, first: (size - common * all) / 2.0 }
+    }
+}
+
+/// The old pixels that make up a new one: the first of them, and how much each counts.
+struct Mix { first: u64, weights: Vec<f32> }
+
+/// A triangle as wide as the step, or over two pixels when the picture grows.
+fn mixes(a: Axis, old: u64) -> Vec<Mix> {
+    let half = a.step.max(1.0)
+    let out: Vec<Mix> = []
+    for k in 0..a.part {
+        let middle = a.first + (k.to_f32() + 0.5) * a.step
+        let first = std.num.min((middle - half + 0.5).max(0.0).to_u64(), old - 1)
+        let end = std.num.clamp((middle + half + 0.5).to_u64(), first + 1, old)
+        let w = [(1.0 - ((x.to_f32() + 0.5 - middle) / half).abs()).max(0.0) for x in first..end]
+        let sum: f32 = 0.0
+        for x in w { sum += x }
+        // at the very edge no pixel may be near enough: take the nearest
+        out.push(Mix { first: first, weights: if sum > 0.0 { [x / sum for x in w] } else { [1.0] } })
+    }
+    out
+}
+
+/// What the network gets: one byte per value, 3 colours or 1 grey. And where its pixels lie in the picture.
+pub fn fit(rgb: [u8], w: u64, h: u64, to: Tensor, how: Fit) -> (Vec<u8>, Place) {
+    let (across, down) = (w.to_f32() / to.w.to_f32(), h.to_f32() / to.h.to_f32())
+    let common = match how {
+        .Stretch => 0.0
+        .Bars(_) => across.max(down)
+        .Crop(share) => across.min(down) * share
+    }
+    let (x, y) = (axis(w, to.w, common, how), axis(h, to.h, common, how))
+    let (left, top) = ((to.w - x.part) / 2, (to.h - y.part) / 2)
+    let sums = scaled(rgb, w, mixes(x, w), mixes(y, h))
+    let out = Vec.filled<u8>(to.count(), if how is .Bars(grey) { grey } else { 0 })
+    for k in 0..y.part {
+        for i in 0..x.part {
+            let from = k * whole_fours(3 * x.part) + 3 * i
+            let at = to.c * ((k + top) * to.w + i + left)
+            if to.c == 1 {
+                out[at] = (0.299 * sums[from] + 0.587 * sums[from + 1] + 0.114 * sums[from + 2]).round().to_u8()
+            } else {
+                for c in 0u64..3 { out[at + c] = sums[from + c].round().to_u8() }
+            }
+        }
+    }
+    let from = [left.to_f32() - x.first / x.step, top.to_f32() - y.first / y.step]
+    (out, Place { from: from, step: [x.step, y.step], size: [w.to_f32(), h.to_f32()] })
+}
+
+fn whole_fours(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+/// Rows of the picture that are made narrow before they are added up.
+const BLOCK: u64 = 32
+
+/// The picture in its new size, 3 numbers per pixel; every row begins at a multiple of 4. A block of rows of the picture is made
+/// narrow, then added to the new rows it is part of, then comes the next: that takes no memory for the height of the picture.
+/// First the product, then the sum, each rounded: one step for both would give other bits.
+fn scaled(rgb: [u8], w: u64, columns: [Mix], rows: [Mix]) -> Vec<f32> {
+    let width = whole_fours(3 * columns.len())
+    let out = Vec.filled<f32>(width * rows.len(), 0.0)
+    let end: u64 = 0
+    for m in rows { end = std.num.max(end, m.first + m.weights.len()) }
+    // one number more than the pixels have: they are read and written 4 at a time
+    let line = Vec.filled<f32>(3 * w + 1, 0.0)
+    let narrow = Vec.filled<f32>(BLOCK * width + 1, 0.0)
+    let top = rows[0].first
+    while top < end {
+        let bottom = std.num.min(top + BLOCK, end)
+        for y in top..bottom {
+            let row = rgb[3 * w * y..3 * w * (y + 1)]
+            for k in 0..row.len { line[k] = row[k].to_f32() }
+            let at = (y - top) * width
+            for m in columns {
+                std.simd.f32x4.store_slice(sum_of(m.weights, line, 3 * m.first, 3, std.simd.f32x4.splat(0.0)), mut narrow, at)
+                at += 3
+            }
+        }
+        for k in 0..rows.len() {
+            let (first, last) = (std.num.max(rows[k].first, top), std.num.min(rows[k].first + rows[k].weights.len(), bottom))
+            if first >= last { continue }
+            let weights = rows[k].weights.view_of()[first - rows[k].first..last - rows[k].first]
+            for i in 0..width / 4 {
+                let at = k * width + 4 * i
+                let sum = sum_of(weights, narrow, (first - top) * width + 4 * i, width, std.simd.f32x4.load_slice(out, at))
+                std.simd.f32x4.store_slice(sum, mut out, at)
+            }
+        }
+        top = bottom
+    }
+    out
+}
+
+/// `sum` and what the weights make of the 4 numbers at `at`, `at` + `step` ... In a line these are the 3 colours of a pixel, and one
+/// that means nothing.
+fn sum_of(weights: [f32], numbers: [f32], at: u64, step: u64, sum: simd<f32, 4>) -> simd<f32, 4> {
+    let all = sum
+    for k in 0..weights.len {
+        let part = std.simd.f32x4.load_slice(numbers, at + step * k)
+        all = std.simd.f32x4.add(all, std.simd.f32x4.mul(std.simd.f32x4.splat(weights[k]), part))
+    }
+    all
+}

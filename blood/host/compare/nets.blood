@@ -1,0 +1,327 @@
+/// The Blood half of compare/rust-nets: the same random input, and what the parts of `look` make of it in the same words.
+/// Not part of the tool: compare/compare.sh builds and runs it.
+namespace shave12.compare_nets
+
+pub fn main() fails { std.sys.IoError, shave12.Trouble } {
+    provide { std.sys.Host, shave12.Libm } {
+        let words = std.os.args()
+        let o = std.io.StdoutWriter.new()
+        match (if words.is_empty() { "" } else { words[0] }) {
+            "scale" => scale(mut o)?
+            "found" => found(mut o)?
+            "facts" => facts(mut o)?
+            "ppm" => ppm(mut o)?
+            "time" => time(mut o)?
+            "files" => for f in words[1..] { o.write_str("$f ${what(std.sys.Fs.read(f)?)}\n")? }
+            "words" => head_words(mut o, std.sys.Fs.read(words[1])?)?
+            _ => fail shave12.Trouble { text: "see the head of compare/rust-nets/src/main.rs" }
+        }
+        o.finish()?
+    }
+}
+
+/// Random numbers, the same in both languages.
+struct Dice { x: u32 }
+
+fn Dice.word(mut d: Dice) -> u32 {
+    d.x = shave12.next_random(d.x)
+    d.x
+}
+
+/// 0 to `sides` - 1.
+fn Dice.roll(mut d: Dice, sides: u64) -> u64 { d.word().to_u64() % sides }
+
+fn bits(x: f32) -> str { shave12.bare8(x.to_bits()) }
+
+fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
+
+/// The first pictures have these sizes.
+const SIZES: [(u64, u64); 6] = [(1, 1), (2000, 1500), (1, 1500), (2000, 1), (1920, 1080), (224, 224)]
+
+/// Noise, or (`few`) only black and white: then many sums end exactly in a half.
+fn pixels(mut d: Dice, count: u64, few: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(count + 4)
+    while out.len() < count {
+        let x = d.word()
+        if few { x = (x >> 7 & 0x0101_0101) * 255 }
+        out.push_u32_le(x)
+    }
+    out.truncate(count)
+    out
+}
+
+/// A tensor of which only the sizes count.
+fn tensor(c: u64, h: u64, w: u64) -> shave12.Tensor {
+    shave12.Tensor { at: 0, pixel: 0, row: 0, bytes: false, c: c, h: h, w: w, factor: 1.0, memory: 0, size: 0 }
+}
+
+fn scale(mut o: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Dice { x: 0x5CA1_E000 }
+    for n in 0u64..200 {
+        let c = 1 + 2 * d.roll(2)
+        let high = 1 + d.roll(240)
+        let to = tensor(c, high, 1 + d.roll(320))
+        let w = 1 + d.roll(2000)
+        let h = 1 + d.roll(1500)
+        if n < SIZES.len() {
+            w = SIZES[n].0
+            h = SIZES[n].1
+        } else if n % 4 == 3 {
+            // a whole number of old pixels for a new one
+            w = std.num.min(to.w * (1 + d.roll(5)), 2000)
+            h = std.num.min(to.h * (1 + d.roll(5)), 1500)
+        }
+        let few = d.roll(3) == 0
+        let rgb = pixels(mut d, 3 * w * h, few)
+        let grey = d.roll(256).to_u8()
+        let shares = [1.0f32, 0.875, 0.5, 0.1 + d.roll(900).to_f32() / 1000.0]
+        let share = shares[d.roll(4)]
+        let ways: Vec<(str, shave12.Fit)> = [("bars", .Bars(grey)), ("stretch", .Stretch), ("crop", .Crop(share))]
+        for (name, how) in ways {
+            let (bytes, place) = shave12.fit(rgb, w, h, to, how)
+            o.write_str("$n ${w}x$h ${to.c}x${to.h}x${to.w} $name")?
+            for _ in 0..3 {
+                let area = [0.0f32, 0.0, 0.0, 0.0]
+                for k in 0u64..4 { area[k] = d.roll(4000).to_f32() / 10.0 - 40.0 }
+                for x in place.back(area) { o.write_str(" ${bits(x)}")? }
+            }
+            o.write_str("\n")?
+            o.write_bytes(bytes)?
+        }
+    }
+}
+
+const NAMES: [str; 6] = ["person", "traffic light", "a \"cat\", or two", "Gürteltier \\ 🐾", "tab\there", "100% 'dog'"]
+const BARS: [str; 8] = ["0.5", "0.3", "0.9", "0", "1", "-1", "5e-1", "0.7310586"]
+const UNITS: [str; 4] = ["8", "16", "0.5", "1e3"]
+const SHARES: [str; 5] = ["0.5", "0", "1", "0.25", "-1"]
+const ODD: [u32; 12] = [
+    0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0xFFFF_FFFF, 0x7F80_0000, 0xFF80_0000, 0, 0x8000_0000, 1, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x4330_0000,
+]
+
+/// A network of which only the text and the sizes count.
+fn made_up(out: shave12.Tensor, move notes: Vec<shave12.Note>) -> shave12.Network {
+    shave12.Network { parts: [], input: tensor(3, 96, 128), output: out, code: [], start: 0, next: 0, stop: 0, flags: 0, list: 0, end: 0, stops: 0, notes: notes }
+}
+
+fn note(key: str, text: str) -> shave12.Note { shave12.Note { key: key.clone(), text: text.clone() } }
+
+/// Mostly small numbers in steps (so that some are equal), now and then an odd one.
+fn answer(mut d: Dice, count: u64) -> Vec<f32> {
+    let odd = d.roll(3) == 0
+    let step = [2.0f32, 16.0, 1000.0][d.roll(3)]
+    let out: Vec<f32> = []
+    for _ in 0..count {
+        out.push(if odd && d.roll(9) == 0 { std.f32.from_bits(ODD[d.roll(ODD.len())]) } else { (d.roll(12 * step.to_u64()).to_f32() - 7.0 * step) / step })
+    }
+    out
+}
+
+fn found(mut o: std.io.StdoutWriter) needs { std.sys.Stdio, shave12.Libm } fails { std.sys.IoError, shave12.Trouble } {
+    let d = Dice { x: 0xF00D_0000 }
+    for n in 0..1000 {
+        let classes = 1 + d.roll(NAMES.len())
+        let boxes = d.roll(4) != 0
+        let notes = [note("class", c) for c in NAMES[..classes]]
+        // without boxes the names count only when there is one for every number
+        let out = tensor(classes, 1, 1 + d.roll(2))
+        if boxes {
+            let h = 1 + d.roll(9)
+            out = tensor(classes + 4, h, 1 + d.roll(9))
+            for _ in 0..classes { notes.push(note("bar", BARS[d.roll(BARS.len())])) }
+            notes.push(note("stride", UNITS[d.roll(2)]))
+            let kind = ["exp", "relu"][d.roll(2)]
+            notes.push(note("box", "$kind ${UNITS[d.roll(UNITS.len())]}"))
+            notes.push(note("overlap", SHARES[d.roll(SHARES.len())]))
+        }
+        let reader = shave12.Reader.new(made_up(out, move notes))?
+        let list = reader.read(answer(mut d, out.count()))
+        o.write_str("$n ${reader.list(list)}")?
+        for f in list {
+            o.write_str(" ${f.class} ${bits(f.score)}")?
+            if f.area is .Some(a) { for x in a { o.write_str(" ${bits(x)}")? } }
+        }
+        o.write_str("\n")?
+    }
+}
+
+/// Numbers as somebody might write them into the text of a network.
+const TEXTS: [str; 40] = [
+    "0.5", "1", "16", "0", "-0", "5.", ".5", "1e1", "1E1", "+1", "1e400", "-1e400", "1e-50", "inf", "-inf", "Infinity", "INF", "nan", "NaN", "-nan",
+    "1_0", "0x10", " 1", "1 ", "", "1f", "1.5.2", "\u{663}", "114", "+114", "256", "-1", "0.1", "1.0", "1.0000001", "0.0999999", "00.5", "1e", ".", "+",
+]
+
+fn facts(mut o: std.io.StdoutWriter) needs { std.sys.Stdio, shave12.Libm } fails { std.sys.IoError } {
+    let d = Dice { x: 0xFAC7_5000 }
+    // the key of a fact, and what may stand before the number
+    let all: Vec<(str, Vec<str>)> = [
+        ("fit", ["bars ", "crop ", "stretch", "stretch ", ""]), ("box", ["exp ", "relu ", "exp", "sqrt "]), ("stride", [""]), ("overlap", [""]),
+    ]
+    for n in 0..3000 {
+        let notes: Vec<shave12.Note> = [note("class", "cat"), note("bar", d.text(""))]
+        let more = [[note(key, d.text(b)) for b in before] for (key, before) in all]
+        for list in more {
+            if d.roll(12) != 0 { notes.push(list[d.roll(list.len())].clone()) }
+        }
+        let out = tensor(4 + std.num.min(d.roll(9), 1), 1, 1)
+        let y = [0.0f32, 0.5, 0.25, 0.75, 1.0]
+        o.write_str("$n ${said(made_up(out, move notes), y[..out.c])}\n")?
+    }
+}
+
+/// Most numbers are good ones: one bad fact is enough to refuse the network.
+fn Dice.text(mut d: Dice, before: str) -> str {
+    let k = if d.roll(4) != 0 { d.roll(3) } else { d.roll(TEXTS.len()) }
+    "$before${TEXTS[k]}"
+}
+
+/// What a network makes of the answer `y`, or why it is refused.
+fn said(n: shave12.Network, y: [f32]) -> str needs { shave12.Libm } {
+    try {
+        let r = shave12.Reader.new(n)?
+        let _ = shave12.Fit.of(n)?
+        r.list(r.read(y))
+    } catch { e => e.text }
+}
+
+/// Words for the first lines of a PPM picture, most of them wrong.
+const WORDS: [str; 24] = [
+    "1", "2", "3", "7", "255", "+5", "007", "0", "20001", "20000", "99999999", "100000000", "-1", "1e1", "5a", "#x\n4", "4#x", "P6",
+    "P5", "ü", "65535", "\x0B", "\x0C6", "0x10",
+]
+
+/// Some pictures one behind the other.
+fn stream(mut d: Dice) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..d.roll(4) {
+        let w = 1 + d.roll(9)
+        let h = 1 + d.roll(9)
+        let space = [" ", "\n", "\t\r\n", " # a remark 5\n"]
+        let words = ["P6", "$w", "$h", "255"]
+        for k in 0u64..4 {
+            let odd = d.roll(60) == 0
+            out.push_bytes(if odd { WORDS[d.roll(WORDS.len())] } else { words[k] })
+            out.push_bytes(if k < 3 { space[d.roll(4)] } else { "\n" })
+        }
+        out.push_bytes(pixels(mut d, 3 * w * h, false))
+    }
+    match d.roll(5) {
+        0 => if !out.is_empty() { out.truncate(d.roll(out.len())) }
+        1 => if !out.is_empty() {
+            let at = d.roll(out.len())
+            out[at] = d.word().to_u8()
+        }
+        2 => out.push(d.word().to_u8())
+        _ => {}
+    }
+    out
+}
+
+fn ppm(mut o: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Dice { x: 0x9900_0000 }
+    for n in 0u64..5000 {
+        let bytes = stream(mut d)
+        o.write_str("$n${pictures(bytes, 1 + n * n % 70)}\n")?
+    }
+}
+
+/// The stream comes in pieces of `step` bytes.
+fn pictures(bytes: [u8], step: u64) -> str {
+    let film = shave12.Film.new()
+    let at: u64 = 0
+    let out = ""
+    let end = try {
+        while film.next({ mut into =>
+            let n = std.num.min(step, bytes.len() - at)
+            into.push_bytes(bytes[at..at + n])
+            at += n
+            n
+        })? { out.push(" ${film.w}x${film.h} ${shave12.bare8(std.hash.crc32(film.pixels()))}") }
+    }
+    if end is .Err(e) { "$out ${e.text}" } else { "$out end" }
+}
+
+/// Not compared: how long it takes.
+fn time(mut o: std.io.StdoutWriter) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, shave12.Trouble } {
+    let film = shave12.Film.new()
+    let n: u64 = 0
+    let sum: u64 = 0
+    let read: f64 = 0.0
+    let fit: f64 = 0.0
+    loop {
+        let t = std.sys.Clock.now()
+        if !film.next({ mut into => std.sys.Stdio.read_in(mut into)? })? { break }
+        let middle = std.sys.Clock.now()
+        let (bytes, _) = shave12.fit(film.pixels(), film.w, film.h, tensor(3, 96, 96), .Stretch)
+        sum += bytes[0].to_u64()
+        fit += (std.sys.Clock.now() - middle).to_f64() / 1e6
+        read += (middle - t).to_f64() / 1e6
+        n += 1
+    }
+    o.write_str("$n pictures ($sum): reading ${shave12.fixed(read / n.to_f64(), 2)} ms, scaling ${shave12.fixed(fit / n.to_f64(), 2)} ms\n")?
+}
+
+/// Where the monitor begins in the two memory layouts, and the end of the chip's memory.
+const ENDS: [u64; 3] = [0x7018_0000, 0x701F_4000, 0x7020_0000]
+
+/// Values of a tensor that no file of a real network has: nobody needs to make them.
+const MANY: u64 = 1 << 21
+
+fn port(p: shave12.Tensor) -> str {
+    " [${hex(p.at)} ${p.pixel} ${p.row} ${p.bytes} ${p.c}x${p.h}x${p.w} ${bits(p.factor)} ${hex(p.memory)} ${p.size}]"
+}
+
+fn network(n: shave12.Network) -> str {
+    let out = "${n.parts.len()} parts"
+    for p in n.parts { out.push(" ${hex(p.at.to_u64())} ${p.data.len()} ${shave12.bare8(std.hash.crc32(p.data))}") }
+    out.push(port(n.input))
+    out.push(port(n.output))
+    for w in n.code { out.push(" ${hex(w.to_u64())}") }
+    for w in [n.start, n.next, n.stop, n.flags, n.list] { out.push(" ${hex(w.to_u64())}") }
+    out.push(" ${n.stops} stops, ${n.notes.len()} notes, end ${hex(n.end.to_u64())};")
+    for end in ENDS { out.push(if (try n.check(end)) is .Err(e) { " ${e.text}" } else { " fits" }) }
+    out.push(classes(n) catch { e => " ${e.text}" })
+    if n.input.count() <= MANY {
+        let p = [(k * 7 >> 3).to_u8() for k in 0..n.input.count()]
+        out.push(match try n.input.picture(p) {
+            .Ok(b) => " picture ${shave12.bare8(std.hash.crc32(b))}"
+            .Err(e) => " ${e.text}"
+        })
+    }
+    if n.output.count() <= MANY {
+        let b = [(k * 5 >> 2).to_u8() for k in 0..n.output.span()]
+        let y = [x.to_bits() for x in n.output.values(b)]
+        out.push(" values ${shave12.bare8(std.hash.crc32(shave12.to_bytes(y)))}")
+    }
+    out
+}
+
+fn classes(n: shave12.Network) -> str fails { shave12.Trouble } {
+    let r = shave12.Reader.new(n)?
+    let _ = shave12.Fit.of(n)?
+    " ${r.classes()} classes"
+}
+
+/// What is in the file of a network, or why it is refused.
+fn what(bytes: [u8]) -> str {
+    match try shave12.Network.from_bytes(bytes) {
+        .Ok(n) => network(n)
+        .Err(e) => e.text
+    }
+}
+
+/// Values a word of the head is replaced by.
+const BAD: [u32; 14] = [0, 1, 3, 16, 251, 0xFFFF, 0x1_0000, 0x1_0001, 0x7000_0000, 0x701F_FFFC, 0x7020_0000, 0x7FFF_FFF0, 0x8000_0000, 0xFFFF_FFFF]
+
+fn head_words(mut o: std.io.StdoutWriter, whole: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let end = whole.len() - 4
+    for k in 0..43 + 2 * std.bytes.load_u32_le(whole, 4 * 40).to_u64() + 2 * std.bytes.load_u32_le(whole, 4 * 41).to_u64() {
+        for new in BAD {
+            let b = whole.to_vec()
+            std.bytes.store_u32_le_slice(mut b, 4 * k, new)
+            let sum = std.hash.crc32(b.view_of()[..end])
+            std.bytes.store_u32_le_slice(mut b, end, sum)
+            o.write_str("word $k is ${hex(new.to_u64())}: ${what(b)}\n")?
+        }
+    }
+}

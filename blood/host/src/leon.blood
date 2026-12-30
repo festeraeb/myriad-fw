@@ -1,0 +1,123 @@
+/// What the host shares with our LEON program: addresses, operations, answers. The same numbers as
+/// crates/shave-ctl/src/lib.rs of the firmware; a new operation gets its number here and its function in monitor.blood.
+namespace shave12
+
+// ---- registers
+/// Clock and reset block.
+pub const CPR: u32 = 0x10F0_0000
+/// SHAVE group: +0x48 clock state, +0x50 resets (1 = released); bit n = SHAVE n.
+pub const SCK: u32 = 0x20FC_0000
+/// Power islands: +0x20 isolation, +0x24 and +0x28 the two switch-on requests, +0x2C state; bit 3+n = SHAVE n.
+pub const PWR: u32 = 0x20EF_0000
+
+pub const SHAVES: u32 = 12
+pub const CMX: u32 = 0x7000_0000
+pub const CMX_BYTES: u32 = 0x20_0000
+pub const SLICE: u32 = 0x2_0000
+
+/// Register block of a SHAVE, its CMX slice, its bit in the power registers.
+pub fn shave(n: u32) -> u32 { 0x20F0_0000 + 0x1_0000 * n }
+pub fn slice(n: u32) -> u32 { CMX + SLICE * n }
+pub fn island(n: u32) -> u32 { 8 << n }
+
+/// The window in which the monitor lets us load and call. The firmware is built in two ways, see `LOW` and `TOP`.
+@derive(Copy)
+pub struct Layout {
+    /// The LEON program, the parameters of a call, its results.
+    pub payload: u32
+    pub param: u32
+    pub result: u32
+    /// Words on their way into a slice, and how many fit.
+    pub staging: u32
+    pub staging_words: u64
+    /// Where the memory of the LEON begins. A network has to end below.
+    pub leon: u32
+}
+
+/// tools/build.sh: monitor and LEON program have the 512 KB above the slices.
+pub const LOW: Layout = Layout { payload: 0x701E_0000, param: 0x701E_8000, result: 0x701E_8800, staging: 0x701E_A000, staging_words: 2048, leon: 0x7018_0000 }
+/// tools/build.sh top: they have the last 48 KB of the memory, the rest is free for networks.
+pub const TOP: Layout = Layout { payload: 0x701F_A000, param: 0x701F_9000, result: 0x701F_9400, staging: 0x701F_9800, staging_words: 512, leon: 0x701F_4000 }
+
+// ---- operations. PARAM and RESULT are `param` and `result` of the layout.
+pub const OP_HELLO: u32 = 0
+/// arg = SHAVE; PARAM[0] = POWER_KEY allows the writes to the power controller.
+pub const OP_BRING_UP: u32 = 1
+/// PARAM = destination, source, words.
+pub const OP_COPY: u32 = 2
+/// PARAM = destination, words, value.
+pub const OP_FILL: u32 = 3
+/// PARAM = destination, words, seed: xorshift32 numbers.
+pub const OP_GEN: u32 = 4
+/// arg = SHAVE, PARAM = i0..i31.
+pub const OP_SET_REGS: u32 = 5
+/// arg = SHAVE, RESULT = i0..i31.
+pub const OP_GET_REGS: u32 = 6
+/// arg = rounds, PARAM = jobs, wait limit, one after the other (1) or together (0), then seven words per job:
+/// SHAVE, entry, stop stub, mark address (0 = none), mark value, i18, flags.
+pub const OP_RUN: u32 = 7
+/// arg = SHAVE, PARAM = offset in its register block, words: copied to RESULT.
+pub const OP_GET_BLOCK: u32 = 8
+/// arg = SHAVE, PARAM = offset in its register block, words, then the words.
+pub const OP_SET_BLOCK: u32 = 9
+/// arg = stops, PARAM = list of records, start, next, stop, 12 words to clear, wait limit, timer, then where the programs of
+/// each SHAVE begin.
+pub const OP_NET: u32 = 10
+/// Before the chip is reset: halt all SHAVEs; with PARAM[0] = POWER_KEY also take their clocks and their power. RESULT = the SHAVEs
+/// that could be halted, one bit each.
+pub const OP_SHUT_DOWN: u32 = 11
+
+pub const HELLO: u32 = 0x5348_5631
+/// Passed only when the program was started with --power-on.
+pub const POWER_KEY: u32 = 0x504F_5752
+/// Flag of a job: set its stack (i19), return address (i30) and argument (i18).
+pub const JOB_SET_REGS: u32 = 1
+/// RESULT of a run: loops waited, job that failed, then halt reason, pc and i18 per job.
+pub const RUN_HEAD: u32 = 2
+pub const RUN_WORDS: u32 = 3
+/// RESULT of a network: the last stop that came, the SHAVEs still running (bit n = SHAVE n), then the count at every stop.
+pub const NET_HEAD: u32 = 2
+
+// ---- answers
+pub const OK: u32 = 0x600D
+pub const E_ARG: u32 = 0xE002
+pub const E_NEEDS_POWER: u32 = 0xE003
+pub const E_TIMEOUT: u32 = 0xE007
+/// In place of an answer.
+pub const REFUSED: u32 = 0xBAD0_BAD0
+
+const ANSWERS: [(u32, str); 10] = [
+    (OK, "ok"),
+    (0xE001, "unknown operation"),
+    (E_ARG, "refused argument"),
+    (E_NEEDS_POWER, "power island off, and switching it on was not allowed"),
+    (0xE004, "the power island did not report on"),
+    (0xE005, "the instruction cache stays busy"),
+    (0xE006, "the register file does not hold a written value"),
+    (E_TIMEOUT, "did not stop in time"),
+    (0xE008, "the power island still reports on after it was switched off"),
+    (REFUSED, "refused by the monitor"),
+]
+
+pub fn answer_text(code: u32) -> str {
+    for i in 0..ANSWERS.len() { if ANSWERS[i].0 == code { return ANSWERS[i].1.clone() } }
+    "unknown answer ${hex8(code)}"
+}
+
+/// Next number of the test data (xorshift32; never 0 for a seed that is not 0).
+pub fn next_random(x: u32) -> u32 {
+    let v = x ^ x << 13
+    v = v ^ v >> 17
+    v ^ v << 5
+}
+
+/// The first `count` numbers after `seed`.
+pub fn random_words(seed: u32, count: u32) -> Vec<u32> {
+    let v = seed
+    let out = Vec.with_capacity<u32>(count.to_u64())
+    for _ in 0..count {
+        v = next_random(v)
+        out.push(v)
+    }
+    out
+}

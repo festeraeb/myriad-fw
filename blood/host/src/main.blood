@@ -1,0 +1,228 @@
+/// The command line. Brings up the 12 SHAVEs of the Movidius stick with our own firmware.
+namespace shave12
+
+const USAGE: str = "usage: shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE    object -> flat image
+       shave12 stream IMAGE ADDRESS STREAM                flat image -> boot stream
+       shave12 run STREAM PAYLOAD [--power-on] [--top] [--until a..e]    the five test stages on the stick
+       shave12 lab STREAM PAYLOAD [--power-on] [--top]    pieces of machine code from standard input
+       shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--top]
+                                                          what a network sees in pictures and films (without a FILE: PPM
+                                                          pictures from standard input); fps=N: so many of a film per second
+       shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--top] < PICTURES > ANSWERS
+                                                          the same as plain numbers, for other programs
+  --power-on  allows switching on the power islands of the SHAVEs     --top  for the firmware of `tools/build.sh top`
+  --power-off  switches the SHAVEs off at the end, not only halts them; not tried on the chip yet
+  the lab, one command a line:"
+
+bundle World = { Kernel, Libm, Source, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+
+/// Wrong arguments: the usage text is the answer.
+@derive(Copy)
+struct Usage {}
+
+/// A word that is no text: a file name of an old camera, for example.
+struct BadName { text: str }
+
+fn arguments(words: [std.bytes.Bytes]) -> Vec<str> fails { BadName } {
+    let out: Vec<str> = []
+    for w in words {
+        let b = w.view_of()
+        out.push(b.to_str() catch { _ => fail BadName { text: quoted(b) } })
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Usbfs, Linux, Libm, Input } {
+        try {
+            act(arguments(std.os.args_bytes())?)?
+            0
+        } catch {
+            BadName { text } => { std.sys.Stdio.eprintln("shave12: $text is not UTF-8: give the file another name"); 64 }
+            Trouble { text } => { std.sys.Stdio.eprintln("shave12: $text"); 1 }
+            Usage {} => {
+                std.sys.Stdio.eprintln(USAGE)
+                for i in 0..LAB.len() { std.sys.Stdio.eprintln("           ${LAB[i].2}") }
+                64
+            }
+        }
+    }
+}
+
+fn act(args: [str]) needs { World } fails { Trouble, Usage } {
+    let power = false
+    let power_off = false
+    let layout = LOW
+    let until = "e"
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--power-on" => { power = true }
+            "--power-off" => { power_off = true }
+            "--top" => { layout = TOP }
+            "--until" => {
+                i += 1
+                if i == args.len() || !is_stage(args[i]) { fail Usage {} }
+                until = args[i].clone()
+            }
+            other => {
+                // "-" is a file name for ffmpeg: its standard input
+                if other.starts_with("-") && other != "-" { fail Usage {} }
+                words.push(other.clone())
+            }
+        }
+        i += 1
+    }
+    match (if words.is_empty() { "" } else { words[0] }, words.len()) {
+        ("link", 5) => write_file(words[4], link_object(read_file(words[1])?, parse_hex(words[2])?, words[3])?)?
+        ("stream", 4) => write_file(words[3], boot_stream(read_file(words[1])?, parse_hex(words[2])?)?)?
+        ("run", 3) => on_the_stick(words[1], words[2], layout, power_off, .Stages { power: power, until: until })?
+        ("lab", 3) => on_the_stick(words[1], words[2], layout, power_off, .Lab { power: power })?
+        ("look", n) if n >= 3 => on_the_stick(words[1], words[2], layout, power_off, .Look { job: Look.new(words.view_of()[3..])?, power: power })?
+        ("raw", 4) => on_the_stick(words[1], words[2], layout, power_off, .Raw { net: read_network(words[3])?, power: power })?
+        _ => fail Usage {}
+    }
+}
+
+/// Longest file that is read: a network with 512 MB of weights and some more. A film in the wrong place may be longer than our
+/// memory, and a device has no end.
+const LONGEST_FILE: u64 = 600 << 20
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs, Source } fails { Trouble } {
+    let too_long = Trouble { text: "$path: longer than the ${LONGEST_FILE >> 20} MB of anything that belongs here" }
+    try {
+        let s = std.sys.Fs.stat(path)?
+        if s.len > LONGEST_FILE { fail too_long }
+        let bytes = if s.kind is .Other { Source.read_pipe(path, LONGEST_FILE)? } else { std.sys.Fs.read(path)? }
+        if bytes.len() > LONGEST_FILE { fail too_long }
+        bytes
+    } catch {
+        Trouble { text } => fail Trouble { text: text }
+        std.sys.IoError { kind, path: p } => fail Trouble { text: "$path: ${io_text(std.sys.IoError { kind: kind, path: p })}" }
+    }
+}
+
+/// Writes into the file itself: `Fs.write` would put a new file, readable by its owner only, in place of the old one or of
+/// a link.
+fn write_file(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    say("$path: ${data.len()} bytes")
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch { e => fail Trouble { text: "$path: ${io_text(e)}" } }
+}
+
+/// What to do once our firmware answers.
+enum Work { Stages { power: bool, until: str }, Lab { power: bool }, Look { job: Look, power: bool }, Raw { net: Network, power: bool } }
+
+/// How far it is. The standard output of `look` and `raw` is for programs.
+fn tell(work: Work, line: str) needs { std.sys.Stdio } { if work is .Look { .. } || work is .Raw { .. } { say_aside(line) } else { say(line) } }
+
+/// Opens a stick, sends one thing, closes it.
+fn send_once(path: str, data: [u8]) needs { Kernel, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let usb = Usb.open(path)?
+    defer Usb.close(move usb)
+    usb.send(data)?
+}
+
+/// Asks a stick that runs our monitor for a reset until it is back in its boot ROM, 15 times in half a minute or a little more;
+/// its device node. Once is not enough: when a stream was broken off in the middle, the monitor takes the request for the rest
+/// of it.
+fn until_back(ask: () -> Result<(), Trouble>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let last: Result<(), Trouble> = .Ok(())
+    for _ in 0..15 {
+        // the stick may be gone by now, on its way back
+        last = ask()
+        if (try wait_for_usb(ROM, 2)) is .Ok(p) { return p }
+    }
+    last?
+    wait_for_usb(ROM, 0)?
+}
+
+/// The stick in its boot ROM. One that runs a firmware already, the stock one or ours, is asked to reset itself first.
+fn stick_in_rom(work: Work) -> str needs { World } fails { Trouble } {
+    // stock: reset request of the NCSDK v1 protocol, 64 bytes, command 1 (movidius-rust, src/v1.rs)
+    let stock_reset = Vec.filled<u8>(64, 0)
+    stock_reset[0] = 1
+    for (id, reset) in [(STOCK, stock_reset), (OURS, ['R'])] {
+        if find_usb(id) is .Some(p) {
+            tell(work, "stick runs ${id.text()}, asking it to reset")
+            if id.product == OURS.product {
+                // another program that uses it holds it: then this fails at once
+                send_once(p, [])?
+                let _ = until_back({ => try send_once(p, reset) })?
+            } else {
+                send_once(p, reset)?
+                let _ = wait_for_usb(ROM, 30)?
+            }
+            pause(1000)
+        }
+    }
+    let .Some(rom) = find_usb(ROM) else { fail Trouble { text: "no Movidius stick on this machine" } }
+    rom
+}
+
+/// The longest LEON program that leaves its parameters and its stack alone, in both layouts.
+const LONGEST: u64 = 0x5000
+
+fn on_the_stick(stream_file: str, payload_file: str, layout: Layout, power_off: bool, work: Work) needs { World } fails { Trouble } {
+    let stream = read_file(stream_file)?
+    let payload = read_file(payload_file)?
+    // a mix-up of files has to show before anything goes to the stick: the boot ROM and the LEON run whatever they are given
+    if !std.bytes.starts_with(stream, STREAM_MARK) { fail Trouble { text: "the first file is not a boot stream (usbmon.mvcmd)" } }
+    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > LONGEST || std.bytes.starts_with(payload, STREAM_MARK)
+        || std.bytes.starts_with(payload, b"\x7fELF") {
+        fail Trouble { text: "the second file is not a LEON program (leon.bin)" }
+    }
+    let rom = stick_in_rom(work)?
+    tell(work, "stick in its boot ROM: $rom")
+    send_once(rom, stream)?
+    let begin = std.sys.Clock.now()
+    let ours = wait_for_usb(OURS, 15)?
+    tell(work, "our firmware answers as ${OURS.text()} after ${fixed(seconds_since(begin), 1)} s: $ours")
+    pause(1500)
+
+    let usb = Usb.open(ours)?
+    let result = try { provide { Stick(usb, layout) } { talk(to_words(payload), power_off, work)? } }
+    // whatever happened: chip reset, back to the boot ROM
+    let _ = try usb.send(['R'])
+    // let go of the device before it leaves the bus
+    Usb.close(move usb)
+    let first = true
+    match try until_back({ =>
+        let again: Option<str> = if first { .None } else { find_usb(OURS) }
+        first = false
+        if again is .Some(p) { try send_once(p, ['R']) } else { Result.Ok(()) }
+    }) {
+        .Ok(p) => tell(work, "chip reset, the stick is back in its boot ROM: $p")
+        .Err(e) => tell(work, "AFTER THE RESET: ${e.text}. Unplug the stick and plug it in again.")
+    }
+    result?
+}
+
+fn talk(payload: [u32], power_off: bool, work: Work) needs { Eyes } fails { Trouble } {
+    echo()?
+    install(payload)?
+    tell(work, "LEON program loaded and answering\n")
+    let done = try {
+        match work {
+            .Stages { power, until } => run_stages(power, until)?
+            .Lab { power } => run_lab(power)?
+            .Look { job, power } => job.run(power)?
+            .Raw { net, power } => run_raw(net, power)?
+        }
+    }
+    // the reset that follows is to find a quiet chip
+    let quiet = try halt_all(power_off, work)
+    done?
+    quiet?
+}
+
+/// Halts the SHAVEs while the monitor still listens.
+fn halt_all(power_off: bool, work: Work) needs { Link, std.sys.Stdio } fails { Trouble } {
+    echo()?
+    let n = std.u32.popcount(shut_down(power_off)?)
+    if n > 0 { tell(work, "$n SHAVEs halted${if power_off { " and switched off" } else { "" }}") }
+}

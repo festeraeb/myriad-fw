@@ -1,0 +1,21 @@
+[package]
+name = "stand-in"
+version = "0.2.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Plays the stick for both host tools, to compare what they send. No proof of anything on the chip"
+
+[lib]
+crate-type = ["cdylib"]
+
+# tmp/.fw is a link to the Rust tree; compare.sh makes it
+[dependencies]
+shave12 = { path = "../../tmp/.fw/host" }
+shave-ctl = { path = "../../tmp/.fw/crates/shave-ctl" }
+
+[features]
+# the memory layout of `tools/build.sh top`
+top = ["shave12/top", "shave-ctl/top"]
+
+[workspace]

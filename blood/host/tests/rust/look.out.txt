@@ -1,0 +1,3 @@
+{"picture":0,"ms":0.00,"found":[{"name":"blue \"thing\"","score":0.999,"box":[24,7,39,21]},{"name":"red thing","score":0.998,"box":[0,3,18,20]},{"name":"blue \"thing\"","score":0.543,"box":[16,8,30,20]}]}
+{"picture":1,"ms":0.00,"found":[]}
+{"picture":2,"ms":0.00,"found":[{"name":"red thing","score":1.000,"box":[15,10,31,24]},{"name":"red thing","score":0.949,"box":[25,11,32,23]},{"name":"red thing","score":0.801,"box":[0,0,10,9]},{"name":"red thing","score":0.509,"box":[13,18,25,24]}]}

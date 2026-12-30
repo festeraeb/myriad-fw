@@ -1,0 +1,226 @@
+/// A network ready for the chip: all that goes into its memory once, and where the picture and the answer lie. The compiler of
+/// the firmware writes the file; what each of its words means stands in crates/shave-nn/src/image.rs there.
+namespace shave12
+
+/// A tensor in the memory of the chip.
+@derive(Copy)
+pub struct Tensor {
+    /// Its first value; the bytes from one pixel to the next, and from one row to the next.
+    pub at: u64
+    pub pixel: u64
+    pub row: u64
+    /// One byte per value. If not: a 16-bit float.
+    pub bytes: bool
+    /// Channels, rows, columns.
+    pub c: u64
+    pub h: u64
+    pub w: u64
+    /// Stored value divided by true value.
+    pub factor: f32
+    /// All its memory with the border: address and bytes.
+    pub memory: u64
+    pub size: u64
+}
+
+/// Bytes that are written once, before the first picture.
+pub struct Chunk { pub at: u32, pub data: Vec<u8> }
+
+/// What the network says about itself, one line of its text: `class cat`, `fit crop 0.875`.
+pub struct Note { pub key: str, pub text: str }
+
+pub struct Network {
+    pub parts: Vec<Chunk>
+    pub input: Tensor
+    pub output: Tensor
+    /// Where the programs of each SHAVE begin.
+    pub code: Vec<u32>
+    /// Distances from there: start of the list, on after a stop, the stop.
+    pub start: u32
+    pub next: u32
+    pub stop: u32
+    /// 12 words that are 0 when the list starts.
+    pub flags: u32
+    /// The list of what is done for one picture.
+    pub list: u32
+    /// End of the memory it uses, that of its tensors too.
+    pub end: u32
+    /// How often the list stops.
+    pub stops: u64
+    pub notes: Vec<Note>
+}
+
+const MAGIC: u32 = 0x4E56_4853 // "SHVN"
+const VERSION: u32 = 4
+/// Words before the tables of the parts and stops: 8 of its own, one for each SHAVE, the two tensors, three numbers.
+const HEAD: u64 = 43
+const TENSOR: u64 = 10
+/// Most stops of one run, as in the LEON program.
+const STOPS: u64 = 250
+
+fn cut_off() -> Trouble { Trouble { text: "the file of the network is cut off" } }
+
+fn damaged(what: str) -> Trouble { Trouble { text: "the file of the network is damaged: impossible address or size for $what" } }
+
+fn word(b: [u8], k: u64) -> u32 fails { Trouble } {
+    if k >= b.len() / 4 { fail cut_off() }
+    std.bytes.load_u32_le(b, 4 * k)
+}
+
+fn piece(b: [u8], at: u64, count: u64) -> [u8] fails { Trouble } {
+    if at > b.len() || count > b.len() - at { fail cut_off() }
+    b[at..at + count]
+}
+
+/// No number in the file makes us ask for more memory than the file is long.
+pub fn Network.from_bytes(file: [u8]) -> Network fails { Trouble } {
+    if word(file, 0)? != MAGIC || word(file, 1)? != VERSION {
+        fail Trouble { text: "this is not a network for the chip (or one of another version)" }
+    }
+    let b = file[..file.len() - 4]
+    if std.hash.crc32(b) != std.bytes.load_u32_le(file, b.len()) {
+        fail Trouble { text: "the file of the network is damaged: its checksum is wrong" }
+    }
+    let head: Vec<u32> = []
+    for k in 0..HEAD { head.push(word(file, k)?) }
+    let (count, stops, text) = (head[HEAD - 3].to_u64(), head[HEAD - 2].to_u64(), head[HEAD - 1].to_u64())
+    if count > b.len() / 8 || stops > STOPS || text > b.len() { fail cut_off() }
+    let parts: Vec<Chunk> = []
+    let at = 4 * (HEAD + 2 * count + 2 * stops)
+    for k in 0..count {
+        let size = word(file, HEAD + 2 * k + 1)?.to_u64()
+        parts.push(Chunk { at: word(file, HEAD + 2 * k)?, data: piece(b, at, size)?.to_vec() })
+        at = (at + size + 3) / 4 * 4
+    }
+    // first a line with the name of every stop
+    let lines = text_lines(piece(b, at, text)?)?
+    if lines.len() < stops { fail cut_off() }
+    let n = Network {
+        parts: parts,
+        input: tensor(head.view_of()[HEAD - 3 - 2 * TENSOR..]),
+        output: tensor(head.view_of()[HEAD - 3 - TENSOR..]),
+        code: head.view_of()[8..8 + SHAVES.to_u64()].to_vec(),
+        start: head[2],
+        next: head[3],
+        stop: head[4],
+        flags: head[5],
+        list: head[6],
+        end: head[7],
+        stops: stops,
+        notes: notes(lines.view_of()[stops..]),
+    }
+    n.check(CMX.to_u64() + CMX_BYTES.to_u64())?
+    n
+}
+
+fn tensor(w: [u32]) -> Tensor {
+    Tensor {
+        at: w[0].to_u64(),
+        pixel: w[1].to_u64(),
+        row: w[2].to_u64(),
+        bytes: w[3] != 0,
+        c: w[4].to_u64(),
+        h: w[5].to_u64(),
+        w: w[6].to_u64(),
+        factor: std.f32.from_bits(w[7]),
+        memory: w[8].to_u64(),
+        size: w[9].to_u64(),
+    }
+}
+
+fn text_lines(b: [u8]) -> Vec<str> fails { Trouble } {
+    let text = b.to_str() catch { std.Malformed { at } => fail Trouble { text: not_utf8(b, at) } }
+    let lines = text.lines()
+    // a "\r" is part of a line end only when a "\n" follows
+    if text.ends_with("\r") {
+        let last = lines.len() - 1
+        lines[last].push("\r")
+    }
+    lines
+}
+
+/// Lines without a space say nothing.
+fn notes(lines: [str]) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for line in lines {
+        if in_two(line, " ") is .Some((key, text)) { out.push(Note { key: key.clone(), text: text.clone() }) }
+    }
+    out
+}
+
+/// Is there room for so many bytes from `at` on, below `end`? `step`: what the address must be a multiple of.
+fn room(at: u64, bytes: u64, step: u64, end: u64) -> bool { at % step == 0 && at >= CMX.to_u64() && at + bytes <= end }
+
+/// All that is written, started or read lies in the memory below `most`: a damaged file must not get as far as the chip.
+pub fn Network.check(n: Network, most: u64) fails { Trouble } {
+    let end = std.num.min(n.end.to_u64(), most)
+    for p in n.parts { if !room(p.at.to_u64(), p.data.len(), 4, end) { fail damaged("${p.data.len()} bytes at ${hex(p.at)}") } }
+    if n.end.to_u64() > most { fail damaged("its memory") }
+    if !n.input.check(end) || !n.input.bytes { fail damaged("the picture") }
+    if !n.output.check(end) { fail damaged("the answer") }
+    for c in n.code { if !n.programs_fit(c.to_u64(), end) { fail damaged("the programs") } }
+    if !room(n.flags.to_u64(), 4 * SHAVES.to_u64(), 4, end) { fail damaged("the counters") }
+    if !room(n.list.to_u64(), 16, 16, end) { fail damaged("the list") }
+    if n.stops == 0 || n.stops > STOPS { fail damaged("the stops") }
+}
+
+/// Instructions begin at any byte; only the stop is looked for by its 16 bytes.
+fn Network.programs_fit(n: Network, at: u64, end: u64) -> bool {
+    let inside = room(at, 16, 16, end)
+    for (distance, step) in [(n.start, 1u64), (n.next, 1), (n.stop, 16)] {
+        inside = inside && distance < SLICE && room(at + distance.to_u64(), 16, step, end)
+    }
+    inside
+}
+
+/// Does the tensor lie in its memory, and that below `end`?
+fn Tensor.check(p: Tensor, end: u64) -> bool {
+    for n in [p.c, p.h, p.w] { if n == 0 || n > 0x1_0000 { return false } }
+    if p.pixel >= 1 << 21 || p.row >= 1 << 21 || p.c * p.step() > p.pixel { return false }
+    // rows that lie on top of each other would allow hundreds of gigabytes of values
+    if p.h > 1 && p.w * p.pixel > p.row { return false }
+    let last = p.at + (p.h - 1) * p.row + (p.w - 1) * p.pixel + p.c * p.step()
+    let factor = p.factor.to_bits()
+    room(p.memory, p.size, 1, end) && p.at >= p.memory && last <= p.memory + p.size
+        // a normal number above 0
+        && factor >= 0x0080_0000 && factor < 0x7F80_0000
+}
+
+/// Bytes of one value.
+fn Tensor.step(p: Tensor) -> u64 { if p.bytes { 1 } else { 2 } }
+
+pub fn Tensor.count(p: Tensor) -> u64 { p.c * p.h * p.w }
+
+/// Bytes from the first value to the end of the last pixel.
+pub fn Tensor.span(p: Tensor) -> u64 { (p.h - 1) * p.row + p.w * p.pixel }
+
+/// All that goes into the memory of the input for a picture of one byte per value, the colours of a pixel together. The zeros
+/// around it too: the memory may have been used for something else.
+pub fn Tensor.picture(p: Tensor, values: [u8]) -> Vec<u8> fails { Trouble } {
+    if values.len() != p.count() || !p.bytes { fail Trouble { text: "the network wants ${p.w} x ${p.h} pixels of ${p.c} bytes" } }
+    let out = Vec.filled<u8>(p.size, 0)
+    for k in 0..p.h * p.w {
+        let at = p.at - p.memory + k / p.w * p.row + k % p.w * p.pixel
+        for c in 0..p.c { out[at + c] = values[p.c * k + c] }
+    }
+    out
+}
+
+/// True values in the order channel, row, column. `b` begins with the first value and has `span` bytes.
+pub fn Tensor.values(p: Tensor, b: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(p.count())
+    for n in 0..p.count() {
+        let at = n / p.w % p.h * p.row + n % p.w * p.pixel + n / p.w / p.h * p.step()
+        let stored = if p.bytes { b[at].to_f32() / 255.0 } else { std.f16.from_bits(std.bytes.load_u16_le(b, at)).to_f32() }
+        out.push(stored / p.factor)
+    }
+    out
+}
+
+/// The first note with this key.
+pub fn Network.note(n: Network, key: str) -> Option<str> {
+    for x in n.notes { if x.key == key { return .Some(x.text.clone()) } }
+    .None
+}
+
+/// The texts of all notes with this key.
+pub fn Network.all(n: Network, key: str) -> Vec<str> { [x.text.clone() for x in n.notes if x.key == key] }

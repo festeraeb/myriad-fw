@@ -1,0 +1,9 @@
+stick in its boot ROM: /dev/bus/usb/001/007
+our firmware answers as 1209:0001 after 0.0 s: /dev/bus/usb/001/008
+LEON program loaded and answering
+
+network: addresses of weights 8, bias and scale 64, limits 96, positions 3884, weights of a depthwise layer 160, window 48, code 12 x 6176, work list 1296, weights 512 up to 0x70001be0
+3 pictures, 0.00 ms each; red thing in 2, blue "thing" in 1
+12 SHAVEs halted
+chip reset, the stick is back in its boot ROM: /dev/bus/usb/001/009
+exit 0

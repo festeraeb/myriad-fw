@@ -1,0 +1,266 @@
+/// Host side of our USB monitor (usb/usbmon.s of the firmware) and of the LEON program it calls (fw/).
+namespace shave12
+
+/// One request and its reply. The stick answers in `Stick`; tests bring their own.
+pub service Link {
+    fn ask(request: [u8]) -> Vec<u8> fails { Trouble }
+    /// A request with one long transfer behind it.
+    fn ask_with(_request: [u8], _data: [u8]) -> Vec<u8> fails { Trouble } { fail Trouble { text: "this link has no streams" } }
+    /// A request whose reply is one long transfer of `count` bytes.
+    fn ask_for(_request: [u8], _count: u64) -> Vec<u8> fails { Trouble } { fail Trouble { text: "this link has no streams" } }
+    fn layout() -> Layout
+}
+
+pub layer Stick(usb: Usb, layout: Layout): Link needs { Kernel } {
+    fn ask(request: [u8]) -> Vec<u8> fails { Trouble } {
+        usb.send(request)?
+        usb.receive(5000)?
+    }
+    fn ask_with(request: [u8], data: [u8]) -> Vec<u8> fails { Trouble } {
+        usb.send(request)?
+        usb.send(data)?
+        usb.receive(5000)?
+    }
+    fn ask_for(request: [u8], count: u64) -> Vec<u8> fails { Trouble } {
+        usb.send(request)?
+        usb.receive_long(count, 5000)?
+    }
+    fn layout() -> Layout { layout }
+}
+
+/// Bytes of code or data in one load command.
+const LOAD: u64 = 496
+const DUMP: u64 = 512
+/// The monitor takes streams in whole packets of this size.
+const PACKET: u64 = 512
+/// Loops of the LEON until it gives up a job or a stop of a network, about 0.1 to 1 s; every program here needs far less than
+/// 10 ms.
+const WAIT_LOOPS: u32 = 1_000_000
+/// Low word of the chip's running counter.
+const TIMER: u32 = 0x10F2_00E8
+
+/// A command: its letter, three zero bytes, then words.
+fn command(letter: u8, words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [letter, 0, 0, 0]
+    out.push_bytes(to_bytes(words))
+    out
+}
+
+fn ask_word(request: [u8]) -> u32 needs { Link } fails { Trouble } {
+    let reply = Link.ask(request)?
+    let words = to_words(reply)
+    if words.is_empty() { fail Trouble { text: "reply of ${reply.len()} bytes instead of a word" } }
+    words[0]
+}
+
+/// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while.
+pub fn echo() needs { Link } fails { Trouble } {
+    // no request begins with a byte from 0x80 on
+    let hello = [(i * 7 & 255 | 128).to_u8() for i in 0u32..512]
+    if Link.ask(hello)? != hello { fail Trouble { text: "the monitor does not echo what we send" } }
+}
+
+pub fn peek(at: u32) -> u32 needs { Link } fails { Trouble } { ask_word(command('P', [at]))? }
+
+pub fn poke(at: u32, value: u32) needs { Link } fails { Trouble } {
+    let v = ask_word(command('W', [at, value]))?
+    if v != value { fail Trouble { text: "writing ${hex8(at)}: the monitor answers ${hex8(v)}" } }
+}
+
+/// Loads into the monitor's scratch window.
+pub fn load(at: u32, words: [u32]) needs { Link } fails { Trouble } {
+    let bytes = to_bytes(words)
+    let done: u64 = 0
+    while done < bytes.len() {
+        let piece = bytes.view_of()[done..std.num.min(done + LOAD, bytes.len())]
+        let to = at.wrapping_add(done.to_u32())
+        let request = command('L', [to, 0, 0])
+        request.push_bytes(piece)
+        let n = ask_word(request)?
+        if n.to_u64() != piece.len() { fail Trouble { text: "load at ${hex8(to)}: reply ${hex(n)}" } }
+        done += piece.len()
+    }
+}
+
+pub fn dump(at: u32, count: u32) -> Vec<u32> needs { Link } fails { Trouble } {
+    let want = 4 * count.to_u64()
+    let out = Vec.with_capacity<u8>(want)
+    while out.len() < want {
+        let n = std.num.min(want - out.len(), DUMP)
+        let reply = Link.ask(command('D', [at.wrapping_add(out.len().to_u32()), n.to_u32()]))?
+        if reply.len() != n { fail Trouble { text: "dump: ${reply.len()} bytes instead of $n" } }
+        out.push_bytes(reply)
+    }
+    to_words(out)
+}
+
+/// Any number of bytes to an address below the LEON's memory, in one transfer.
+pub fn stream_in(at: u32, data: [u8]) needs { Link } fails { Trouble } {
+    let n = data.len()
+    // the monitor refuses other addresses, but would then take the data for its next requests
+    if at < CMX || at.to_u64() + n > Link.layout().leon.to_u64() {
+        fail Trouble { text: "$n bytes at ${hex8(at)} are not in the memory for networks" }
+    }
+    // the monitor wants room for whole packets; what would reach into its own memory goes the slow way
+    if at.to_u64() + (n + PACKET - 1) / PACKET * PACKET > Link.layout().leon.to_u64() { n -= n % PACKET }
+    if n > 0 {
+        let reply = Link.ask_with(command('S', [at, n.to_u32()]), data[..n])?
+        let words = to_words(reply)
+        if words.len() != 1 { fail Trouble { text: "stream: reply of ${reply.len()} bytes" } }
+        if words[0].to_u64() != n {
+            let got = if words[0] == REFUSED { answer_text(REFUSED) } else { "${words[0]} arrived" }
+            fail Trouble { text: "stream of $n bytes to ${hex8(at)}: $got" }
+        }
+    }
+    if (data.len() - n) % 4 != 0 { fail Trouble { text: "the end of the memory can only be written in words" } }
+    place(at + n.to_u32(), to_words(data[n..]))?
+}
+
+pub fn stream_out(at: u32, count: u64) -> Vec<u8> needs { Link } fails { Trouble } {
+    if count == 0 || at < CMX || at.to_u64() + count > CMX.to_u64() + CMX_BYTES.to_u64() {
+        fail Trouble { text: "$count bytes from ${hex8(at)} are not in the memory" }
+    }
+    let b = Link.ask_for(command('G', [at, count.to_u32()]), count)?
+    if b.len() != count { fail Trouble { text: "stream from ${hex8(at)}: ${b.len()} bytes instead of $count" } }
+    b
+}
+
+/// Calls the LEON program.
+pub fn call(op: u32, arg: u32) -> u32 needs { Link } fails { Trouble } { ask_word(command('C', [Link.layout().payload, op, arg]))? }
+
+/// A call with parameters that has to answer `OK`.
+fn call_with(params: [u32], op: u32, arg: u32) needs { Link } fails { Trouble } {
+    load(Link.layout().param, params)?
+    let code = call(op, arg)?
+    if code != OK { fail Trouble { text: "LEON operation $op: ${answer_text(code)}" } }
+}
+
+pub fn install(payload: [u32]) needs { Link } fails { Trouble } {
+    let at = Link.layout().payload
+    load(at, payload)?
+    if dump(at, payload.len().to_u32())? != payload.to_vec() { fail Trouble { text: "the LEON program reads back differently" } }
+    let v = call(OP_HELLO, 0)?
+    if v != HELLO { fail Trouble { text: "the LEON program answers ${hex8(v)}" } }
+}
+
+pub fn bring_up(n: u32, power: bool) -> u32 needs { Link } fails { Trouble } {
+    load(Link.layout().param, [if power { POWER_KEY } else { 0 }])?
+    call(OP_BRING_UP, n)?
+}
+
+/// Halts the SHAVEs, with `power` also switches them off: which of them were running or ready to, one bit each. The chip is as quiet
+/// then as after its boot.
+pub fn shut_down(power: bool) -> u32 needs { Link } fails { Trouble } {
+    call_with([if power { POWER_KEY } else { 0 }], OP_SHUT_DOWN, 0)?
+    dump(Link.layout().result, 1)?[0]
+}
+
+/// Writes words into a SHAVE slice and reads them back.
+pub fn place(at: u32, words: [u32]) needs { Link } fails { Trouble } {
+    let staging = Link.layout().staging
+    let done: u64 = 0
+    while done < words.len() {
+        let piece = words[done..std.num.min(done + Link.layout().staging_words, words.len())]
+        let to = at + 4 * done.to_u32()
+        load(staging, piece)?
+        call_with([to, staging, piece.len().to_u32()], OP_COPY, 0)?
+        let back = dump(to, piece.len().to_u32())?
+        for k in 0..piece.len() {
+            if back[k] != piece[k] {
+                fail Trouble { text: "CMX ${hex8(to + 4 * k.to_u32())} reads ${hex8(back[k])}, written ${hex8(piece[k])}" }
+            }
+        }
+        done += piece.len()
+    }
+}
+
+pub fn fill(at: u32, count: u32, value: u32) needs { Link } fails { Trouble } { call_with([at, count, value], OP_FILL, 0)? }
+
+/// Lets the LEON write random numbers: the same as `random_words(seed, count)`.
+pub fn generate(at: u32, count: u32, seed: u32) needs { Link } fails { Trouble } { call_with([at, count, seed], OP_GEN, 0)? }
+
+pub fn set_registers(n: u32, values: [u32; 32]) needs { Link } fails { Trouble } { call_with(values, OP_SET_REGS, n)? }
+
+pub fn registers(n: u32) -> Vec<u32> needs { Link } fails { Trouble } {
+    let code = call(OP_GET_REGS, n)?
+    if code != OK { fail Trouble { text: "reading the registers of SHAVE $n: ${answer_text(code)}" } }
+    dump(Link.layout().result, 32)?
+}
+
+/// Words of the register block of SHAVE `n`.
+pub fn block(n: u32, offset: u32, count: u32) -> Vec<u32> needs { Link } fails { Trouble } {
+    call_with([offset, count], OP_GET_BLOCK, n)?
+    dump(Link.layout().result, count)?
+}
+
+pub fn set_block(n: u32, offset: u32, words: [u32]) needs { Link } fails { Trouble } {
+    let p: Vec<u32> = [offset, words.len().to_u32()]
+    p.append_copy(words.to_vec())
+    call_with(p, OP_SET_BLOCK, n)?
+}
+
+/// One start of one SHAVE.
+@derive(Copy)
+pub struct Job {
+    pub shave: u32
+    pub entry: u32
+    pub stub: u32
+    /// Address (0: none) and value the program writes when it is done.
+    pub mark_at: u32 = 0
+    pub mark: u32 = 0
+    /// i18; it also sets the stack and the return address.
+    pub arg: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct Stopped { pub reason: u32, pub pc: u32, pub i18: u32 }
+
+pub fn Stopped.text(s: Stopped) -> str { "halt reason ${hex(s.reason)}, pc ${hex8(s.pc)}, i18 ${hex8(s.i18)}" }
+
+pub struct RunResult {
+    /// `OK` or an error code.
+    pub code: u32
+    /// Index of the job that did not finish, when `code` is not `OK`.
+    pub failed: u32
+    pub jobs: Vec<Stopped>
+}
+
+/// Hands the jobs over; `start` runs them as often as wanted.
+pub fn give_jobs(jobs: [Job], serial: bool) needs { Link } fails { Trouble } {
+    let p: Vec<u32> = [jobs.len().to_u32(), WAIT_LOOPS, if serial { 1 } else { 0 }]
+    for j in jobs {
+        let flags = if j.arg.is_some() { JOB_SET_REGS } else { 0 }
+        p.append_copy([j.shave, j.entry, j.stub, j.mark_at, j.mark, j.arg ?? 0, flags])
+    }
+    load(Link.layout().param, p)?
+}
+
+pub fn start(rounds: u32) -> u32 needs { Link } fails { Trouble } { call(OP_RUN, rounds)? }
+
+pub fn run_jobs(jobs: [Job], serial: bool) -> RunResult needs { Link } fails { Trouble } {
+    give_jobs(jobs, serial)?
+    let code = start(1)?
+    if code == E_ARG { fail Trouble { text: "the LEON program refuses the job list" } }
+    let r = dump(Link.layout().result, RUN_HEAD + RUN_WORDS * jobs.len().to_u32())?
+    let stops: Vec<Stopped> = []
+    for k in 0..jobs.len() {
+        let at = RUN_HEAD.to_u64() + RUN_WORDS.to_u64() * k
+        stops.push(Stopped { reason: r[at], pc: r[at + 1], i18: r[at + 2] })
+    }
+    RunResult { code: code, failed: r[1], jobs: stops }
+}
+
+/// Runs the list of a network from its start through all its stops: the count at each of them.
+pub fn run_net(n: Network) -> Vec<u32> needs { Link } fails { Trouble } {
+    let p: Vec<u32> = [n.list, n.start, n.next, n.stop, n.flags, WAIT_LOOPS, TIMER]
+    p.append_copy(n.code)
+    load(Link.layout().param, p)?
+    let code = call(OP_NET, n.stops.to_u32())?
+    if code == E_TIMEOUT {
+        let r = dump(Link.layout().result, NET_HEAD)?
+        let open = std.text.join(["$k" for k in 0..SHAVES if r[1] >> k & 1 != 0], ", ")
+        fail Trouble { text: "the network did not stop in time after stop ${r[0]}; still running: SHAVE $open" }
+    }
+    if code != OK { fail Trouble { text: "running the network: ${answer_text(code)}" } }
+    dump(Link.layout().result, NET_HEAD + n.stops.to_u32())?.view_of()[NET_HEAD.to_u64()..].to_vec()
+}

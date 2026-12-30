@@ -1,0 +1,129 @@
+/// Stage b: what each instruction form does to registers and memory, and the run that shows it.
+///
+/// To test a new instruction form: a group in `check_groups`.
+namespace shave12
+
+/// Registers of the probes point here, 16 bytes apart: a misread load or store still lands in this area.
+const SINK: u32 = 0xA000
+const SINK_WORDS: u32 = 128
+
+fn sink_word(k: u32) -> u32 { 0x5A00_0000 | k * 0x101 }
+
+/// Every integer register points to its own 16 bytes of the sink.
+fn pointers(n: u32) -> [u32; 32] {
+    let out: [u32; 32] = [0; 32]
+    for k in 0..32 { out[k] = slice(n) + SINK + 16 * k.to_u32() }
+    out
+}
+
+/// One instruction and all it may change.
+struct Check {
+    insn: Insn
+    /// Registers that do not point to their usual place in the sink.
+    special: Vec<(u64, u32)> = []
+    /// Registers and memory words with the values they must have afterwards.
+    regs: Vec<(u64, u32)> = []
+    memory: Vec<(u32, u32)> = []
+    jumps: bool = false
+}
+
+struct Group { text: str, checks: Vec<Check> }
+
+/// Every bit of a register field, and of an offset field.
+const REGS: [u32; 8] = [0, 1, 2, 4, 8, 16, 21, 31]
+const OFFSETS: [u32; 11] = [0, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2044]
+
+fn reg(k: u32) -> u32 { CMX + SINK + 16 * k }
+
+fn add_check(d: u32, a: u32, b: u32) -> Check {
+    Check { insn: add(d, a, b), regs: [(d.to_u64(), reg(a).wrapping_add(reg(b)))] }
+}
+
+fn add_imm_check(d: u32, a: u32, v: u32) -> Check { Check { insn: add_imm(d, a, v), regs: [(d.to_u64(), reg(a) + v)] } }
+
+fn jump_check(r: u32) -> Check { Check { insn: jmp(r, 1), special: [(r.to_u64(), CMX + STUB2)], jumps: true } }
+
+// the base is set back by the offset, so the address is always the place of register b in the sink
+fn load_check(u: Lsu, d: u32, b: u32, o: u32) -> Check {
+    Check { insn: ldo32(u, d, b, o), special: [(b.to_u64(), reg(b) - o)], regs: [(d.to_u64(), sink_word(4 * b))] }
+}
+
+fn store_check(u: Lsu, s: u32, b: u32, o: u32) -> Check {
+    let value = if s == b { reg(b) - o } else { reg(s) }
+    Check { insn: sto32(u, s, b, o), special: [(b.to_u64(), reg(b) - o)], memory: [(reg(b), value)] }
+}
+
+/// The three fields of a load or store, one after the other.
+fn memory_checks(one: (u32, u32, u32) -> Check) -> Vec<Check> {
+    let out: Vec<Check> = []
+    for r in REGS { out.push(one(r, 6, 4)); out.push(one(5, r, 4)) }
+    for o in OFFSETS { out.push(one(5, 6, o)) }
+    out
+}
+
+/// First one plain example of each kind, then every register and number field with every one of its bits.
+fn check_groups() -> Vec<Group> {
+    let adds: Vec<Check> = []
+    let imms: Vec<Check> = []
+    for r in REGS {
+        adds.push(add_check(r, 6, 7))
+        adds.push(add_check(5, r, 7))
+        adds.push(add_check(5, 6, r))
+        imms.push(add_imm_check(r, 6, 100))
+        imms.push(add_imm_check(5, r, 100))
+    }
+    for v in [1u32, 2, 4, 8, 16, 32, 64, 127] { imms.push(add_imm_check(5, 6, v)) }
+    [
+        Group { text: "IAU.ADD i5 i6 i7", checks: [add_check(5, 6, 7)] },
+        Group { text: "IAU.ADD i5 i6 100", checks: [add_imm_check(5, 6, 100)] },
+        Group { text: "LSU0.LDO.32 i5 i6 4", checks: [Check { insn: ldo32(.L0, 5, 6, 4), regs: [(5, sink_word(6 * 4 + 1))] }] },
+        Group { text: "BRU.JMP i9", checks: [jump_check(9)] },
+        Group { text: "NOP 1 to 8", checks: [Check { insn: nop(n) } for n in 1u32..=8] },
+        Group { text: "IAU.ADD, every field", checks: adds },
+        Group { text: "IAU.ADD with a number, every field", checks: imms },
+        Group { text: "BRU.JMP, register field", checks: [jump_check(r) for r in REGS] },
+        Group { text: "LSU0.LDO.32, every field", checks: memory_checks { d, b, o => load_check(.L0, d, b, o) } },
+        Group { text: "LSU1.LDO.32, every field", checks: memory_checks { d, b, o => load_check(.L1, d, b, o) } },
+        Group { text: "LSU0.STO.32, every field", checks: memory_checks { s, b, o => store_check(.L0, s, b, o) } },
+        Group { text: "LSU1.STO.32, every field", checks: memory_checks { s, b, o => store_check(.L1, s, b, o) } },
+    ]
+}
+
+/// What one run changed.
+struct Seen {
+    stop: Stopped
+    in_time: bool
+    /// Registers and memory words that are not what they were, with their new values.
+    regs: Vec<(u64, u32)>
+    memory: Vec<(u32, u32)>
+}
+
+fn Seen.text(s: Seen) -> str {
+    let t = ""
+    for (k, v) in s.regs { t.push("i$k=${hex8(v)} ") }
+    for (a, v) in s.memory { t.push("[${hex8(a)}]=${hex8(v)} ") }
+    if t == "" { t = "nothing changed " }
+    let late = if s.in_time { "" } else { "did not stop where it should, " }
+    "$t($late${s.stop.text()})"
+}
+
+/// Runs one piece of code on SHAVE `n` with every register pointing into the sink, and sees what it changed.
+fn probe(n: u32, code: [u32], special: [(u64, u32)], stub: u32) -> Seen needs { Link } fails { Trouble } {
+    let sink = slice(n) + SINK
+    place(sink, [sink_word(k) for k in 0..SINK_WORDS])?
+    place(slice(n) + CODE, code)?
+    let before = pointers(n)
+    for (k, v) in special { before[k] = v }
+    set_registers(n, before)?
+    let r = run_jobs([Job { shave: n, entry: slice(n) + CODE, stub: stub }], false)?
+    let after = registers(n)?
+    let now = dump(sink, SINK_WORDS)?
+    // it may be stuck in the middle of something: reset it (its island is on, so nothing touches power)
+    if r.code != OK { let _ = bring_up(n, false)? }
+    Seen {
+        stop: r.jobs[0]
+        in_time: r.code == OK
+        regs: [(k, after[k]) for k in 0..after.len() if after[k] != before[k]]
+        memory: [(sink + 4 * k, now[k.to_u64()]) for k in 0..SINK_WORDS if now[k.to_u64()] != sink_word(k)]
+    }
+}

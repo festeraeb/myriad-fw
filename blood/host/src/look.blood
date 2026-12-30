@@ -1,0 +1,329 @@
+/// `shave12 look`: what a network sees in pictures and films. Every picture gives one line of JSON on standard output:
+///
+///   {"file":"yard.jpg","picture":0,"ms":21.40,"found":[{"name":"deer","score":0.912,"box":[410,220,655,480]}]}
+///
+/// `ms` is the time from sending the picture to the stick until the answer is back. The box is left, top, right, bottom in
+/// pixels of the picture; it is missing when the network names whole pictures. All that is for people goes to standard error.
+namespace shave12
+
+/// What the command line asks for.
+pub struct Look {
+    priv net: Network
+    priv reader: Reader
+    priv fit: Fit
+    priv files: Vec<str>
+    /// ffmpeg's filter for so many pictures of a film per second.
+    priv fps: Option<str>
+    /// Folder for the pictures with their boxes drawn.
+    priv save: Option<str>
+}
+
+/// What comes from other programs. In the tests a list of pieces stands in its place.
+pub service Source {
+    /// Puts the next ones behind those of `into` and says how many, 0 at the end. It fails with `TimedOut` when none come for
+    /// `most` nanoseconds.
+    fn read_within(mut into: std.bytes.Bytes, most: u64) -> u64 fails { std.sys.IoError }
+    /// All that comes through a pipe or a device with a name, but not much more than `most` bytes.
+    fn read_pipe(_path: str, _most: u64) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(.NotFound, "a pipe") }
+}
+
+pub layer Input: Source needs { std.os.Libc, std.sys.Fs } {
+    fn read_within(mut into: std.bytes.Bytes, most: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.read_fd_within(0, "standard input", mut into, most, false) catch {
+            // open for writing only: there is nothing to read
+            e => if e.kind is .Other(9) { 0 } else { fail e }
+        }
+    }
+    fn read_pipe(path: str, most: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let all = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut all, 1_000_000_000, false) catch {
+                e => if e.kind is .TimedOut { continue } else { fail e }
+            }
+            if n == 0 || all.len() > most { return all.into_vec() }
+        }
+    }
+}
+
+pub bundle Eyes = { Bench, Libm, Source, std.sys.Process }
+
+/// All pictures so far: how many, their milliseconds together, and in how many of them each class was found.
+struct Sum { pictures: u64, ms: f64, names: Vec<u64> }
+
+/// From the words behind PAYLOAD: the network, then files, `fps=N` and `save=FOLDER` in any order.
+pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Trouble } {
+    if words.is_empty() { fail Trouble { text: "which network?" } }
+    let net = read_network(words[0])?
+    // others would get some of their values from nowhere
+    if net.input.c != 1 && net.input.c != 3 {
+        fail Trouble { text: "the network wants ${net.input.c} values per pixel, and a picture has 3 colours or 1 grey" }
+    }
+    let job = Look { reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
+    for w in words[1..] {
+        match in_two(w, "=") {
+            .Some(("fps", n)) if is_rate(n) => { job.fps = .Some(w.clone()) }
+            .Some(("save", folder)) => {
+                if folder != "" { make_folder(folder)? }
+                job.save = .Some(folder.clone())
+            }
+            _ => job.files.push(w.clone())
+        }
+    }
+    job
+}
+
+/// A compiled network from its file.
+fn read_network(file: str) -> Network needs { std.sys.Fs, Source } fails { Trouble } {
+    let bytes = read_file(file)?
+    Network.from_bytes(bytes) catch { e => fail Trouble { text: "$file: ${e.text}" } }
+}
+
+/// With every folder above it that is missing.
+fn make_folder(path: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(path) catch {
+            e => {
+                // the library says so too when a folder above it is a file; the system has other words for that
+                if e.kind is .Exists { let _ = std.sys.Fs.stat(path)? }
+                fail e
+            }
+        }
+    } catch { e => fail Trouble { text: "$path: ${io_text(e)}" } }
+}
+
+fn is_rate(text: str) -> bool {
+    let v: Option<f32> = try { std.num.parse_f32(text)? }
+    v is .Some(n) && n > 0.0
+}
+
+pub fn Look.run(job: Look, power: bool) needs { Eyes } fails { Trouble } {
+    say_aside("network: ${job.net.note("memory") ?? ""}")
+    load_network(job.net, power)?
+    let all = Sum { pictures: 0, ms: 0.0, names: Vec.filled<u64>(job.reader.classes(), 0) }
+    if job.files.is_empty() {
+        job.stream(.None, mut all, { mut into, most => in_time(try Source.read_within(mut into, most))? })?
+    }
+    for file in job.files { job.film(file, mut all)? }
+    let names = ["${job.reader.name(k)} in ${all.names[k]}" for k in 0..all.names.len() if all.names[k] > 0]
+    let each = all.ms / std.num.max(all.pictures, 1).to_f64()
+    say_aside("${all.pictures} pictures, ${fixed(each, 2)} ms each; ${std.text.join(names, ", ")}")
+}
+
+/// All SHAVEs up, and the network in the memory of the chip, compared after writing.
+fn load_network(n: Network, power: bool) needs { Link } fails { Trouble } {
+    let leon = Link.layout().leon
+    if n.end > leon { fail too_large(n, leon) }
+    n.check(leon.to_u64())?
+    for k in 0..SHAVES {
+        let code = bring_up(k, power)?
+        if code != OK { fail Trouble { text: "SHAVE $k: ${answer_text(code)}" } }
+    }
+    for p in n.parts { stream_in(p.at, p.data)? }
+    for p in n.parts { p.read_back()? }
+}
+
+fn too_large(n: Network, leon: u32) -> Trouble {
+    let advice = if leon == LOW.leon {
+        "take the firmware and the program made by `tools/build.sh top`"
+    } else {
+        "it was compiled for more memory than there is"
+    }
+    Trouble { text: "this network needs the memory up to ${hex(n.end)}, and this firmware begins at ${hex(leon)}: $advice" }
+}
+
+/// Is it in the chip as it was written?
+fn Chunk.read_back(p: Chunk) needs { Link } fails { Trouble } {
+    let back = stream_out(p.at, p.data.len())?
+    if back == p.data { return }
+    for k in 0..back.len() {
+        if back[k] != p.data[k] {
+            fail Trouble { text: "memory at ${hex8(p.at + k.to_u32())} reads ${hex2(back[k])}, written ${hex2(p.data[k])}" }
+        }
+    }
+}
+
+/// A picture or a film, read with ffmpeg.
+fn Look.film(job: Look, file: str, mut all: Sum) needs { Eyes } fails { Trouble } {
+    let words: Vec<str> = ["-v", "error", "-nostdin", "-i", file.clone()]
+    if job.fps is .Some(rate) { words.append_cloned(["-vf", rate.clone()]) }
+    words.append_cloned(["-f", "image2pipe", "-pix_fmt", "rgb24", "-c:v", "ppm", "-"])
+    let child = ffmpeg(move words, .Inherit, .Capture)?
+    let result = try {
+        job.stream(.Some(file.clone()), mut all, { mut into, most => in_time(try child.read_stdout_within(mut into, most))? })?
+    }
+    if result is .Err(e) {
+        // it may still be writing
+        child.abort()
+        fail Trouble { text: "$file: ${e.text}" }
+    }
+    let end = child.wait() catch { e => fail Trouble { text: "ffmpeg: ${io_text(e)}" } }
+    if !(end is .Code(0)) { fail Trouble { text: "$file: not all of it was read, ffmpeg ended with ${exit_text(end)}" } }
+}
+
+/// Starts ffmpeg. What it has to say goes to our standard error.
+fn ffmpeg(move words: Vec<str>, stdin: std.sys.StdinMode, move stdout: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.Command { args: words, ..std.sys.command("ffmpeg") }
+    let how = std.sys.SpawnOptions { stdin: stdin, stdout: stdout, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+    std.sys.spawn_io(cmd, how) catch { e => fail Trouble { text: "ffmpeg: ${io_text(e)}" } }
+}
+
+/// Every picture of a stream. `more` brings its next bytes, as for `patient`.
+fn Look.stream(job: Look, file: Option<str>, mut all: Sum, more: (mut std.bytes.Bytes, u64) -> Option<u64> fails E) needs { Eyes } fails { Trouble, E } {
+    let film = Film.new()
+    let name = if file is .Some(f) { "\"file\":${json(f)}," } else { "" }
+    let n: u64 = 0
+    loop {
+        let heard = std.sys.Clock.now()
+        if !film.next({ mut into => patient(mut heard, mut into, more)? })? { break }
+        let (found, ms) = job.see(film)?
+        write_or_stop("{$name\"picture\":$n,\"ms\":${fixed(ms, 2)},\"found\":${job.reader.list(found)}}\n")?
+        if job.save is .Some(folder) { job.keep_picture(film, found, in_folder(folder, all.pictures))? }
+        count(found, mut all.names)
+        n += 1
+        all.pictures += 1
+        all.ms += ms
+    }
+    if n == 0 { fail Trouble { text: "no picture" } }
+}
+
+/// So long the stick hears nothing while we wait for a picture or a line. It resets itself after about 14 s.
+const SILENCE: u64 = 2_000_000_000
+
+/// The next bytes of a stream, however long they take: now and then the stick hears from us. `heard`: when it did last. `more`
+/// puts the bytes behind those it is given and says how many, 0 at the end, or nothing when none came for so many nanoseconds.
+fn patient(mut heard: u64, mut into: std.bytes.Bytes, more: (mut std.bytes.Bytes, u64) -> Option<u64> fails E) -> u64 needs { Link, std.sys.Clock } fails { Trouble, E } {
+    loop {
+        let silent = std.sys.Clock.now() - heard
+        if silent < SILENCE {
+            if more(mut into, SILENCE - silent)? is .Some(n) { return n }
+        } else {
+            echo()?
+            heard = std.sys.Clock.now()
+        }
+    }
+}
+
+/// How many bytes were read, or nothing when the time ran out.
+fn in_time(r: Result<u64, std.sys.IoError>) -> Option<u64> fails { Trouble } {
+    match r {
+        .Ok(n) => .Some(n)
+        .Err(e) => {
+            if !(e.kind is .TimedOut) { fail Trouble { text: io_text(e) } }
+            .None
+        }
+    }
+}
+
+/// What is in the picture, with boxes in its own pixels, and the milliseconds from sending it until the answer is back.
+fn Look.see(job: Look, film: Film) -> (Vec<Found>, f64) needs { Bench, Libm } fails { Trouble } {
+    let (values, place) = fit(film.pixels(), film.w, film.h, job.net.input, job.fit)
+    let begin = std.sys.Clock.now()
+    let y = answer_of(job.net, values)?
+    let ms = 1000.0 * seconds_since(begin)
+    // such a number reaches no bar and no JSON: whatever was made of it would look like an answer
+    for k in 0..y.len() {
+        if !y[k].is_finite() { fail Trouble { text: "the network gave no answer: number $k of ${y.len()} is ${odd_number(y[k])}" } }
+    }
+    let found = job.reader.read(y)
+    for f in mut found { if f.area is .Some(a) { f.area = .Some(place.back(a)) } }
+    (found, ms)
+}
+
+/// One picture of bytes, the colours of a pixel together: the numbers of the network, true values in the order channel, row,
+/// column.
+fn answer_of(n: Network, values: [u8]) -> Vec<f32> needs { Link } fails { Trouble } {
+    stream_in(n.input.memory.to_u32(), n.input.picture(values)?)?
+    let _ = run_net(n)?
+    n.output.values(stream_out(n.output.at.to_u32(), n.output.span())?)
+}
+
+fn odd_number(x: f32) -> str { if x.is_nan() { "NaN" } else if x > 0.0 { "inf" } else { "-inf" } }
+
+/// Of a whole picture only the likeliest name counts; one that has no other beside it has to be likelier than not.
+fn count(found: [Found], mut names: Vec<u64>) {
+    let boxes = false
+    for f in found { boxes = boxes || f.area.is_some() }
+    let said = if boxes { found } else if found.len == 1 && found[0].score < 0.5 { found[..0] } else { found[..std.num.min(found.len, 1)] }
+    for k in 0..names.len() {
+        for f in said {
+            if f.class == k {
+                names[k] += 1
+                break
+            }
+        }
+    }
+}
+
+/// What was found, as a list in JSON.
+pub fn Reader.list(r: Reader, found: [Found]) -> str {
+    let out: Vec<str> = []
+    for f in found {
+        let area = if f.area is .Some(a) { ",\"box\":[${std.text.join([whole(x) for x in a], ",")}]" } else { "" }
+        out.push("{\"name\":${json(r.name(f.class))},\"score\":${std.text.fmt_f32_fixed_ties_even(f.score, 3)}$area}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn whole(x: f32) -> str { std.text.fmt_f32_fixed_ties_even(x, 0) }
+
+/// A text as JSON wants it.
+fn json(text: str) -> str {
+    let out = "\""
+    for c: u32 in text.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        if c < 32 { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { out.push_char(std.text.Char(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+fn in_folder(folder: str, k: u64) -> str {
+    let name = "$k"
+    while name.len() < 6 { name = "0$name" }
+    if folder == "" || folder.ends_with("/") { "$folder$name.jpg" } else { "$folder/$name.jpg" }
+}
+
+const COLOURS: [str; 9] = ["red", "cyan", "yellow", "magenta", "lime", "orange", "white", "deepskyblue", "violet"]
+
+/// The picture with its boxes and names, written by ffmpeg.
+fn Look.keep_picture(job: Look, film: Film, found: [Found], to: str) needs { std.sys.Process } fails { Trouble } {
+    let filters = job.reader.drawn(film.w, film.h, found)
+    let words: Vec<str> = ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "ppm", "-i", "-", "-vf", filters, "-q:v", "3", to.clone()]
+    let child = ffmpeg(move words, .Pipe, .Inherit)?
+    let sent = try {
+        child.write_all("P6\n${film.w} ${film.h}\n255\n")?
+        child.write_all(film.pixels())?
+    }
+    let end = child.close_exit() catch { e => fail Trouble { text: "ffmpeg: ${io_text(e)}" } }
+    if sent.is_err() || !(end is .Code(0)) { fail Trouble { text: "$to was not written" } }
+}
+
+/// ffmpeg's filters that draw what was found.
+fn Reader.drawn(r: Reader, w: u64, h: u64, found: [Found]) -> str {
+    let size = std.num.max(std.num.max(w, h) / 40, 10)
+    let out: Vec<str> = ["format=rgb24"]
+    for k in 0..found.len() {
+        let f = found[k]
+        let colour = COLOURS[f.class % COLOURS.len()]
+        // names without a box stand one below the other
+        let a = f.area ?? [0.0, (k * size).to_f32() * 1.3, 0.0, 0.0]
+        let (x, y) = (a[0].to_u64(), a[1].to_u64())
+        if f.area.is_some() {
+            // a side that is not a number is 0 here, and may lie on the wrong side of the other
+            let (wide, high) = (std.num.max(a[2].to_u64().wrapping_sub(x), 1), std.num.max(a[3].to_u64().wrapping_sub(y), 1))
+            out.push("drawbox=x=$x:y=$y:w=$wide:h=$high:color=$colour:t=${std.num.max(size / 8, 1)}")
+        }
+        let text = "${plain_name(r.name(f.class))} ${whole(100.0 * f.score)}"
+        out.push("drawtext=text='$text':x=$x:y=$y:fontsize=$size:fontcolor=black:box=1:boxcolor=$colour")
+    }
+    std.text.join(out, ",")
+}
+
+/// Letters, digits and spaces; other signs would mean something to ffmpeg.
+fn plain_name(name: str) -> str {
+    let out = ""
+    for c: u32 in name.chars() { if c == ' ' || std.text.is_alphanumeric(std.text.Char(c)) { out.push_char(std.text.Char(c)) } }
+    out
+}
