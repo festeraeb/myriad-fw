@@ -86,7 +86,7 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
         let two: Vec<f64> = (0..3).map(|_| s.count(&twice, &[[slice(0); 2]])).collect::<R<_>>()?;
         s.scale = (two[0] - one[0]) / (TURNS * PACKETS) as f64;
         s.zero = one[0] - s.scale * (TURNS * (PACKETS + AROUND)) as f64;
-        println!("{what}: {one:?} and {two:?} for {} and {} cycles: {:.4} a cycle, {:.0} besides", TURNS * (PACKETS + AROUND), TURNS * (2 * PACKETS + AROUND), s.scale, s.zero);
+        say!("{what}: {one:?} and {two:?} for {} and {} cycles: {:.4} a cycle, {:.0} besides", TURNS * (PACKETS + AROUND), TURNS * (2 * PACKETS + AROUND), s.scale, s.zero);
         if s.scale > 0.001 {
             break;
         }
@@ -98,13 +98,13 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
     let packets = |t: &dyn Fn(u32) -> String| (0..PACKETS).map(|k| t(k) + "\n").collect::<String>();
     let turn = |op: &str| packets(&|k| format!("lsu0.{op}.64.l v0 i1 {0} | lsu1.{op}.64.h v0 i1 {1}", BYTES * k, BYTES * k + 8));
 
-    println!("\n1 SHAVE, a packet has two accesses; the second one goes so many bytes further: cycles for a packet");
+    say!("\n1 SHAVE, a packet has two accesses; the second one goes so many bytes further: cycles for a packet");
     let far = [0u32, 8, 16, 24, 64, 0x1000, 0x4000, 0x7000, 0x8000, 0x8008, 0x1_0000, 0x1_0008, 0x1_8000];
-    println!("{:40} {}", "", far.map(|d| format!("{d:>6x}")).concat());
+    say!("{:40} {}", "", far.map(|d| format!("{d:>6x}")).concat());
     for (first, second, what) in [("ldo", "ldo", "two loads"), ("sto", "sto", "two stores"), ("ldo", "sto", "load and store")] {
         let body = packets(&|k| format!("lsu0.{first}.64.l v0 i1 {0} | lsu1.{second}.64.l v1 i2 {0}", BYTES * k));
         let line: Vec<String> = far.iter().map(|d| Ok(format!("{:6.2}", s.cycles(&body, &[[slice(0) + 0x400, slice(0) + 0x400 + d]])?))).collect::<R<_>>()?;
-        println!("{what:40} {}", line.concat());
+        say!("{what:40} {}", line.concat());
     }
 
     let cases: Vec<(&str, Box<dyn Fn(u32) -> u32>)> = vec![
@@ -120,8 +120,8 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
         ("in slices 4 to 7", Box::new(|k| slice(4 + k % 4) + 0x4000)),
     ];
     let many = [1u32, 2, 4, 6, 8, 12];
-    println!("\ncycles for a packet with two accesses of 8 bytes, by number of SHAVEs (1.00: no waiting), and bytes a cycle for all together");
-    println!("{:40} {}", "", many.map(|n| format!("{n:>13}")).concat());
+    say!("\ncycles for a packet with two accesses of 8 bytes, by number of SHAVEs (1.00: no waiting), and bytes a cycle for all together");
+    say!("{:40} {}", "", many.map(|n| format!("{n:>13}")).concat());
     for (op, what) in [("ldo", "loads"), ("sto", "stores")] {
         for (title, place) in &cases {
             let mut line = format!("{:40}", format!("{what}, {title}"));
@@ -130,10 +130,10 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
                 let c = s.cycles(&turn(op), &at)?;
                 line += &format!(" {c:5.2} ({:4.1})", (n * BYTES) as f64 / c);
             }
-            println!("{line}");
+            say!("{line}");
         }
     }
-    println!("\none load of 8 bytes every so many packets, all from the same 32 KB of slice 5: where does it begin to hurt?");
+    say!("\none load of 8 bytes every so many packets, all from the same 32 KB of slice 5: where does it begin to hurt?");
     for every in [1u32, 2, 4, 8, 16] {
         let body = packets(&|k| if k % every == 0 { format!("lsu0.ldo.64.l v0 i1 {}", 8 * k) } else { "nop 1".into() });
         let mut line = format!("{:40}", format!("every {every}"));
@@ -142,7 +142,7 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
             let c = s.cycles(&body, &at)?;
             line += &format!(" {c:5.2} ({:4.1})", (n * 8) as f64 / every as f64 / c);
         }
-        println!("{line}");
+        say!("{line}");
     }
     let at: Vec<[u32; 2]> = (0..SHAVES).map(|k| [slice(k) + 0x4000; 2]).collect();
     let packets = |t: &str| packets(&|_| t.to_string());
@@ -151,16 +151,16 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
         ("packets of 8 bytes", packets("vau.add.f16 v1 v2 v3 | cmu.max.f16 v4 v5 v6")),
         ("packets of 16 bytes", packets("vau.add.f16 v1 v2 v3 | cmu.max.f16 v4 v5 v6 | lsu0.ldil i4 5 | iau.addi i5 i6 1")),
     ];
-    println!("\ncycles for a packet without memory, 1 SHAVE and 12, each with the code in its own slice");
+    say!("\ncycles for a packet without memory, 1 SHAVE and 12, each with the code in its own slice");
     for (title, body) in &long {
         let bytes = assemble(body, 0)?.bytes.len() / PACKETS as usize;
-        println!("{title:40} {:5.2} {:5.2}   ({bytes} bytes)", s.cycles(body, &at[..1])?, s.cycles(body, &at)?);
+        say!("{title:40} {:5.2} {:5.2}   ({bytes} bytes)", s.cycles(body, &at[..1])?, s.cycles(body, &at)?);
     }
     if s.m.link.model() {
-        println!("\nThe model knows nothing of code from another slice.");
+        say!("\nThe model knows nothing of code from another slice.");
         return Ok(());
     }
-    println!("\nthe same with one copy of the code, in slice 5");
+    say!("\nthe same with one copy of the code, in slice 5");
     for (title, body) in &long {
         let mut line = format!("{title:40}");
         for n in many {
@@ -168,12 +168,12 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
             match s.cycles(body, &at[..n as usize]) {
                 Ok(c) => line += &format!(" {c:5.2}"),
                 Err(e) => {
-                    println!("{line}  {n} SHAVEs: {e}");
+                    say!("{line}  {n} SHAVEs: {e}");
                     return up(s.m, power);
                 }
             }
         }
-        println!("{line}");
+        say!("{line}");
     }
     Ok(())
 }

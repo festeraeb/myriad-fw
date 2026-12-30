@@ -87,24 +87,24 @@ impl Job {
         }
         let n = args.iter().find_map(|a| a.strip_prefix("calibrate=")).map(|n| n.parse().map_err(|_| "calibrate")).transpose()?;
         let image = folder.compile(&folder.ranges(n)?, &o)?;
-        println!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
+        say!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
         Ok(Job { folder, image, pictures, exact })
     }
 
     pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
         let ms = start(m, &self.image, power)?;
-        println!("12 SHAVEs up, network loaded in {ms:.1} ms, all of it reads back as written");
+        say!("12 SHAVEs up, network loaded in {ms:.1} ms, all of it reads back as written");
         let f = &self.folder;
         if self.exact {
             let mut model = Board::new().machine;
             run::load(&mut model, &self.image)?;
             let (mut wrong, mut bytes) = (0, 0);
             for s in run::same(m, &mut model, &self.image, &f.picture(0)?)? {
-                println!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
+                say!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
                 wrong += s.different;
                 bytes += s.bytes;
             }
-            println!("{}", if wrong == 0 { format!("all {bytes} bytes of all steps are what the model computes") } else { format!("NOT what the model computes: {wrong} of {bytes} bytes") });
+            say!("{}", if wrong == 0 { format!("all {bytes} bytes of all steps are what the model computes") } else { format!("NOT what the model computes: {wrong} of {bytes} bytes") });
         }
         let (mut score, mut whole, mut cycles) = (Score::default(), 0.0, vec![]);
         for k in 0..self.pictures {
@@ -117,15 +117,15 @@ impl Job {
             score.add(&y, &want, f.labels.get(k).copied());
             if k == 0 {
                 let class = |x: &[f32]| f.classes.get(top(x)).cloned().unwrap_or_default();
-                println!("picture 0: {} {} ({:.3}), expected {} {} ({:.3})", top(&y), class(&y), y[top(&y)], top(&want), class(&want), want[top(&want)]);
+                say!("picture 0: {} {} ({:.3}), expected {} {} ({:.3})", top(&y), class(&y), y[top(&y)], top(&want), class(&want), want[top(&want)]);
             }
         }
-        println!("{score:?}");
-        println!("{:.2} ms per picture with both transfers; the last one ran for a count of {}", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
+        say!("{score:?}");
+        say!("{:.2} ms per picture with both transfers; the last one ran for a count of {}", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
         if self.image.steps.len() > 1 {
             let mut before = 0;
             for (s, t) in self.image.steps.iter().zip(&cycles) {
-                println!("{:9}  {:6.1} multiply-adds per count  {}", t - before, s.work as f64 / (t - before).max(1) as f64, s.name);
+                say!("{:9}  {:6.1} multiply-adds per count  {}", t - before, s.work as f64 / (t - before).max(1) as f64, s.name);
                 before = *t;
             }
         }

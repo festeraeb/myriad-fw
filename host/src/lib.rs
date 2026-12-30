@@ -4,6 +4,23 @@
 
 pub use shave_nn;
 
+/// `println!` for a program that holds the stick. When nobody reads any more (`| head`) `println!` ends the program at once and
+/// the chip stays as it is; this one goes on without output, so that the chip is reset at the end.
+#[macro_export]
+macro_rules! say {
+    ($($text:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($text)*)));
+    }};
+}
+
+/// The same for the error output.
+#[macro_export]
+macro_rules! tell {
+    ($($text:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($text)*)));
+    }};
+}
+
 pub mod board;
 pub mod chip;
 pub mod lab;

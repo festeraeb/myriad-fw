@@ -121,7 +121,7 @@ impl Job {
     }
 
     pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
-        eprintln!("network: {}", self.eye.image.note("memory").unwrap_or(""));
+        tell!("network: {}", self.eye.image.note("memory").unwrap_or(""));
         net::start(m, &self.eye.image, power)?;
         let mut all = Sum { pictures: 0, ms: 0.0, names: vec![0; self.eye.reader.classes.len()] };
         if self.files.is_empty() {
@@ -142,7 +142,7 @@ impl Job {
         }
         let names: Vec<String> = all.names.iter().zip(&self.eye.reader.classes).filter(|(n, _)| **n > 0).map(|(n, c)| format!("{c} in {n}")).collect();
         let clock = if m.link.model() { "ms of a model" } else { "ms" };
-        eprintln!("{} pictures, {:.2} {clock} each; {}", all.pictures, all.ms / all.pictures.max(1) as f64, names.join(", "));
+        tell!("{} pictures, {:.2} {clock} each; {}", all.pictures, all.ms / all.pictures.max(1) as f64, names.join(", "));
         Ok(())
     }
 
@@ -151,7 +151,7 @@ impl Job {
         while let Some(p) = Picture::read(from)? {
             let (found, ms) = self.eye.see(m, &p)?;
             let (name, clock) = (file.map(|f| format!("\"file\":{},", json(f))).unwrap_or_default(), if m.link.model() { "model_ms" } else { "ms" });
-            println!("{{{name}\"picture\":{n},\"{clock}\":{ms:.2},\"found\":{}}}", self.eye.list(&found));
+            say!("{{{name}\"picture\":{n},\"{clock}\":{ms:.2},\"found\":{}}}", self.eye.list(&found));
             std::io::stdout().flush().map_err(|e| e.to_string())?;
             if let Some(dir) = &self.save {
                 self.eye.save(&p, &found, &dir.join(format!("{:06}.jpg", all.pictures)))?;

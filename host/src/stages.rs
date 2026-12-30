@@ -33,7 +33,7 @@ const MARKS: u32 = 0x1_5800;
 pub const WORDS: u32 = 4096;
 
 fn step(ok: bool, what: &str, seen: &str) -> R<()> {
-    println!("  {} {what}{}{seen}", if ok { "yes" } else { "NO " }, if seen.is_empty() { "" } else { ": " });
+    say!("  {} {what}{}{seen}", if ok { "yes" } else { "NO " }, if seen.is_empty() { "" } else { ": " });
     if ok { Ok(()) } else { Err(format!("{what}: {seen}")) }
 }
 
@@ -54,11 +54,11 @@ pub fn run<L: Link>(m: &mut Monitor<L>, o: &Options) -> R<()> {
         if id > o.until {
             break;
         }
-        println!("STAGE {id}  {title}");
+        say!("STAGE {id}  {title}");
         match stage(m, o) {
-            Ok(()) => println!("STAGE {id}  PASS\n"),
+            Ok(()) => say!("STAGE {id}  PASS\n"),
             Err(e) => {
-                println!("STAGE {id}  FAIL  {e}\n");
+                say!("STAGE {id}  FAIL  {e}\n");
                 return Err(format!("stage {id} failed: {e}"));
             }
         }
@@ -67,18 +67,18 @@ pub fn run<L: Link>(m: &mut Monitor<L>, o: &Options) -> R<()> {
 }
 
 fn state<L: Link>(m: &mut Monitor<L>, when: &str) -> R<()> {
-    println!("  registers {when}:");
+    say!("  registers {when}:");
     for (block, base, offsets) in [
         ("clocks   ", CPR, &[0x00, 0x04, 0x10, 0x14, 0x34, 0x54][..]),
         ("power    ", PWR, &[0x20, 0x24, 0x28, 0x2C]),
         ("SHAVE clk", SCK, &[0x48, 0x50]),
         ("SHAVE 0  ", shave(0), &[0x1000, 0x1004, 0x100C, 0x1024, 0x6010]),
     ] {
-        print!("    {block} {base:08x}:");
+        let mut line = format!("    {block} {base:08x}:");
         for &o in offsets {
-            print!("  +{o:x}={:08x}", m.peek(base + o)?);
+            line += &format!("  +{o:x}={:08x}", m.peek(base + o)?);
         }
-        println!();
+        say!("{line}");
     }
     Ok(())
 }
@@ -98,7 +98,7 @@ fn stage_a<L: Link>(m: &mut Monitor<L>, o: &Options) -> R<()> {
     state(m, "before")?;
     let on = m.peek(PWR + 0x2C)?;
     let list: Vec<String> = (0..SHAVES).filter(|&n| on & island(n) != 0).map(|n| n.to_string()).collect();
-    println!("  SHAVE power islands on: {}", if list.is_empty() { "none".into() } else { list.join(" ") });
+    say!("  SHAVE power islands on: {}", if list.is_empty() { "none".into() } else { list.join(" ") });
     start_shave(m, 0, o)?;
     state(m, "after")?;
     stop_stubs(m, 0)?;
@@ -420,7 +420,7 @@ fn stage_e<L: Link>(m: &mut Monitor<L>, _: &Options) -> R<()> {
     }
 
     if m.link.model() {
-        println!("  no times: this is a model");
+        say!("  no times: this is a model");
         return Ok(());
     }
     let mut ms = [0.0; 2];
@@ -442,8 +442,8 @@ fn stage_e<L: Link>(m: &mut Monitor<L>, _: &Options) -> R<()> {
         runs.sort_by(f64::total_cmp);
         ms[i] = runs[2];
         let (jobs, spread) = (if serial { " 1 SHAVE " } else { "12 SHAVEs" }, runs[4] - runs[0]);
-        println!("  time {jobs}: {:.4} ms for {} words (median of 5, spread {spread:.4})", ms[i], SHAVES * WORDS);
+        say!("  time {jobs}: {:.4} ms for {} words (median of 5, spread {spread:.4})", ms[i], SHAVES * WORDS);
     }
-    println!("  12 SHAVEs are {:.2} times as fast as 1 (starting them included)", ms[0] / ms[1]);
+    say!("  12 SHAVEs are {:.2} times as fast as 1 (starting them included)", ms[0] / ms[1]);
     check_sums(m, &inputs, "after the timing runs")
 }

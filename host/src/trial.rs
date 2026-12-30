@@ -287,7 +287,7 @@ fn streams<L: Link>(m: &mut Monitor<L>) -> R<()> {
             return Err(format!("a stream of {n} bytes from {at:#x} is not what is there"));
         }
     }
-    println!("{:40} same", "streams of 4 bytes to 128 KB");
+    say!("{:40} same", "streams of 4 bytes to 128 KB");
     Ok(())
 }
 
@@ -306,10 +306,10 @@ pub fn trial<L: Link>(m: &mut Monitor<L>, power: bool, file: &str, names: &[&str
         }
         let s = State::random(&mut Random(1 + good + bad.len() as u64), false, false);
         let d = bench.compare(source, &s).map_err(|e| format!("{title}: {e}"))?;
-        println!("{:40} {}", title, if d.is_empty() { "same".into() } else { format!("DIFFERENT: {}", d[..d.len().min(4)].join("; ")) });
+        say!("{:40} {}", title, if d.is_empty() { "same".into() } else { format!("DIFFERENT: {}", d[..d.len().min(4)].join("; ")) });
         if d.is_empty() { good += 1 } else { bad.push(title.to_string()) }
     }
-    println!("{good} the same, {} different", bad.len());
+    say!("{good} the same, {} different", bad.len());
     if bad.is_empty() { Ok(()) } else { Err(format!("different: {}", bad.join(", "))) }
 }
 
@@ -520,7 +520,7 @@ impl Fuzz {
                 continue;
             }
             bad += 1;
-            println!("\nround {round}: {}", d[..d.len().min(3)].join("; "));
+            say!("\nround {round}: {}", d[..d.len().min(3)].join("; "));
             // the shortest program that still ends differently
             let mut k = 0;
             while k < lines.len() {
@@ -545,14 +545,14 @@ impl Fuzz {
                 }
             }
             let d = bench.compare(&lines.join("\n"), &s)?;
-            println!("shortest program that differs:\n    {}\n  {}", lines.join("\n    "), d[..d.len().min(4)].join("\n  "));
+            say!("shortest program that differs:\n    {}\n  {}", lines.join("\n    "), d[..d.len().min(4)].join("\n  "));
             if bad >= 5 {
-                println!("enough of them, stopping here");
+                say!("enough of them, stopping here");
                 break;
             }
         }
-        println!("\n{} programs, {packets} packets, {} kinds of instructions; {bad} programs ended differently", self.rounds, seen.len());
-        println!("{}", seen.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "));
+        say!("\n{} programs, {packets} packets, {} kinds of instructions; {bad} programs ended differently", self.rounds, seen.len());
+        say!("{}", seen.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "));
         if bad == 0 { Ok(()) } else { Err("the chip and the model do not agree".into()) }
     }
 }

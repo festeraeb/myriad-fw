@@ -19,11 +19,11 @@
 use shave12::monitor::{to_words, AnyLink, Monitor};
 use shave12::stick::{read, Stick};
 use shave12::usb::R;
-use shave12::{chip, lab, leon, link, look, net, speed, stages, trial};
+use shave12::{chip, lab, leon, link, look, net, say, speed, stages, tell, trial};
 use std::process::ExitCode;
 
 fn write(path: &str, data: &[u8]) -> R<()> {
-    println!("{path}: {} bytes", data.len());
+    say!("{path}: {} bytes", data.len());
     std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -33,7 +33,7 @@ fn number(text: &str) -> R<u32> {
 
 /// Work with the stick, or with a model of it, with what goes on said on standard output.
 fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
-    with(Stick::open(stream, payload, |t| println!("{t}"))?, work)
+    with(Stick::open(stream, payload, |t| say!("{t}"))?, work)
 }
 
 fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["speed", stream, payload, ..] => connected(stream, payload, |m| speed::run(m, o.power)),
-        ["manners", monitor] => read(monitor).and_then(|b| leon::Whole::new(&b)?.manners()).map(|()| println!("the monitor behaves")),
+        ["manners", monitor] => read(monitor).and_then(|b| leon::Whole::new(&b)?.manners()).map(|()| say!("the monitor behaves")),
         ["trial", stream, payload, file, ref names @ ..] => {
             let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
             connected(stream, payload, |m| trial::trial(m, o.power, file, &names))
@@ -75,9 +75,9 @@ fn main() -> ExitCode {
         }
         // its standard output is for programs
         ["look", stream, payload, ref rest @ ..] => look::Job::new(rest)
-            .and_then(|job| with(Stick::open(stream, payload, |t| eprintln!("{t}"))?, |m| job.run(m, o.power))),
+            .and_then(|job| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| job.run(m, o.power))),
         ["socket", path, payload, ..] => {
-            println!("EMULATOR ONLY: no stick is used.\n");
+            say!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));
             link.and_then(|link| {
                 let mut m = Monitor { link };
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             })
         }
         ["model", ..] => {
-            println!("MODEL ONLY: no stick is used. A pass here shows that our programs fit together,\n\
+            say!("MODEL ONLY: no stick is used. A pass here shows that our programs fit together,\n\
                       not that they work on the chip.\n");
             let mut m = Monitor { link: chip::Chip::new(args.contains(&"--islands-on"), chip::Defect::None) };
             m.install(&[0; 4]).and_then(|()| stages::run(&mut m, &o)).and_then(|()| match m.link.faults[..] {
@@ -99,13 +99,13 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("shave12: {e}");
+            tell!("shave12: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
+    tell!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }
