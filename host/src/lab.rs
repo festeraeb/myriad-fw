@@ -61,6 +61,12 @@ struct Lab<'a, L: Link> {
     watch: Vec<(u32, u32)>,
 }
 
+/// A number of words, no more than the 2 MB of the chip hold.
+fn amount(t: &str) -> R<u32> {
+    let n = decimal(t)?;
+    if n > 0x20_0000 / 4 { Err(format!("{n} words are more than the memory of the chip")) } else { Ok(n) }
+}
+
 impl<L: Link> Lab<'_, L> {
     fn up(&mut self) -> R<()> {
         match self.m.bring_up(self.n, self.power)? {
@@ -122,19 +128,19 @@ impl<L: Link> Lab<'_, L> {
                 self.v[4 * k..4 * k + 4].copy_from_slice(&w);
             }
             ["m", at, v] => self.m.place(slice(self.n) + number(at)?, &hex_words(v)?)?,
-            ["w", at, words] => self.watch = vec![(number(at)?, decimal(words)?)],
+            ["w", at, words] => self.watch = vec![(number(at)?, amount(words)?)],
             ["s", n] => {
                 self.n = decimal(n)?;
                 self.i = pointers(self.n);
                 self.up()?;
             }
             ["c", at] => self.code = number(at)?,
-            ["f", at, words, v] => self.m.fill(slice(self.n) + number(at)?, decimal(words)?, hex_words(v)?[0])?,
+            ["f", at, words, v] => self.m.fill(slice(self.n) + number(at)?, amount(words)?, hex_words(v)?[0])?,
             ["o", at, v] => self.m.poke(number(at)?, number(v)?)?,
             ["x", id, code] => return Ok(Some(format!("{id} {}", self.run(&hex_bytes(code)?)?))),
-            ["p", at, words] => return Ok(Some(format!("p {at} {}", text(&self.m.dump(number(at)?, decimal(words)?)?)))),
+            ["p", at, words] => return Ok(Some(format!("p {at} {}", text(&self.m.dump(number(at)?, amount(words)?)?)))),
             ["r", at, words] => {
-                let w = self.m.block(self.n, number(at)?, decimal(words)?)?;
+                let w = self.m.block(self.n, number(at)?, amount(words)?)?;
                 return Ok(Some(format!("r {at} {}", text(&w))));
             }
             _ => return Err(format!("cannot read this line: {line}")),
