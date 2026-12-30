@@ -536,6 +536,8 @@ BRU.JMP under a condition; CMII, LDX, CLAMPAB, SHL and SHR with a number; two lo
 About starts and stops (19.4) three things are not known, and the programs are written so that they do not matter: whether the program counter register of a running SHAVE runs ahead of the work
 (so `stop` is the first thing in every copy, where only jumps lead; no code runs into it); whether the halt reason of the stop before is still there after a start (so the program counter
 decides); whether a SHAVE that stopped by itself starts again without having been halted (so the LEON writes 0x804 before every 0x800, as in all runs that have been on the chip).
+One run of 2026-12-30 says a little about the first two: SHAVE 0 stopped as it should, and the program after that hung in the 8-byte packet it was in. The halt reason was 0 then, not that of the
+stop before, and the program counter stood right behind this packet. A hung core is not a running one, though, and how soon after a start the old reason goes was not seen.
 
 ## 19. Neural networks: how the work lies in memory
 

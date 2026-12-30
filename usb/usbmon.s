@@ -69,7 +69,8 @@
 	! drivers/watchdog/keembay_wdt.c): +0 count, +8 on, +12 key, to be written before every other write.
 	.equ WD_KEY, 0xF1D0DEAD
 	.ifndef WD_COUNT
-	.equ WD_COUNT, 2400000000	! 4 s if it counts at 600 MHz
+	! 6.7 s if it counts at 600 MHz: longer than the 5 s a host waits for an answer, because a call or a stream does not feed it
+	.equ WD_COUNT, 0xF0000000
 	.endif
 
 	! DWC3 registers, offsets from 0x1200C000
