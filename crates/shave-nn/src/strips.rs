@@ -3,9 +3,9 @@
 //! and that work is done twice. [`choose`] looks for the strips with the least of it.
 
 use crate::compile::{arrange, layout, lives, place, shapes, work, Layout, Options, Ranges, Step, Store};
+use crate::kernels::Programs;
 use crate::net::{Net, Op};
 use crate::plan::R;
-use shave_asm::asm::Program;
 use std::collections::BTreeMap;
 
 /// Rows of the input that rows `r` of the output need.
@@ -62,17 +62,28 @@ const PER_STEP: u64 = 50_000;
 /// Most strips tried for a group.
 const MOST: usize = 48;
 
-/// Bytes of all tensors that must be there at every step.
-fn need(stores: &[Store], steps: &[Step]) -> Vec<u64> {
-    (0..steps.len()).map(|k| stores.iter().filter(|s| s.life.0 <= k && k <= s.life.1 && s.life.0 != usize::MAX).map(|s| s.size as u64).sum()).collect()
+/// Memory for tensors: all of it, and its longest piece.
+#[derive(Clone, Copy)]
+struct Space {
+    all: u64,
+    piece: u64,
+}
+
+/// Bytes of all tensors that must be there at every step; more than there can be where one of them is longer than any piece
+/// of the memory.
+fn need(stores: &[Store], steps: &[Step], piece: u64) -> Vec<u64> {
+    (0..steps.len()).map(|k| {
+        let there = || stores.iter().filter(|s| s.life.0 <= k && k <= s.life.1 && s.life.0 != usize::MAX).map(|s| s.size as u64);
+        if there().any(|n| n > piece) { u64::MAX } else { there().sum() }
+    }).collect()
 }
 
 fn cost(net: &Net, steps: &[Step]) -> u64 {
     steps.iter().map(|s| work(net, s) + PER_STEP).sum()
 }
 
-/// The cheapest strips that cover steps `a..=b` and need at most `room` bytes: first and last step, number, cost.
-fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), room: u64) -> Option<(usize, usize, usize, u64)> {
+/// The cheapest strips that cover steps `a..=b` and need no more than `room`: first and last step, number, cost.
+fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), room: Space) -> Option<(usize, usize, usize, u64)> {
     let mut found: Option<(usize, usize, usize, u64)> = None;
     for from in (0..=a).rev() {
         for to in b..steps.len() {
@@ -92,7 +103,7 @@ fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), roo
                 }
                 lives(&mut t, &s);
                 let inside = from..from + n * (to - from + 1);
-                if need(&t, &s)[inside].iter().all(|x| *x <= room) {
+                if need(&t, &s, room.piece)[inside].iter().all(|x| *x <= room.all) {
                     found = Some((from, to, n, c));
                     break;
                 }
@@ -106,7 +117,7 @@ fn best(net: &Net, stores: &[Store], steps: &[Step], (a, b): (usize, usize), roo
 type Found = (Options, Vec<Store>, Vec<Step>, Layout);
 
 /// Strips (and tensors of 1 byte per value) with which everything fits, for the least work.
-pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<Found> {
+pub(crate) fn choose(net: &Net, ranges: &Ranges, programs: &Programs, o: &Options) -> R<Found> {
     // only a max pool writes bytes, and only convolutions read them
     let (whole, plain) = arrange(net, ranges, o)?;
     let small: Vec<String> = plain.iter().filter(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_))).map(|s| s.dst).filter(|&t| {
@@ -119,7 +130,7 @@ pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options)
         // less room than there is, when the pieces do not fit into each other
         for less in 0..8 {
             let mut p = Options { bytes: bytes.clone(), ..o.clone() };
-            match try_with(net, ranges, kernels, &mut p, less) {
+            match try_with(net, ranges, programs, &mut p, less) {
                 Ok(r) => {
                     // values of 1 byte are less exact: they must save a twentieth of the work
                     let c = cost(net, &r.1) + cost(net, &r.1) / 20 * bytes.len() as u64;
@@ -149,12 +160,13 @@ pub(crate) fn choose(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options)
 }
 
 /// Add strips to `o` wherever more than the room is needed; they leave `less` + 1 thirty-seconds of it aside.
-fn try_with(net: &Net, ranges: &Ranges, kernels: &Program, o: &mut Options, less: u64) -> R<(Vec<Store>, Vec<Step>, Layout)> {
+fn try_with(net: &Net, ranges: &Ranges, programs: &Programs, o: &mut Options, less: u64) -> R<(Vec<Store>, Vec<Step>, Layout)> {
     loop {
         let (mut stores, steps) = arrange(net, ranges, o)?;
-        let l = layout(net, o, kernels, &stores, &steps)?;
+        let l = layout(net, o, programs, &stores, &steps)?;
         let room: u64 = l.rooms.iter().map(|r| (r.1 - r.0) as u64).sum();
-        let much = need(&stores, &steps);
+        let piece = l.rooms.iter().map(|r| (r.1 - r.0) as u64).max().unwrap_or(0);
+        let much = need(&stores, &steps, piece);
         let Some(a) = much.iter().position(|x| *x > room) else {
             place(&mut stores, &l.rooms)?;
             return Ok((stores, steps, l));
@@ -166,10 +178,11 @@ fn try_with(net: &Net, ranges: &Ranges, kernels: &Program, o: &mut Options, less
             (at(x)..=at(y)).contains(&steps[k].layer)
         });
         if taken(a) || taken(b) {
-            return Err(format!("{} needs {} bytes, there are {room}", name(a), much[a]));
+            return Err(format!("{} does not fit into {room} bytes with {piece} in one piece", name(a)));
         }
         // the work list of the strips takes room too
-        let (from, to, n, _) = best(net, &stores, &steps, (a, b), room - room * (1 + less) / 32).ok_or_else(|| format!("no strips help {} to {}", name(a), name(b)))?;
+        let space = Space { all: room - room * (1 + less) / 32, piece };
+        let (from, to, n, _) = best(net, &stores, &steps, (a, b), space).ok_or_else(|| format!("no strips help {} to {}", name(a), name(b)))?;
         if (from..=to).any(taken) {
             return Err(format!("strips around {} would overlap others", name(a)));
         }

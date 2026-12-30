@@ -9,6 +9,7 @@ use crate::isa::{decode, isa, Kind, Op, Packet, Unit};
 
 pub const CMX: u32 = 0x7000_0000;
 pub const CMX_BYTES: usize = 2 << 20;
+const SLICE: usize = 128 << 10;
 /// Cycles after a branch that are still executed.
 const DELAY: u64 = crate::asm::BRANCH_DELAY;
 /// Waiting cycles needed between `macpw` and the next `macpz` (measured, spec section 18).
@@ -214,6 +215,8 @@ pub struct Core {
     pub pc: u32,
     /// Reason of the stop, or running.
     pub stopped: Option<u32>,
+    /// The slice its code must lie in; `None`: anywhere. Nobody has seen a SHAVE run code from another slice yet.
+    pub home: Option<usize>,
     /// Cycles from the start to the stop.
     pub cycles: u64,
     /// Instructions of the vector unit issued.
@@ -235,13 +238,14 @@ pub struct Core {
 }
 
 impl Core {
-    fn new() -> Self {
+    fn new(home: Option<usize>) -> Self {
         // registers hold rubbish after power-up; a value no program may rely on
         Core {
             v: [[0xEE; 16]; 32],
             i: [0xEEEE_EEEE; 32],
             pc: 0,
             stopped: Some(0),
+            home,
             cycles: 0,
             vector_ops: 0,
             clock: 0,
@@ -319,7 +323,7 @@ impl Machine {
     pub fn new(cores: usize) -> Self {
         Machine {
             mem: vec![0; CMX_BYTES],
-            cores: (0..cores).map(|_| Core::new()).collect(),
+            cores: (0..cores).map(|n| Core::new(Some(n))).collect(),
             now: 0,
             traffic: [0; 16],
             wait: None,
@@ -332,7 +336,7 @@ impl Machine {
 
     /// As new, but the memory keeps what is in it.
     pub fn reset(&mut self) {
-        self.cores.iter_mut().for_each(|c| *c = Core::new());
+        self.cores.iter_mut().for_each(|c| *c = Core::new(c.home));
         (self.now, self.traffic) = (0, [0; 16]);
         self.ports.fill(0.0);
         self.decoded.truncate(1);
@@ -398,6 +402,9 @@ impl Machine {
         }
         let pc = self.cores[n].pc;
         let slot = pc.checked_sub(CMX).map(|a| a as usize).filter(|a| *a < CMX_BYTES).ok_or("code outside the memory")?;
+        if self.cores[n].home.is_some_and(|h| h != slot / SLICE) {
+            return Err("code outside its own slice".into());
+        }
         if self.code[slot] == 0 {
             let p = prepare(&self.mem[slot..CMX_BYTES.min(slot + 16)])?;
             self.decoded.push(p);
@@ -744,6 +751,16 @@ mod tests {
         assert_eq!(nums(&m.cores[0].v[1]), [1.0, -1.0, 127.0, -127.0, 0.0, 5.0, 6.0, 7.0]);
         assert_eq!(halves(&m.cores[0].v[2]), [0.0, 1.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.4].map(f16::from_f64));
         assert_eq!((m.cores[0].i[2], m.cores[0].i[3]), (DATA + 40, DATA + 56));
+    }
+
+    #[test]
+    fn code_belongs_into_the_own_slice() {
+        let mut m = machine("lsu0.ldil i1 0\nlsu0.ldih i1 0x7002\nbru.jmp i1\nnop 6");
+        assert!(m.run(1000).unwrap_err().contains("outside its own slice"));
+        m.cores[0].home = None;
+        m.start(0, AT);
+        m.put(CMX + 0x2_0000, &assemble("bru.swih 31\nnop 6", CMX).unwrap().bytes);
+        m.run(1000).unwrap();
     }
 
     #[test]

@@ -8,19 +8,23 @@
 //! `exact` compares every tensor with the model byte by byte, `calibrate=N`.
 
 use crate::board::Board;
-use crate::monitor::{name, Link, Monitor};
+use crate::monitor::{name, Link, Monitor, Programs};
 use crate::usb::R;
 use shave_ctl::{LEON, OK, SHAVES, SLICES_END};
 use shave_nn::folder::{top, Folder, Score};
 use shave_nn::image::Image;
 use shave_nn::run::{self, Chip};
-use shave_nn::{compile, kernels};
+use shave_nn::compile;
 use std::time::Instant;
 
 /// Low word of the running counter; 0 as long as we do not know it.
 pub const TIMER: u32 = 0x10F2_00E8;
 /// Wait loops of the LEON per stop, about half a second.
 const LIMIT: u32 = 1_000_000;
+
+fn programs(i: &Image) -> Programs {
+    Programs { code: i.code, labels: [i.start, i.next, i.stop], flags: i.flags }
+}
 
 impl<L: Link> Chip for Monitor<L> {
     fn write(&mut self, at: u32, bytes: &[u8]) -> R<()> {
@@ -30,11 +34,11 @@ impl<L: Link> Chip for Monitor<L> {
         self.stream_out(at, n)
     }
     fn go(&mut self, image: &Image, list: Option<u32>) -> R<u64> {
-        let r = self.net(list.unwrap_or(0), [image.start, image.next, image.stop], image.flags, 1, LIMIT, TIMER)?;
+        let r = self.net(list.unwrap_or(0), &programs(image), 1, LIMIT, TIMER)?;
         Ok(r[0] as u64)
     }
     fn list(&mut self, image: &Image, list: u32, stops: usize) -> R<Vec<u64>> {
-        let r = self.net(list, [image.start, image.next, image.stop], image.flags, stops as u32, LIMIT, TIMER)?;
+        let r = self.net(list, &programs(image), stops as u32, LIMIT, TIMER)?;
         Ok(r.into_iter().map(u64::from).collect())
     }
 }
@@ -55,7 +59,7 @@ impl Job {
             o.more.push((SLICES_END, LEON));
         }
         let n = args.iter().find_map(|a| a.strip_prefix("calibrate=")).map(|n| n.parse().map_err(|_| "calibrate")).transpose()?;
-        let image = compile::compile(&folder.net, &folder.ranges(n)?, &kernels::programs()?, &o)?;
+        let image = compile::compile(&folder.net, &folder.ranges(n)?, &o)?;
         println!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
         Ok(Job { folder, image, pictures, exact: args.contains(&"exact") })
     }

@@ -156,6 +156,7 @@ struct End {
 fn in_model(source: &str, s: &State) -> R<End> {
     let code = finished(source)?;
     let mut m = Machine::new(1);
+    m.cores[0].home = None;
     m.put(CODE, &code);
     m.put(DATA, &bytes(&s.mem));
     m.cores[0].i = s.i;

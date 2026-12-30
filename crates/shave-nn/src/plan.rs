@@ -1,12 +1,12 @@
 //! Lays layers out in the chip's memory and writes the records the kernels work through (spec section 19).
 
-use crate::kernels::{OWN, RECORD_BYTES};
-use shave_asm::asm::Program;
+use crate::kernels::{Code, OWN, RECORD_BYTES};
 use shave_asm::f16;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type R<T> = Result<T, String>;
 
+pub const CMX: u32 = shave_asm::sim::CMX;
 pub const SHAVES: usize = 12;
 pub const SLICE: u32 = 0x2_0000;
 /// Pixels one list of positions may cover; larger pictures repeat the list with a step.
@@ -92,12 +92,10 @@ fn put_halves(out: &mut Vec<u8>, h: impl IntoIterator<Item = f32>) {
 
 /// Collects what goes into the memory before the first run.
 pub struct Writer<'a> {
-    pub kernels: &'a Program,
+    /// The programs in the SHAVEs' slices; without them the records are good for counting only.
+    pub code: Option<&'a Code>,
     /// Small tables: positions, offsets, bias and scale.
     pub tables: Room,
-    /// Memory for weights, up to the end of a slice. The blocks of a layer are spread over its slices, so that the SHAVEs do
-    /// not all read from the same one.
-    pub weights: Room,
     /// Weights by layer: (blocks of 8 outputs, bytes of a block).
     pub sizes: BTreeMap<usize, (usize, usize)>,
     pub parts: Vec<(u32, Vec<u8>)>,
@@ -108,6 +106,8 @@ pub struct Writer<'a> {
     pub placed: HashMap<usize, Vec<u32>>,
     written: HashSet<usize>,
     pub records: Vec<u8>,
+    /// Names of the programs in the records.
+    pub programs: BTreeSet<String>,
     /// Cycles of work given to every SHAVE since the last wait.
     pub load: [u64; SHAVES],
     pub waits: u32,
@@ -138,11 +138,10 @@ fn cover(h: usize, w: usize, per: usize) -> Vec<Cover> {
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(kernels: &'a Program, tables: Room, weights: Room) -> Self {
+    pub fn new(code: Option<&'a Code>, tables: Room) -> Self {
         Writer {
-            kernels,
+            code,
             tables,
-            weights,
             sizes: BTreeMap::new(),
             parts: vec![],
             known: HashMap::new(),
@@ -150,6 +149,7 @@ impl<'a> Writer<'a> {
             placed: HashMap::new(),
             written: HashSet::new(),
             records: vec![],
+            programs: BTreeSet::new(),
             load: [0; SHAVES],
             waits: 0,
         }
@@ -172,23 +172,18 @@ impl<'a> Writer<'a> {
         self.sizes.values().map(|s| s.0 * s.1.next_multiple_of(16)).sum()
     }
 
-    /// Find room for the weights of all layers in `sizes`, the largest blocks first; the memory left at the slices' ends.
-    pub fn place_weights(&mut self) -> R<Vec<(u32, u32)>> {
-        // from where each slice is free, and its end
-        let mut free: Vec<(u32, u32)> = vec![];
-        let mut at = self.weights.from.next_multiple_of(16);
-        while at < self.weights.to {
-            let end = (at + 1).next_multiple_of(SLICE);
-            free.push((at, end));
-            at = end;
-        }
+    /// Find room for the weights of all layers in `sizes`, the largest blocks first. `free`: pieces of memory (first address,
+    /// end), each inside one slice. The blocks of a layer are spread over them, so that the SHAVEs do not all read from the
+    /// same slice. What is left of the pieces is given back.
+    pub fn place_weights(&mut self, mut free: Vec<(u32, u32)>) -> R<Vec<(u32, u32)>> {
+        free.iter_mut().for_each(|f| f.0 = f.0.next_multiple_of(16));
         let mut order: Vec<(usize, usize, usize)> = self.sizes.iter().map(|(l, s)| (s.1, *l, s.0)).collect();
         order.sort_by_key(|&(bytes, layer, _)| (std::cmp::Reverse(bytes), layer));
         for (bytes, layer, blocks) in order {
             let bytes = bytes.next_multiple_of(16) as u32;
             let mut at = vec![];
             for _ in 0..blocks {
-                let s = (0..free.len()).max_by_key(|&s| (free[s].1 - free[s].0, std::cmp::Reverse(s))).ok_or("no memory for weights")?;
+                let s = (0..free.len()).max_by_key(|&s| (free[s].1.saturating_sub(free[s].0), std::cmp::Reverse(s))).ok_or("no memory for weights")?;
                 if free[s].0 + bytes > free[s].1 {
                     return Err(format!("no room for {} bytes of weights in {} slices", self.all_weights(), free.len()));
                 }
@@ -215,13 +210,19 @@ impl<'a> Writer<'a> {
         })
     }
 
+    /// Where a program is in the copy every SHAVE has.
+    fn program(&mut self, name: &str) -> R<u32> {
+        self.programs.insert(name.into());
+        self.code.map_or(Ok(0), |c| c.label(name))
+    }
+
     /// `own`: block, piece, unit in the piece, number of units for every SHAVE.
     pub fn record(&mut self, program: &str, words: &[u32], own: [[usize; 4]; SHAVES]) -> R<()> {
         if own.iter().flatten().any(|x| *x > 0xFFFF) {
             return Err(format!("{program}: a layer is too large for one record"));
         }
         let mut r = vec![];
-        put_words(&mut r, [self.kernels.label(program)?, RECORD_BYTES]);
+        put_words(&mut r, [self.program(program)?, RECORD_BYTES]);
         put_words(&mut r, words.iter().copied());
         r.resize(OWN as usize, 0);
         put_words(&mut r, own.into_iter().flat_map(|o| [o[0] << 16 | o[1], o[2] << 16 | o[3]]).map(|x| x as u32));
@@ -233,15 +234,14 @@ impl<'a> Writer<'a> {
     pub fn wait(&mut self, flags: u32) -> R<()> {
         self.waits += 1;
         self.load = [0; SHAVES];
-        let mut r = vec![];
-        put_words(&mut r, [self.kernels.label("wait")?, 16, flags, self.waits]);
-        self.records.extend(r);
+        let at = self.program("wait")?;
+        put_words(&mut self.records, [at, 16, flags, self.waits]);
         Ok(())
     }
 
     /// All SHAVEs stop; the LEON may start them again behind this record.
     pub fn halt(&mut self) -> R<()> {
-        let at = self.kernels.label("halt")?;
+        let at = self.program("halt")?;
         put_words(&mut self.records, [at, 16, 0, 0]);
         Ok(())
     }
@@ -451,8 +451,9 @@ pub fn join(mut parts: Vec<(u32, Vec<u8>)>) -> R<Vec<(u32, Vec<u8>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels;
-    use shave_asm::sim::{Machine, CMX};
+    use crate::kernels::Programs;
+    use shave_asm::sim::Machine;
+    use std::sync::Arc;
 
     pub struct Random(pub u64);
     impl Random {
@@ -468,29 +469,42 @@ mod tests {
         }
     }
 
-    pub fn programs() -> Program {
-        kernels::programs().unwrap()
+    /// A copy with all kernels takes 12.4 KB: at the end of slices 0, 2, .. and at the start of slices 1, 3, ..
+    fn programs() -> Arc<Code> {
+        let all = crate::kernels::all().into_iter().map(|k| k.0.to_string()).collect();
+        Programs::default().code(&all).unwrap()
     }
 
-    /// Run the records of `w` on 12 cores; the cycles it took.
-    pub fn run(w: Writer, m: &mut Machine, flags: u32, records: u32) -> Result<u64, String> {
-        let k = w.kernels;
-        m.put(k.base, &k.bytes);
-        for (at, b) in join(w.parts)? {
+    /// 12 counters, then tables and work list, in slice 0; weights in slices 1 to 4; tensors above the slices of the SHAVEs.
+    const FLAGS: u32 = CMX;
+    const INPUT: u32 = CMX + 12 * SLICE;
+    const OUTPUT: u32 = CMX + 15 * SLICE;
+    fn tables(k: &Code) -> Room {
+        Room { from: FLAGS + 48, to: k.base(0) }
+    }
+    fn slices_for_weights(k: &Code) -> Vec<(u32, u32)> {
+        (1..5).map(|n| if n % 2 == 0 { (CMX + n * SLICE, k.base(n as usize)) } else { (k.base(n as usize) + k.size, CMX + (n + 1) * SLICE) }).collect()
+    }
+
+    /// Run what `w` holds on 12 cores; the cycles it took.
+    fn finish(mut w: Writer, m: &mut Machine) -> u64 {
+        w.wait(FLAGS).unwrap();
+        w.halt().unwrap();
+        let records = w.tables.take(w.records.len(), 16, "records").unwrap();
+        let k = w.code.unwrap();
+        for (at, b) in join(w.parts).unwrap().into_iter().chain(k.copies().unwrap()) {
             m.put(at, &b);
         }
         m.put(records, &w.records);
-        m.put(flags, &[0; 48]);
-        // stop code: the reason of the stop is 31
-        let stop = 0x7017_FF00;
-        m.put(stop, &[0x47, 0xFD, 0x00, 0x50]);
+        m.put(FLAGS, &[0; 48]);
         for n in 0..SHAVES {
-            (m.cores[n].i[18], m.cores[n].i[17], m.cores[n].i[30]) = (records, 8 * n as u32, stop);
-            m.start(n, k.label("start").unwrap());
+            (m.cores[n].i[18], m.cores[n].i[17], m.cores[n].i[30]) = (records, 8 * n as u32, k.base(n) + k.label("stop").unwrap());
+            m.start(n, k.base(n) + k.label("start").unwrap());
         }
         let t = m.now;
-        m.run(50_000_000)?;
-        Ok(m.now - t)
+        m.run(50_000_000).unwrap();
+        assert!((0..SHAVES).all(|n| m.cores[n].stopped == Some(31)));
+        m.now - t
     }
 
     /// The same sums as the kernel, in the same order, one after another.
@@ -528,33 +542,29 @@ mod tests {
         let (sh, sw) = ((c.h - 1) * c.win.sh + c.win.kh + 8, (c.w - 1) * c.win.sw + c.win.kw + 8);
         let (above, left) = (-c.win.top.min(0), -c.win.left.min(0));
         let row = (sw * c.pixel).next_multiple_of(8) as u32;
-        let from = CMX + 5 * SLICE + 0x100;
+        let from = INPUT + 0x100;
         let src = View { at: from + above as u32 * row + (left as usize * c.pixel).next_multiple_of(8) as u32, pixel: c.pixel as u32, row, bytes: c.bytes };
         let outs = c.outs.next_multiple_of(8);
-        let dst = View { at: CMX + 8 * SLICE, pixel: 2 * outs as u32 + 16, row: (c.w * (2 * outs + 16) + 32) as u32, bytes: false };
+        let dst = View { at: OUTPUT, pixel: 2 * outs as u32 + 16, row: (c.w * (2 * outs + 16) + 32) as u32, bytes: false };
         let mut m = Machine::new(SHAVES);
         let mut values: Vec<u8> = vec![];
         for _ in 0..sh * row as usize / size {
             if c.bytes { values.push(r.next() as u8) } else { put_halves(&mut values, [4.0 * r.float()]) }
         }
         m.put(from, &values);
-        m.put(dst.at, &vec![0xAA; 3 * SLICE as usize]);
+        m.put(dst.at, &vec![0xAA; SLICE as usize]);
 
         let weights: Vec<f32> = (0..c.outs * c.ins * c.win.kh * c.win.kw).map(|_| 0.3 * r.float()).collect();
         let bias: Vec<f32> = (0..c.outs).map(|_| r.float()).collect();
         let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * c.ins + i) * c.win.kh + y) * c.win.kw + x];
         let ws = Weights { ins: c.ins, outs: c.outs, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.5, hi: 1.0 };
-        let room = Room { from: CMX + 0x4000, to: CMX + SLICE - 0x100 };
-        let mut w = Writer::new(&k, room, WEIGHTS);
+        let mut w = Writer::new(None, tables(&k));
         w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small).unwrap();
-        w.place_weights().unwrap();
-        w = Writer { placed: w.placed, ..Writer::new(&k, room, WEIGHTS) };
+        w.place_weights(slices_for_weights(&k)).unwrap();
+        w = Writer { placed: w.placed, ..Writer::new(Some(&k), tables(&k)) };
         w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small).unwrap();
-        w.wait(CMX + SLICE - 0x100).unwrap();
-        w.halt().unwrap();
-        let records = w.tables.take(w.records.len(), 16, "records").unwrap();
         let work: u64 = w.records.chunks_exact(RECORD_BYTES as usize).map(|r| (0..12).map(|n| u16::from_le_bytes([r[OWN as usize + 4 + 8 * n], r[OWN as usize + 5 + 8 * n]]) as u64).max().unwrap()).sum();
-        let cycles = run(w, &mut m, CMX + SLICE - 0x100, records).unwrap();
+        let cycles = finish(w, &mut m);
 
         // what the kernel should have computed, from the values in memory
         let values = c.pixel / size;
@@ -630,23 +640,13 @@ mod tests {
     fn picture(r: &mut Random, c: usize, h: usize, w: usize, edge: usize) -> (Machine, View, View) {
         let mut m = Machine::new(SHAVES);
         let (pixel, row) = (2 * c as u32, (2 * c * (w + edge)) as u32);
-        let from = CMX + 5 * SLICE;
+        let from = INPUT;
         let mut values = vec![];
         put_halves(&mut values, (0..(h + 2 * edge) * (w + edge) * c + edge * c).map(|_| 4.0 * r.float()));
         m.put(from, &values);
-        m.put(CMX + 8 * SLICE, &vec![0xAA; SLICE as usize]);
-        let dst = View { at: CMX + 8 * SLICE + 64, pixel: pixel + 16, row: 0, bytes: false };
+        m.put(OUTPUT, &vec![0xAA; SLICE as usize]);
+        let dst = View { at: OUTPUT + 64, pixel: pixel + 16, row: 0, bytes: false };
         (m, View { at: from + edge as u32 * (row + pixel), pixel, row, bytes: false }, dst)
-    }
-
-    const FLAGS: u32 = CMX + SLICE - 0x100;
-    const WEIGHTS: Room = Room { from: CMX + SLICE, to: CMX + 5 * SLICE };
-
-    fn finish(mut w: Writer, m: &mut Machine) -> u64 {
-        w.wait(FLAGS).unwrap();
-        w.halt().unwrap();
-        let records = w.tables.take(w.records.len(), 16, "records").unwrap();
-        run(w, m, FLAGS, records).unwrap()
     }
 
     fn half(m: &Machine, at: u32) -> u16 {
@@ -672,7 +672,7 @@ mod tests {
                 let weights: Vec<f32> = (0..c * 9).map(|_| 0.3 * r.float()).collect();
                 let bias: Vec<f32> = (0..c).map(|_| r.float()).collect();
                 let at = |o: usize, _: usize, y: usize, x: usize| weights[(o * 3 + y) * 3 + x];
-                let mut wr = Writer::new(&k, Room { from: CMX + 0x4000, to: FLAGS }, WEIGHTS);
+                let mut wr = Writer::new(Some(&k), tables(&k));
                 if kind == "dw9" {
                     wr.depthwise(&src, &dst, h, w, &win, &Weights { ins: 1, outs: c, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.0, hi: 0.9 }).unwrap();
                 } else {
@@ -712,7 +712,7 @@ mod tests {
         let mut r = Random(7);
         for (c, h, w, edge) in [(8, 1, 1, 0), (256, 3, 3, 0), (1000, 13, 13, 0), (40, 5, 6, 1)] {
             let (mut m, src, dst) = picture(&mut r, c, h, w, edge);
-            let mut wr = Writer::new(&k, Room { from: CMX + 0x4000, to: FLAGS }, WEIGHTS);
+            let mut wr = Writer::new(Some(&k), tables(&k));
             wr.mean(&src, &dst, c, h, w, 0.5).unwrap();
             let cycles = finish(wr, &mut m);
             for o in 0..c {
@@ -723,9 +723,9 @@ mod tests {
             println!("mean of {h}x{w}x{c}: {cycles} cycles");
         }
         let mut m = Machine::new(SHAVES);
-        let at = CMX + 3 * SLICE;
+        let at = OUTPUT;
         m.put(at, &[7; 4000]);
-        let mut wr = Writer::new(&k, Room { from: CMX + 0x4000, to: FLAGS }, WEIGHTS);
+        let mut wr = Writer::new(Some(&k), tables(&k));
         wr.fill(at + 16, 120, 48, 30).unwrap();
         wr.fill(at + 3800, 8, 16, 1).unwrap();
         finish(wr, &mut m);

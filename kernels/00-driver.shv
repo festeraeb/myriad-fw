@@ -1,16 +1,20 @@
-; walks through the records: word 0 is the program of a record, word 1 its size in bytes
+; walks through the records: word 0 is the distance from `start` to the program of a record, word 1 its size in bytes
 start:
     iau.addi i16 i18 0
-    lsu0.ldo.32 i0 i16 0
-    nop 6
+    lsu0.ldo.32 i0 i16 0 | lsu1.ldil i2 lo:start
+    lsu0.ldih i2 hi:start
+    nop 5
+    iau.add i0 i0 i2
     bru.jmp i0
     nop 6
 next:
     lsu0.ldo.32 i1 i16 4
     nop 6
     iau.add i16 i16 i1
-    lsu0.ldo.32 i0 i16 0
-    nop 6
+    lsu0.ldo.32 i0 i16 0 | lsu1.ldil i2 lo:start
+    lsu0.ldih i2 hi:start
+    nop 5
+    iau.add i0 i0 i2
     bru.jmp i0
     nop 6
 ; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in

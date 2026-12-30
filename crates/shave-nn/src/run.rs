@@ -93,9 +93,9 @@ impl Chip for Machine {
         for n in 0..SHAVES {
             if let Some(list) = list {
                 let i = &mut self.cores[n].i;
-                (i[18], i[17], i[30]) = (list, 8 * n as u32, image.stop);
+                (i[18], i[17], i[30]) = (list, 8 * n as u32, image.code[n] + image.stop);
             }
-            self.start(n, if list.is_some() { image.start } else { image.next });
+            self.start(n, image.code[n] + if list.is_some() { image.start } else { image.next });
         }
         // at most 100 ms of the chip's time
         Machine::run(self, 60_000_000)?;

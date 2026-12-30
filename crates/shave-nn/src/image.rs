@@ -1,14 +1,14 @@
 //! A network ready for the chip: everything that goes into its memory once, and where the picture and the answer lie.
 //! Kept in a file, so that whoever runs it needs no compiler.
 //!
-//! The file is made of 32-bit words, low byte first: "SHVN", version, `start`, `next`, `stop`, `flags`, `list`; the input
-//! and the output with 10 words each (address, bytes per pixel, bytes per row, 1 for bytes or 0 for 16-bit floats,
+//! The file is made of 32-bit words, low byte first: "SHVN", version, `start`, `next`, `stop`, `flags`, `list`; where the
+//! programs of the 12 SHAVEs begin (12 words); the input and the output with 10 words each (address, bytes per pixel, bytes per row, 1 for bytes or 0 for 16-bit floats,
 //! channels, rows, columns, factor as a 32-bit float, address and size of its memory); number of parts, number of stops,
 //! bytes of text. Then address and size of every part, the multiply-adds of every stop (low word, high word), the bytes
 //! of the parts (each filled up to whole words), and the text: a line with the name of every stop, then lines "key value".
 
 use crate::net::Shape;
-use crate::plan::{View, R};
+use crate::plan::{View, R, SHAVES};
 
 /// A tensor in memory, seen from outside.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +70,9 @@ pub struct Image {
     pub parts: Vec<(u32, Vec<u8>)>,
     pub input: Port,
     pub output: Port,
-    /// Programs: start of a list, after a stop, the stop itself.
+    /// Where the copy of the programs begins that a SHAVE runs.
+    pub code: [u32; SHAVES],
+    /// Distances from there: start of a list, after a stop, the stop itself.
     pub start: u32,
     pub next: u32,
     pub stop: u32,
@@ -85,9 +87,9 @@ pub struct Image {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"SHVN");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Words before the lists of parts and stops.
-const HEAD: usize = 7 + 20 + 3;
+const HEAD: usize = 7 + SHAVES + 20 + 3;
 
 impl Port {
     fn words(&self) -> [u32; 10] {
@@ -112,6 +114,7 @@ impl Image {
     pub fn to_bytes(&self) -> Vec<u8> {
         let text: String = self.steps.iter().map(|s| format!("{}\n", s.name)).chain(self.notes.iter().map(|(k, v)| format!("{k} {v}\n"))).collect();
         let mut w = vec![MAGIC, VERSION, self.start, self.next, self.stop, self.flags, self.list];
+        w.extend(self.code);
         w.extend(self.input.words());
         w.extend(self.output.words());
         w.extend([self.parts.len() as u32, self.steps.len() as u32, text.len() as u32]);
@@ -133,7 +136,8 @@ impl Image {
             return Err("this is not a network for the chip (or one of another version)".into());
         }
         let head: Vec<u32> = (0..HEAD).map(word).collect::<R<_>>()?;
-        let [parts, stops, text] = [head[27], head[28], head[29]].map(|n| n as usize);
+        let ports = 7 + SHAVES;
+        let [parts, stops, text] = std::array::from_fn(|k| head[ports + 20 + k] as usize);
         let mut at = 4 * (HEAD + 2 * parts + 2 * stops);
         let mut list = vec![];
         for k in 0..parts {
@@ -149,8 +153,9 @@ impl Image {
         }).collect::<R<_>>()?;
         Ok(Image {
             parts: list,
-            input: Port::from_words(&head[7..17]),
-            output: Port::from_words(&head[17..27]),
+            input: Port::from_words(&head[ports..ports + 10]),
+            output: Port::from_words(&head[ports + 10..ports + 20]),
+            code: std::array::from_fn(|n| head[7 + n]),
             start: head[2],
             next: head[3],
             stop: head[4],

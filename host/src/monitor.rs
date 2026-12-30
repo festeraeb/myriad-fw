@@ -99,6 +99,16 @@ pub struct RunResult {
     pub jobs: Vec<Stopped>,
 }
 
+/// The programs of all SHAVEs, for [`Monitor::net`].
+pub struct Programs {
+    /// Where those of each SHAVE begin.
+    pub code: [u32; SHAVES as usize],
+    /// Distances of `start`, `next` and `stop` from there.
+    pub labels: [u32; 3],
+    /// 12 words, cleared before the start.
+    pub flags: u32,
+}
+
 pub struct Monitor<L> {
     pub link: L,
 }
@@ -225,10 +235,13 @@ impl<L: Link> Monitor<L> {
         if b.len() == n { Ok(b) } else { Err(format!("stream from {at:#010x}: {} bytes instead of {n}", b.len())) }
     }
 
-    /// Run a network from the start of `list`, or on from its last stop, through `stops` stops: the count at each of them.
-    #[allow(clippy::too_many_arguments)]
-    pub fn net(&mut self, list: u32, [start, next, stop]: [u32; 3], flags: u32, stops: u32, limit: u32, timer: u32) -> R<Vec<u32>> {
-        self.load(PARAM, &[list, start, next, stop, flags, limit, timer])?;
+    /// Run a list of records from its start (`list` is not 0), or on from its last stop, through `stops` stops: the count at
+    /// each of them.
+    pub fn net(&mut self, list: u32, p: &Programs, stops: u32, limit: u32, timer: u32) -> R<Vec<u32>> {
+        let [start, next, stop] = p.labels;
+        let mut w = vec![list, start, next, stop, p.flags, limit, timer];
+        w.extend(p.code);
+        self.load(PARAM, &w)?;
         let code = self.call(OP_NET, stops)?;
         if code == E_TIMEOUT {
             let r = self.dump(RESULT, NET_HEAD)?;

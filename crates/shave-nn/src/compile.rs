@@ -1,13 +1,13 @@
 //! From a network to an [`Image`]: strips, factors, addresses, and from them the tables and the work list.
 
 use crate::image::{Image, Port, Stop};
+use crate::kernels::{Code, Programs};
 use crate::net::{Net, Op, Shape, Window};
-use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, R, SLICE};
+use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, CMX, R, SHAVES, SLICE};
 use crate::strips::{choose, cut};
-use shave_asm::asm::Program;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-const CMX: u32 = 0x7000_0000;
 /// Sums inside the kernels are kept below this (the largest 16-bit float is 65504).
 const LARGEST_SUM: f32 = 16000.0;
 /// Values are stored at most this much larger than they are.
@@ -17,9 +17,9 @@ const LARGEST_FACTOR: f32 = 16.0;
 pub struct Options {
     /// Weights of 1 byte for convolutions.
     pub small: bool,
-    /// Slices that hold weights, up to slice 11: how many. Without a number as few as possible; the first of them is then
-    /// shared with other things.
-    pub weights: Option<u32>,
+    /// Slices that hold weights, from slice 0 on: how many. Without a number as few as possible; the last of them is then
+    /// shared with tensors.
+    pub weights: Option<usize>,
     /// Memory for tensors besides what is left in slices 0 to 11: (from, to).
     pub more: Vec<(u32, u32)>,
     /// Stop after every step, to measure it.
@@ -402,10 +402,10 @@ pub(crate) fn lives(stores: &mut [Store], steps: &[Step]) {
 
 /// Where everything but the tensors lies, known after the first pass.
 pub(crate) struct Layout {
+    code: Arc<Code>,
     flags: u32,
     tables: Room,
     list: u32,
-    weights: Room,
     placed: HashMap<usize, Vec<u32>>,
     /// Memory for tensors.
     pub rooms: Vec<(u32, u32)>,
@@ -497,50 +497,93 @@ pub(crate) fn work(net: &Net, s: &Step) -> u64 {
     }
 }
 
-/// Room for tables, work list and weights, and what is left for tensors.
-pub(crate) fn layout(net: &Net, o: &Options, kernels: &Program, stores: &[Store], steps: &[Step]) -> R<Layout> {
-    let code = kernels.base + kernels.bytes.len() as u32;
-    let mut tables = Room { from: code.next_multiple_of(16), to: CMX + 12 * SLICE };
-    let flags = tables.take(48, 16, "flags")?;
-    let mut w = Writer::new(kernels, tables, Room { from: tables.to, to: tables.to });
-    pass(net, o, stores, steps, &mut w, flags, false)?;
-    let list = w.tables.take(w.records.len(), 16, "the work list")?;
-    // weights at the end of slice 11: in whole slices, or as tight as they can be packed
-    let all = w.all_weights() as u32;
-    let least = all.div_ceil(SLICE).max(1);
-    let from = 12u32.checked_sub(o.weights.unwrap_or(least).max(least)).ok_or(format!("no room for {all} bytes of weights"))? * SLICE;
-    let spare = if o.weights.is_some() { 0 } else { (12 * SLICE - from - all).min(SLICE - 16) / 1024 };
-    let ends = (0..=spare).rev().find_map(|k| {
-        w.weights = Room { from: CMX + from + 1024 * k, to: CMX + 12 * SLICE };
-        w.place_weights().ok()
+/// Room for programs, tables, work list and weights, and what is left for tensors: the programs at both ends of the
+/// slices ([`Code`]), tables and list in slice 0, then the weights, and the tensors above them.
+pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Store], steps: &[Step]) -> R<Layout> {
+    // everything in one row, to see how much it is
+    let row = Room { from: CMX, to: CMX + SHAVES as u32 * SLICE };
+    let mut w = Writer::new(None, row);
+    pass(net, o, stores, steps, &mut w, CMX, false)?;
+    let code = programs.code(&w.programs)?;
+    let mut free = code.free();
+    for &(from, to) in &o.more {
+        match free.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => free.push((from, to)),
+        }
+    }
+    let first = free.first_mut().ok_or("no memory")?;
+    let mut tables = Room { from: first.0, to: first.1 };
+    let flags = tables.take(4 * SHAVES, 16, "flags")?;
+    let mut behind = tables;
+    behind.take((w.tables.from - row.from) as usize, 16, "the tables")?;
+    let list = behind.take(w.records.len(), 16, "the work list")?;
+    first.0 = behind.from.next_multiple_of(16);
+
+    // weights in as few slices as they can be packed into, and those as full as they get
+    let mut slices: Vec<(u32, u32)> = vec![];
+    for &(mut from, to) in &free {
+        while from < to {
+            let end = (from + 1).next_multiple_of(SLICE).min(to);
+            slices.push((from, end));
+            from = end;
+        }
+    }
+    let all = w.all_weights();
+    let within = |n: u32| slices.iter().copied().filter(|s| s.0 < CMX + n * SLICE).collect::<Vec<_>>();
+    let mut last = 0;
+    let mut left = (1..=16).find_map(|n| {
+        last = n;
+        w.place_weights(within(n)).ok()
     }).ok_or_else(|| format!("no room for {all} bytes of weights"))?;
-    let mut rooms = vec![(w.tables.from, w.weights.from)];
-    rooms.extend(&o.more);
-    rooms.extend(ends);
-    rooms.retain(|r| r.1 > r.0);
+    if let Some(n) = o.weights {
+        last = last.max(n as u32);
+        left = w.place_weights(within(last))?;
+    } else {
+        // the last slice from its start: everything behind belongs to the tensors
+        for k in (1..SLICE / 1024).rev() {
+            let mut some = within(last);
+            let Some(s) = some.last_mut() else { break };
+            s.1 = s.1.saturating_sub(1024 * k).max(s.0);
+            if let Ok(l) = w.place_weights(some) {
+                left = l;
+                break;
+            }
+        }
+    }
+    let end = left.last().map_or(CMX, |l| l.1);
+    let mut rooms: Vec<(u32, u32)> = free.iter().map(|f| (f.0.max(end), f.1)).filter(|f| f.1 > f.0).collect();
+    // what is left at the ends of the slices with weights; the last of them may go on
+    match (left.pop(), rooms.first_mut()) {
+        (Some(l), Some(r)) if l.1 == r.0 => r.0 = l.0,
+        (Some(l), _) => left.push(l),
+        _ => {}
+    }
+    rooms.extend(left.into_iter().filter(|l| l.1 > l.0));
     let mut note: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
-    note.push(format!("code {}, work list {}, weights {all} from {:#x}", kernels.bytes.len(), w.records.len(), w.weights.from));
-    Ok(Layout { flags, tables, list, weights: w.weights, placed: w.placed, rooms, note: note.join(", ") })
+    note.push(format!("code 12 x {}, work list {}, weights {all} up to {end:#x}", code.size, w.records.len()));
+    Ok(Layout { code, flags, tables, list, placed: w.placed, rooms, note: note.join(", ") })
 }
 
 /// Without strips in the options they are chosen here, where a network needs them.
-pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<Image> {
+pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
+    let programs = Programs::default();
     let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
-        choose(net, ranges, kernels, o)?
+        choose(net, ranges, &programs, o)?
     } else {
         let (mut stores, steps) = arrange(net, ranges, o)?;
-        let l = layout(net, o, kernels, &stores, &steps)?;
+        let l = layout(net, o, &programs, &stores, &steps)?;
         place(&mut stores, &l.rooms).map_err(|e| format!("{e}; besides: {}", l.note))?;
         (o.clone(), stores, steps, l)
     };
     let output = steps.last().map(|s| s.dst).ok_or("the network computes nothing")?;
-    let mut w = Writer::new(kernels, l.tables, l.weights);
+    let mut w = Writer::new(Some(&l.code), l.tables);
     w.placed = l.placed;
     let stops = pass(net, &o, &stores, &steps, &mut w, l.flags, true)?;
     if w.tables.from > l.list {
         return Err("the tables grew while they were written".into());
     }
-    w.parts.push((kernels.base, kernels.bytes.clone()));
+    w.parts.extend(l.code.copies()?);
     w.parts.push((l.list, std::mem::take(&mut w.records)));
     let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
     let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
@@ -550,9 +593,10 @@ pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<
         parts: join(w.parts)?,
         input: port(&stores[0]),
         output: port(&stores[output]),
-        start: kernels.label("start")?,
-        next: kernels.label("next")?,
-        stop: kernels.label("stop")?,
+        code: std::array::from_fn(|n| l.code.base(n)),
+        start: l.code.label("start")?,
+        next: l.code.label("next")?,
+        stop: l.code.label("stop")?,
         flags: l.flags,
         list: l.list,
         steps: stops,

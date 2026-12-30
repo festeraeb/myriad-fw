@@ -102,11 +102,12 @@ pub const OP_GET_BLOCK: u32 = 8;
 pub const OP_SET_BLOCK: u32 = 9;
 /// Largest block of the two operations above.
 pub const BLOCK_WORDS: u32 = 128;
-/// arg = number of stops to run through; PARAM = list of records (0: go on behind the last stop), then the addresses of
-/// the driver's `start`, `next` and `stop`, of the 12 counters, the wait limit and the address of a running counter (0:
-/// none). RESULT = stops done, SHAVEs that did not stop (one bit each), then the count at every stop since the start.
+/// arg = number of stops to run through; PARAM = list of records (0: go on behind the last stop), then where `start`,
+/// `next` and `stop` of the driver are in the programs of a SHAVE, address of the 12 counters, wait limit, address of a
+/// running counter (0: none), and the addresses of the programs of all 12 SHAVEs (each in its own slice). RESULT = stops
+/// done, SHAVEs that did not stop (one bit each), then the count at every stop since the start.
 pub const OP_NET: u32 = 10;
-pub const NET_WORDS: u32 = 7;
+pub const NET_WORDS: u32 = 7 + SHAVES;
 pub const NET_HEAD: u32 = 2;
 /// Most stops of one call.
 pub const NET_STOPS: u32 = 250;
@@ -349,27 +350,36 @@ fn run(b: &mut impl Bus, rounds: u32) -> u32 {
 /// Let all 12 SHAVEs work through a list of records (spec section 19), `stops` times until they all stop.
 fn net(b: &mut impl Bus, stops: u32) -> u32 {
     let [list, start, next, stop, flags, limit, timer] = core::array::from_fn(|k| b.rd(PARAM + 4 * k as u32));
-    let known = in_slices(start & !3, 1) && in_slices(next & !3, 1) && in_slices(stop, 1) && stop & 15 == 0;
-    if stops == 0 || stops > NET_STOPS || !known || !is_free(flags, SHAVES) || (list != 0 && !is_free(list, 4)) {
+    if stops == 0 || stops > NET_STOPS || !is_free(flags, SHAVES) || (list != 0 && !is_free(list, 4)) {
         return E_ARG;
+    }
+    for n in 0..SHAVES {
+        let code = b.rd(PARAM + 28 + 4 * n);
+        let known = |at: u32| in_slices(code.wrapping_add(at) & !3, 1);
+        if (code | stop) & 15 != 0 || !known(start) || !known(next) || !known(stop) {
+            return E_ARG;
+        }
     }
     for n in 0..SHAVES {
         let s = shave(n);
         b.wr(s + sreg::CTRL, CTRL_HALT);
         if list != 0 {
+            let code = b.rd(PARAM + 28 + 4 * n);
             b.wr(flags + 4 * n, 0);
             b.wr(s + sreg::ICACHE_CTRL, 0x20);
             b.wr(s + sreg::I0 + 4 * 17, 8 * n);
             b.wr(s + sreg::I0 + 4 * 18, list);
-            b.wr(s + sreg::I0 + 4 * 30, stop);
+            b.wr(s + sreg::I0 + 4 * 30, code.wrapping_add(stop));
         }
     }
     let begin = if timer != 0 { b.rd(timer) } else { 0 };
     let mut count = 0u32;
     for k in 0..stops {
+        let first = if k == 0 && list != 0 { start } else { next };
         for n in 0..SHAVES {
+            let code = b.rd(PARAM + 28 + 4 * n);
             b.wr(shave(n) + sreg::CLEAR_STATUS, 0xFFFF_FFFF);
-            b.wr(shave(n) + sreg::PC, if k == 0 && list != 0 { start } else { next });
+            b.wr(shave(n) + sreg::PC, code.wrapping_add(first));
         }
         for n in 0..SHAVES {
             b.wr(shave(n) + sreg::CTRL, CTRL_RUN);
@@ -377,9 +387,9 @@ fn net(b: &mut impl Bus, stops: u32) -> u32 {
         // one after another: all have to come anyway
         let mut left = limit;
         for n in 0..SHAVES {
-            let s = shave(n);
+            let (s, end) = (shave(n), b.rd(PARAM + 28 + 4 * n).wrapping_add(stop));
             // the reason alone may still be the one of the stop before; the program counter was set since
-            while b.rd(s + sreg::PC) & !15 != stop || b.rd(s + sreg::HALT_REASON) & HALT_SWIH_1F != HALT_SWIH_1F {
+            while b.rd(s + sreg::PC) & !15 != end || b.rd(s + sreg::HALT_REASON) & HALT_SWIH_1F != HALT_SWIH_1F {
                 if left == 0 {
                     return late(b, k, stop);
                 }
@@ -398,7 +408,7 @@ fn net(b: &mut impl Bus, stops: u32) -> u32 {
 fn late(b: &mut impl Bus, done: u32, stop: u32) -> u32 {
     let mut open = 0;
     for n in 0..SHAVES {
-        if b.rd(shave(n) + sreg::PC) & !15 != stop {
+        if b.rd(shave(n) + sreg::PC) & !15 != b.rd(PARAM + 28 + 4 * n).wrapping_add(stop) {
             open |= 1 << n;
         }
         b.wr(shave(n) + sreg::CTRL, CTRL_HALT);

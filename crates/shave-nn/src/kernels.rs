@@ -3,10 +3,15 @@
 //!
 //! How the work is laid out in memory is described in spec section 19. In short: pixels hold all their channels, 8 per
 //! vector; a *record* describes one piece of a layer for all SHAVEs, with a part for each saying where it starts and
-//! how many units it does; the *driver* walks through the records.
+//! how many units it does; the *driver* walks through the records. Every SHAVE runs its own copy of the programs, see
+//! [`Code`].
 
+use crate::plan::{CMX, R, SHAVES, SLICE};
+use shave_asm::asm::assemble;
 use shave_asm::isa::isa;
 use shave_asm::sched::{join_waits, pack, Grid};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// Registers all programs keep: record in hand, 8 * number of this SHAVE, address of the stop code.
 const RECORD: &str = "i16";
@@ -59,10 +64,11 @@ fn words(list: &[(&str, u32)]) -> String {
     list.iter().map(|(r, w)| format!("lsu.ldo.32 {r} {RECORD} {}\n", 4 * w)).collect()
 }
 
-/// The driver: `start` with the first record in i18, then record after record; `stop` halts and `next` goes on.
+/// The driver: `start` with the first record in i18, then record after record; `stop` halts and `next` goes on. It is the
+/// first program of a copy, `start` its first byte.
 fn driver() -> String {
-    let go = format!("lsu.ldo.32 i0 {RECORD} 0\nbru.jmp i0\n");
-    let mut t = String::from("; walks through the records: word 0 is the program of a record, word 1 its size in bytes\n");
+    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nbru.jmp i0\n", address("i2", "start"));
+    let mut t = String::from("; walks through the records: word 0 is the distance from `start` to the program of a record, word 1 its size in bytes\n");
     t += &pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}"));
     t += "; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n.align 16\n";
     t += &(pack("stop:\nbru.swih 31\n") + ".align 16\n");
@@ -372,7 +378,7 @@ fn fill() -> String {
         + &pack(&(String::from("iau.add i4 i4 i5\niau.subi i18 i18 1\ncmu.cmz.i32 i18\npeu.pc1c neq | bru.bra fill_run\nfill_done:\n") + &leave()))
 }
 
-/// All programs in one text, in the order in which they are put into memory.
+/// All programs, in the order in which they lie in memory.
 pub fn all() -> Vec<(&'static str, String)> {
     vec![
         ("driver", driver()),
@@ -388,10 +394,71 @@ pub fn all() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// All programs at the start of the memory.
-pub fn programs() -> Result<shave_asm::asm::Program, String> {
-    let text: String = all().into_iter().map(|k| k.1).collect();
-    shave_asm::asm::assemble(&text, shave_asm::sim::CMX)
+/// The programs a network needs. Every SHAVE has a copy in its own slice: that is how SHAVEs are known to run their code,
+/// and 12 of them would wait for each other at a single one. The copies of SHAVEs 1 and 2, 3 and 4 and so on have the
+/// memory of both slices between them, so that it is in as few pieces as possible.
+pub struct Code {
+    text: String,
+    labels: HashMap<String, u32>,
+    /// Bytes of a copy, a multiple of 16.
+    pub size: u32,
+}
+
+impl Code {
+    fn new(text: String) -> R<Code> {
+        let p = assemble(&text, CMX)?;
+        Ok(Code { text, labels: p.labels.into_iter().map(|(name, at)| (name, at - CMX)).collect(), size: (p.bytes.len() as u32).next_multiple_of(16) })
+    }
+
+    /// Distance of a label from the beginning of the copy it is in.
+    pub fn label(&self, name: &str) -> R<u32> {
+        self.labels.get(name).copied().ok_or(format!("no label {name}"))
+    }
+
+    /// Where the copy of a SHAVE begins: at the end of the slice, or at its start if the number is odd.
+    pub fn base(&self, shave: usize) -> u32 {
+        let slice = CMX + SLICE * shave as u32;
+        if shave % 2 == 0 { slice + SLICE - self.size } else { slice }
+    }
+
+    pub fn copies(&self) -> R<Vec<(u32, Vec<u8>)>> {
+        (0..SHAVES).map(|n| Ok((self.base(n), assemble(&self.text, self.base(n))?.bytes))).collect()
+    }
+
+    /// The memory of the 12 slices without the copies: first address, end.
+    pub fn free(&self) -> Vec<(u32, u32)> {
+        let mut from = CMX;
+        let mut out: Vec<(u32, u32)> = (0..SHAVES).map(|n| (std::mem::replace(&mut from, self.base(n) + self.size), self.base(n))).collect();
+        out.push((from, CMX + SHAVES as u32 * SLICE));
+        out.retain(|r| r.1 > r.0);
+        out
+    }
+}
+
+/// All programs, and every selection of them that was asked for.
+pub struct Programs {
+    all: Vec<(&'static str, String)>,
+    known: Mutex<HashMap<BTreeSet<String>, Arc<Code>>>,
+}
+
+impl Default for Programs {
+    fn default() -> Self {
+        Programs { all: all(), known: Mutex::default() }
+    }
+}
+
+impl Programs {
+    /// The driver and the kernels with these names; other names (parts of the driver) are left out.
+    pub fn code(&self, names: &BTreeSet<String>) -> R<Arc<Code>> {
+        let mut known = self.known.lock().map_err(|_| "a thread failed")?;
+        if let Some(c) = known.get(names) {
+            return Ok(c.clone());
+        }
+        let text = self.all.iter().filter(|(n, _)| *n == "driver" || names.contains(*n)).map(|k| k.1.as_str()).collect();
+        let c = Arc::new(Code::new(text)?);
+        known.insert(names.clone(), c.clone());
+        Ok(c)
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +471,19 @@ mod tests {
         for (k, (name, text)) in all().into_iter().enumerate() {
             let p = format!("{}/../../kernels/{k:02}-{name}.shv", env!("CARGO_MANIFEST_DIR"));
             assert!(std::fs::read_to_string(&p).unwrap() == text, "{p} is old: cargo run --example kernels");
+        }
+    }
+
+    #[test]
+    fn copies_leave_long_pieces() {
+        let c = Programs::default().code(&["mean".to_string()].into()).unwrap();
+        assert_eq!((c.label("start"), c.size % 16), (Ok(0), 0));
+        let free = c.free();
+        assert_eq!(free.len(), 7);
+        assert_eq!((free[0], free[1].1 - free[1].0), ((CMX, CMX + SLICE - c.size), 2 * SLICE - 2 * c.size));
+        for (n, (at, b)) in c.copies().unwrap().into_iter().enumerate() {
+            assert_eq!((at, at & 15, (at - CMX) / SLICE, (at + b.len() as u32 - 1 - CMX) / SLICE), (c.base(n), 0, n as u32, n as u32));
+            assert!(free.iter().all(|f| at + b.len() as u32 <= f.0 || f.1 <= at));
         }
     }
 

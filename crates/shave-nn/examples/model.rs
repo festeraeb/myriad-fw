@@ -1,6 +1,6 @@
 //! Compile a test network and run pictures in the model of the chip: see [`HELP`].
 use shave_nn::folder::{top, Folder, Score};
-use shave_nn::{compile::*, kernels, run};
+use shave_nn::{compile::*, run};
 
 const HELP: &str = "model FOLDER [N] [options]: compile a network and run its first N pictures in a model of the chip (0: only compile)
   more=70180000,701f4000   also use the memory above the slices; the firmware variant for large networks has it free
@@ -39,7 +39,7 @@ fn main() -> Result<(), String> {
         f.keep(&ranges)?;
     }
     let t = std::time::Instant::now();
-    let image = compile(&f.net, &ranges, &kernels::programs()?, &o)?;
+    let image = compile(&f.net, &ranges, &o)?;
     println!("compiled in {:.1} s", t.elapsed().as_secs_f64());
     println!("image: {} bytes in {} parts", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.parts.len());
     println!("{}\ninput {:x?}\noutput {:x?}", image.note("memory").unwrap_or(""), image.input, image.output);
