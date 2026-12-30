@@ -132,7 +132,7 @@ and squeezenet11 have no such layer (at most 0.23, 0.41 and 0.36 of what roundin
 
 ## Times
 
-Measured with 8ae9b5e. Seconds to compile on t440, three runs each, in brackets the processor time of the first. The load fell from 186 to 172 (5 minutes) after a standstill, 6 to 7 at the moment.
+Measured with 8ae9b5e. Seconds to compile on our server, three runs each, in brackets the processor time of the first. The load fell from 186 to 172 (5 minutes) after a standstill, 6 to 7 at the moment.
 
 | | Rust | Blood |
 |---|---|---|
