@@ -6,6 +6,7 @@
 
 use crate::f16;
 use crate::isa::{decode, isa, Kind, Op, Packet, Unit};
+use std::collections::HashMap;
 
 pub const CMX: u32 = 0x7000_0000;
 pub const CMX_BYTES: usize = 2 << 20;
@@ -260,6 +261,11 @@ impl Core {
             flags: [0; 2],
         }
     }
+
+    /// Time of the machine at which it runs its next packet, seen from the time `now`.
+    fn next(&self, now: u64) -> u64 {
+        if self.stopped.is_some() { u64::MAX } else { now.max(self.resume) + self.free_at - self.clock }
+    }
 }
 
 /// How the memory makes cores wait that want the same part of it. Without this the model knows no waiting.
@@ -285,6 +291,8 @@ pub struct Machine {
     /// Number of the decoded packet that begins at a byte; 0: not decoded yet.
     code: Vec<u32>,
     decoded: Vec<Decoded>,
+    /// The numbers by the bytes of the packets: the copies of a program share them.
+    known: HashMap<Vec<u8>, u32>,
     effects: Effects,
 }
 
@@ -298,16 +306,18 @@ struct Decoded {
     /// Order of the lanes of the first vector operand.
     lanes: Option<[usize; 8]>,
     /// Condition number and flag of the packet.
-    when: Option<(i64, usize)>,
+    when: Option<(i32, usize)>,
     vector_ops: u64,
 }
 
+/// An instruction, small: the packets of a loop should fit into the cache of the processor that runs this.
 #[derive(Clone, Copy)]
 struct Act {
     what: Do,
-    op: Op,
-    latency: u64,
-    args: [i64; 3],
+    /// Its number in the table.
+    form: u16,
+    latency: u32,
+    args: [i32; 3],
 }
 
 /// A packet acts on this until it is complete, so all its instructions see the registers as they were before it.
@@ -317,6 +327,17 @@ struct Effects {
     i: Vec<(usize, u32, u64)>,
     stores: Vec<(u32, [u8; 8], usize)>,
     jump: Option<u32>,
+}
+
+/// The rest of the machine, as a packet of one core sees it.
+struct Around<'a> {
+    mem: &'a mut [u8],
+    now: u64,
+    traffic: &'a mut [u64; 16],
+    wait: Option<Wait>,
+    ports: &'a mut [f64],
+    code: &'a [u32],
+    decoded: &'a [Decoded],
 }
 
 impl Machine {
@@ -330,6 +351,7 @@ impl Machine {
             ports: vec![],
             code: vec![0; CMX_BYTES],
             decoded: vec![Decoded::default()],
+            known: HashMap::new(),
             effects: Effects::default(),
         }
     }
@@ -340,6 +362,7 @@ impl Machine {
         (self.now, self.traffic) = (0, [0; 16]);
         self.ports.fill(0.0);
         self.decoded.truncate(1);
+        self.known.clear();
         self.code.fill(0);
     }
 
@@ -366,26 +389,33 @@ impl Machine {
         if let Some(w) = self.wait {
             self.ports.resize(CMX_BYTES / w.part, 0.0);
         }
-        while self.cores.iter().any(|c| c.stopped.is_none()) {
-            if self.now >= end {
+        // from packet to packet, not from cycle to cycle
+        let mut next: Vec<u64> = self.cores.iter().map(|c| c.next(began)).collect();
+        while let Some(&now) = next.iter().min().filter(|t| **t < u64::MAX) {
+            if now >= end {
+                for (c, t) in self.cores.iter_mut().zip(&next).filter(|c| c.0.stopped.is_none()) {
+                    c.clock = c.free_at + end.max(c.resume) - t;
+                }
+                self.now = end;
                 let at: Vec<String> = self.cores.iter().enumerate().filter(|c| c.1.stopped.is_none()).map(|(n, c)| format!("{n} at {:#x}", c.pc)).collect();
                 return Err(format!("still running after {max} cycles: {}", at.join(", ")));
             }
-            for n in 0..self.cores.len() {
-                let c = &mut self.cores[n];
-                if c.stopped.is_some() || c.resume > self.now {
+            self.now = now;
+            for n in 0..next.len() {
+                if next[n] != now {
                     continue;
                 }
-                c.clock += 1;
-                if c.free_at < c.clock {
-                    let pc = self.cores[n].pc;
-                    self.step(n).map_err(|e| format!("SHAVE {n}, cycle {}, {pc:#010x}: {e}", self.now - began))?;
-                    if self.cores[n].stopped.is_some() {
-                        self.cores[n].cycles = self.now - began;
-                    }
+                let c = &mut self.cores[n];
+                c.clock = c.free_at + 1;
+                let pc = c.pc;
+                self.step(n).map_err(|e| format!("SHAVE {n}, cycle {}, {pc:#010x}: {e}", now - began))?;
+                let c = &mut self.cores[n];
+                if c.stopped.is_some() {
+                    c.cycles = now - began;
                 }
+                next[n] = c.next(now + 1);
             }
-            self.now += 1;
+            self.now = now + 1;
         }
         Ok(())
     }
@@ -406,9 +436,17 @@ impl Machine {
             return Err("code outside its own slice".into());
         }
         if self.code[slot] == 0 {
-            let p = prepare(&self.mem[slot..CMX_BYTES.min(slot + 16)])?;
-            self.decoded.push(p);
-            self.code[slot] = self.decoded.len() as u32 - 1;
+            let bytes = &self.mem[slot..CMX_BYTES.min(slot + 16)];
+            let (packet, size) = decode(bytes)?;
+            self.code[slot] = match self.known.get(&bytes[..size]) {
+                Some(&k) => k,
+                None => {
+                    self.decoded.push(prepare(packet, size)?);
+                    let k = self.decoded.len() as u32 - 1;
+                    self.known.insert(bytes[..size].to_vec(), k);
+                    k
+                }
+            };
         }
         let k = self.code[slot] as usize;
         let c = &mut self.cores[n];
@@ -418,200 +456,194 @@ impl Machine {
             return Ok(());
         }
         c.free_at = now + 1;
-        let packet = std::mem::take(&mut self.decoded[k]);
-        let mut e = std::mem::take(&mut self.effects);
-        let r = self.packet(n, &packet, &mut e);
-        (e.v.clear(), e.i.clear(), e.stores.clear());
-        e.jump = None;
-        self.effects = e;
-        self.decoded[k] = packet;
-        r
-    }
-
-    fn packet(&mut self, n: usize, packet: &Decoded, e: &mut Effects) -> Result<(), String> {
-        let now = self.cores[n].clock - 1;
-        let c = &mut self.cores[n];
-        let lanes = &packet.lanes;
-        let taken = match packet.when {
-            None => true,
-            Some((number, flag)) => {
-                let f = c.flags[flag];
-                match number { 0 => f == 0, 1 => f != 0, 2 => f < 0, 3 => f <= 0, 4 => f > 0, 5 => f >= 0, _ => return Err("condition number".into()) }
-            }
-        };
-        for a in &packet.acts {
-            let o = &a.op;
-            let late = |what: String, ready: u64| format!("{} uses {what} {} cycles too early", o.form().name, ready - now);
-            let int_at = |c: &Core, k: usize| {
-                let r = a.args[k] as usize;
-                if c.i_ready[r] > now { Err(late(format!("i{r}"), c.i_ready[r])) } else { Ok(c.i[r]) }
-            };
-            let vec_at = |c: &Core, k: usize, from: usize, to: usize| {
-                let r = a.args[k] as usize;
-                let ready = c.v_ready[r][from..to].iter().copied().max().unwrap_or(0);
-                if ready > now { Err(late(format!("v{r}"), ready)) } else { Ok(c.v[r]) }
-            };
-            let whole = |c: &Core, k: usize| vec_at(c, k, 0, 2);
-            // the first operand of the vector unit may arrive with its lanes in another order
-            let first = |c: &Core, k: usize| {
-                whole(c, k).map(|v| match lanes {
-                    None => v,
-                    Some(z) => {
-                        let h = halves(&v);
-                        vector(std::array::from_fn(|l| h[z[l]]))
-                    }
-                })
-            };
-            let done = now + a.latency;
-            let mut set = |k: usize, v: Vector| e.v.push((a.args[k] as usize, 0, 2, v, done));
-            match a.what {
-                Do::Vau(op, ty) => set(0, vau(op, ty, &first(c, 1)?, &whole(c, 2)?)),
-                Do::VecXor => {
-                    let (a, b) = (first(c, 1)?, whole(c, 2)?);
-                    set(0, std::array::from_fn(|k| a[k] ^ b[k]));
-                }
-                Do::Sum { .. } | Do::SumOut => {
-                    let at = usize::from(a.what == Do::SumOut);
-                    let (x, y) = (halves(&first(c, at)?), halves(&whole(c, at + 1)?));
-                    // a term is added to the sum of three cycles before
-                    let k = (now % 3) as usize;
-                    let fresh = a.what == Do::Sum { fresh: true };
-                    if fresh && c.last_total.is_some_and(|t| now - t <= SUM_GAP) {
-                        return Err(format!("a sum starts {} cycles after the last total", now - c.last_total.unwrap_or(0)));
-                    }
-                    if !fresh && c.last_term != Some(now.wrapping_sub(1)) {
-                        return Err("a pause inside a running sum".into());
-                    }
-                    c.sums[k] = f16::term((!fresh).then_some(&c.sums[k]), &x, &y);
-                    c.last_term = Some(now);
-                    if a.what == Do::SumOut {
-                        let s = &c.sums;
-                        set(0, vector(std::array::from_fn(|l| f16::add(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l]))));
-                        (c.last_term, c.last_total) = (None, Some(now));
-                    }
-                }
-                Do::Max | Do::Min => set(0, pick(&whole(c, 1)?, &whole(c, 2)?, a.what == Do::Max)),
-                Do::Clamp0 => set(0, pick(&pick(&whole(c, 1)?, &[0; 16], true), &whole(c, 2)?, false)),
-                Do::ClampAb => set(0, pick(&pick(&whole(c, 0)?, &whole(c, 1)?, true), &whole(c, 2)?, false)),
-                Do::Copy => set(0, whole(c, 1)?),
-                Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),
-                Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).round_ties_even() as i16 as u16))),
-                Do::HalfToByte => {
-                    let h = halves(&whole(c, 1)?);
-                    let mut v = [0; 16];
-                    (0..8).for_each(|k| v[k] = (f16::to_f64(h[k]) * 255.0).round_ties_even() as u8);
-                    set(0, v);
-                }
-                Do::Splat16 => set(0, vector([int_at(c, 1)? as u16; 8])),
-                Do::Splat32 => set(0, from_words([int_at(c, 1)?; 4])),
-                Do::IntMax | Do::IntMin | Do::Int(_) => {
-                    let op = match a.what { Do::IntMin => 3, Do::IntMax => 4, Do::Int(op) => op, _ => 0 };
-                    let r = int(op, int_at(c, 1)?, int_at(c, 2)?);
-                    e.i.push((a.args[0] as usize, r, done));
-                    if o.unit == Unit::Iau {
-                        c.flags[1] = (r as i32).signum();
-                    }
-                }
-                Do::IntImm(op) => {
-                    let two = o.form().fields.len() == 2;
-                    let r = int(op, int_at(c, if two { 0 } else { 1 })?, a.args[if two { 1 } else { 2 }] as u32);
-                    e.i.push((a.args[0] as usize, r, done));
-                    c.flags[1] = (r as i32).signum();
-                }
-                Do::IntCopy => e.i.push((a.args[0] as usize, int_at(c, 1)?, done)),
-                Do::TestZero => c.flags[0] = (int_at(c, 0)? as i32).signum(),
-                Do::Compare => c.flags[0] = (int_at(c, 0)? as i32).cmp(&(int_at(c, 1)? as i32)) as i32,
-                Do::LoadLow => e.i.push((a.args[0] as usize, a.args[1] as u32, done)),
-                Do::LoadHigh => e.i.push((a.args[0] as usize, int_at(c, 0)? & 0xFFFF | (a.args[1] as u32) << 16, done)),
-                Do::Load(m, how) | Do::Store(m, how) => {
-                    let base = int_at(c, 1)?;
-                    let at = base.wrapping_add(match how { 2 => a.args[2] as u32, 3 => int_at(c, 2)?, _ => 0 });
-                    let size = if m == Mem::Word { 4 } else { 8 };
-                    let p = at.checked_sub(CMX).map(|a| a as usize).filter(|a| a + size <= CMX_BYTES).ok_or_else(|| format!("{}: address {at:#010x}", o.form().name))?;
-                    if p % size != 0 {
-                        return Err(format!("{}: address {at:#010x} is not a multiple of {size}", o.form().name));
-                    }
-                    self.traffic[p >> 17] += size as u64;
-                    if let Some(w) = self.wait {
-                        let (port, asked) = (&mut self.ports[p / w.part], self.now as f64);
-                        let served = port.max(asked);
-                        *port = served + w.access;
-                        // it stands still after this packet, for whole cycles
-                        c.resume = c.resume.max(self.now + 1 + (served - asked - w.patience).max(0.0) as u64);
-                    }
-                    if how == 1 {
-                        e.i.push((a.args[1] as usize, base.wrapping_add(size as u32), now + 1));
-                    }
-                    let r = a.args[0] as usize;
-                    if let Do::Store(..) = a.what {
-                        let mut raw = [0; 8];
-                        match m {
-                            Mem::Low => raw.copy_from_slice(&vec_at(c, 0, 0, 1)?[..8]),
-                            Mem::High => raw.copy_from_slice(&vec_at(c, 0, 1, 2)?[8..]),
-                            _ => raw[..4].copy_from_slice(&int_at(c, 0)?.to_le_bytes()),
-                        }
-                        e.stores.push((p as u32, raw, size));
-                        continue;
-                    }
-                    let raw = &self.mem[p..p + size];
-                    let mut v = [0u8; 16];
-                    let wide = |f: &dyn Fn(u8) -> u16| vector(std::array::from_fn(|k| f(raw[k])));
-                    match m {
-                        Mem::Word => e.i.push((r, u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]), done)),
-                        Mem::Low => {
-                            v[..8].copy_from_slice(raw);
-                            e.v.push((r, 0, 1, v, done));
-                        }
-                        Mem::High => {
-                            v[8..].copy_from_slice(raw);
-                            e.v.push((r, 1, 2, v, done));
-                        }
-                        Mem::Signed8 => e.v.push((r, 0, 2, wide(&|b| b as i8 as i16 as u16), done)),
-                        Mem::Unsigned8 => e.v.push((r, 0, 2, wide(&|b| f16::from_f32(b as f32)), done)),
-                        Mem::Fraction8 => e.v.push((r, 0, 2, wide(&|b| f16::from_f64(b as f64 / 255.0)), done)),
-                    }
-                }
-                Do::Bra if taken => e.jump = Some((c.pc - packet.bytes).wrapping_add(a.args[0] as u32)),
-                Do::Jmp if taken => e.jump = Some(int_at(c, 0)?),
-                Do::Bra | Do::Jmp | Do::Swizzle | Do::If { .. } => {}
-                Do::Stop => c.stopped = Some(a.args[0] as u32),
-            }
-        }
-        c.vector_ops += packet.vector_ops;
-        for &(r, v, done) in &e.i {
-            if c.i_ready[r] > done {
-                return Err(format!("i{r} is written by two instructions, the later one is finished first"));
-            }
-            (c.i[r], c.i_ready[r]) = (v, done);
-        }
-        for &(r, from, to, v, done) in &e.v {
-            if c.v_ready[r][from..to].iter().any(|t| *t > done) {
-                return Err(format!("v{r} is written by two instructions, the later one is finished first"));
-            }
-            c.v[r][8 * from..8 * to].copy_from_slice(&v[8 * from..8 * to]);
-            c.v_ready[r][from..to].fill(done);
-        }
-        for &(a, raw, size) in &e.stores {
-            let a = a as usize;
-            self.mem[a..a + size].copy_from_slice(&raw[..size]);
-            let from = a.saturating_sub(16);
-            if self.code[from..a + size].iter().enumerate().any(|(k, c)| *c != 0 && from + k + self.decoded[*c as usize].bytes as usize > a) {
-                return Err(format!("a store into code at {:#x}", CMX as usize + a));
-            }
-        }
-        if let Some(to) = e.jump {
-            if c.jump.is_some() {
-                return Err("a branch inside the delay of another one".into());
-            }
-            c.jump = Some((to, now + 1 + DELAY));
-        }
-        Ok(())
+        let Machine { mem, now, traffic, wait, ports, code, decoded, effects, .. } = self;
+        run_packet(c, &decoded[k], effects, &mut Around { mem, now: *now, traffic, wait: *wait, ports, code, decoded })
     }
 }
 
+/// One packet of core `c`; `e` is room to work in.
+fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around) -> Result<(), String> {
+    (e.v.clear(), e.i.clear(), e.stores.clear());
+    e.jump = None;
+    let now = c.clock - 1;
+    let lanes = &packet.lanes;
+    let taken = match packet.when {
+        None => true,
+        Some((number, flag)) => {
+            let f = c.flags[flag];
+            match number { 0 => f == 0, 1 => f != 0, 2 => f < 0, 3 => f <= 0, 4 => f > 0, 5 => f >= 0, _ => return Err("condition number".into()) }
+        }
+    };
+    for a in &packet.acts {
+        let name = || &isa().forms[a.form as usize].name;
+        let late = |what: String, ready: u64| format!("{} uses {what} {} cycles too early", name(), ready - now);
+        let int_at = |c: &Core, k: usize| {
+            let r = a.args[k] as usize;
+            if c.i_ready[r] > now { Err(late(format!("i{r}"), c.i_ready[r])) } else { Ok(c.i[r]) }
+        };
+        let vec_at = |c: &Core, k: usize, from: usize, to: usize| {
+            let r = a.args[k] as usize;
+            let ready = c.v_ready[r][from..to].iter().copied().max().unwrap_or(0);
+            if ready > now { Err(late(format!("v{r}"), ready)) } else { Ok(c.v[r]) }
+        };
+        let whole = |c: &Core, k: usize| vec_at(c, k, 0, 2);
+        // the first operand of the vector unit may arrive with its lanes in another order
+        let first = |c: &Core, k: usize| {
+            whole(c, k).map(|v| match lanes {
+                None => v,
+                Some(z) => {
+                    let h = halves(&v);
+                    vector(std::array::from_fn(|l| h[z[l]]))
+                }
+            })
+        };
+        let done = now + a.latency as u64;
+        let mut set = |k: usize, v: Vector| e.v.push((a.args[k] as usize, 0, 2, v, done));
+        match a.what {
+            Do::Vau(op, ty) => set(0, vau(op, ty, &first(c, 1)?, &whole(c, 2)?)),
+            Do::VecXor => {
+                let (a, b) = (first(c, 1)?, whole(c, 2)?);
+                set(0, std::array::from_fn(|k| a[k] ^ b[k]));
+            }
+            Do::Sum { .. } | Do::SumOut => {
+                let at = usize::from(a.what == Do::SumOut);
+                let (x, y) = (halves(&first(c, at)?), halves(&whole(c, at + 1)?));
+                // a term is added to the sum of three cycles before
+                let k = (now % 3) as usize;
+                let fresh = a.what == Do::Sum { fresh: true };
+                if fresh && c.last_total.is_some_and(|t| now - t <= SUM_GAP) {
+                    return Err(format!("a sum starts {} cycles after the last total", now - c.last_total.unwrap_or(0)));
+                }
+                if !fresh && c.last_term != Some(now.wrapping_sub(1)) {
+                    return Err("a pause inside a running sum".into());
+                }
+                c.sums[k] = f16::term((!fresh).then_some(&c.sums[k]), &x, &y);
+                c.last_term = Some(now);
+                if a.what == Do::SumOut {
+                    let s = &c.sums;
+                    set(0, vector(std::array::from_fn(|l| f16::add(f16::add(s[(k + 1) % 3][l], s[(k + 2) % 3][l]), s[k][l]))));
+                    (c.last_term, c.last_total) = (None, Some(now));
+                }
+            }
+            Do::Max | Do::Min => set(0, pick(&whole(c, 1)?, &whole(c, 2)?, a.what == Do::Max)),
+            Do::Clamp0 => set(0, pick(&pick(&whole(c, 1)?, &[0; 16], true), &whole(c, 2)?, false)),
+            Do::ClampAb => set(0, pick(&pick(&whole(c, 0)?, &whole(c, 1)?, true), &whole(c, 2)?, false)),
+            Do::Copy => set(0, whole(c, 1)?),
+            Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),
+            Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).round_ties_even() as i16 as u16))),
+            Do::HalfToByte => {
+                let h = halves(&whole(c, 1)?);
+                let mut v = [0; 16];
+                (0..8).for_each(|k| v[k] = (f16::to_f64(h[k]) * 255.0).round_ties_even() as u8);
+                set(0, v);
+            }
+            Do::Splat16 => set(0, vector([int_at(c, 1)? as u16; 8])),
+            Do::Splat32 => set(0, from_words([int_at(c, 1)?; 4])),
+            Do::IntMax | Do::IntMin | Do::Int(_) => {
+                let op = match a.what { Do::IntMin => 3, Do::IntMax => 4, Do::Int(op) => op, _ => 0 };
+                let r = int(op, int_at(c, 1)?, int_at(c, 2)?);
+                e.i.push((a.args[0] as usize, r, done));
+                if let Do::Int(_) = a.what {
+                    c.flags[1] = (r as i32).signum();
+                }
+            }
+            Do::IntImm(op) => {
+                let r = int(op, int_at(c, 1)?, a.args[2] as u32);
+                e.i.push((a.args[0] as usize, r, done));
+                c.flags[1] = (r as i32).signum();
+            }
+            Do::IntCopy => e.i.push((a.args[0] as usize, int_at(c, 1)?, done)),
+            Do::TestZero => c.flags[0] = (int_at(c, 0)? as i32).signum(),
+            Do::Compare => c.flags[0] = (int_at(c, 0)? as i32).cmp(&(int_at(c, 1)? as i32)) as i32,
+            Do::LoadLow => e.i.push((a.args[0] as usize, a.args[1] as u32, done)),
+            Do::LoadHigh => e.i.push((a.args[0] as usize, int_at(c, 0)? & 0xFFFF | (a.args[1] as u32) << 16, done)),
+            Do::Load(m, how) | Do::Store(m, how) => {
+                let base = int_at(c, 1)?;
+                let at = base.wrapping_add(match how { 2 => a.args[2] as u32, 3 => int_at(c, 2)?, _ => 0 });
+                let size = if m == Mem::Word { 4 } else { 8 };
+                let p = at.checked_sub(CMX).map(|a| a as usize).filter(|a| a + size <= CMX_BYTES).ok_or_else(|| format!("{}: address {at:#010x}", name()))?;
+                if p % size != 0 {
+                    return Err(format!("{}: address {at:#010x} is not a multiple of {size}", name()));
+                }
+                all.traffic[p >> 17] += size as u64;
+                if let Some(w) = all.wait {
+                    let (port, asked) = (&mut all.ports[p / w.part], all.now as f64);
+                    let served = port.max(asked);
+                    *port = served + w.access;
+                    // it stands still after this packet, for whole cycles
+                    c.resume = c.resume.max(all.now + 1 + (served - asked - w.patience).max(0.0) as u64);
+                }
+                if how == 1 {
+                    e.i.push((a.args[1] as usize, base.wrapping_add(size as u32), now + 1));
+                }
+                let r = a.args[0] as usize;
+                if let Do::Store(..) = a.what {
+                    let mut raw = [0; 8];
+                    match m {
+                        Mem::Low => raw.copy_from_slice(&vec_at(c, 0, 0, 1)?[..8]),
+                        Mem::High => raw.copy_from_slice(&vec_at(c, 0, 1, 2)?[8..]),
+                        _ => raw[..4].copy_from_slice(&int_at(c, 0)?.to_le_bytes()),
+                    }
+                    e.stores.push((p as u32, raw, size));
+                    continue;
+                }
+                let raw = &all.mem[p..p + size];
+                let mut v = [0u8; 16];
+                let wide = |f: &dyn Fn(u8) -> u16| vector(std::array::from_fn(|k| f(raw[k])));
+                match m {
+                    Mem::Word => e.i.push((r, u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]), done)),
+                    Mem::Low => {
+                        v[..8].copy_from_slice(raw);
+                        e.v.push((r, 0, 1, v, done));
+                    }
+                    Mem::High => {
+                        v[8..].copy_from_slice(raw);
+                        e.v.push((r, 1, 2, v, done));
+                    }
+                    Mem::Signed8 => e.v.push((r, 0, 2, wide(&|b| b as i8 as i16 as u16), done)),
+                    Mem::Unsigned8 => e.v.push((r, 0, 2, wide(&|b| f16::from_f32(b as f32)), done)),
+                    Mem::Fraction8 => e.v.push((r, 0, 2, wide(&|b| f16::from_f64(b as f64 / 255.0)), done)),
+                }
+            }
+            Do::Bra if taken => e.jump = Some((c.pc - packet.bytes).wrapping_add(a.args[0] as u32)),
+            Do::Jmp if taken => e.jump = Some(int_at(c, 0)?),
+            Do::Bra | Do::Jmp | Do::Swizzle | Do::If { .. } => {}
+            Do::Stop => c.stopped = Some(a.args[0] as u32),
+        }
+    }
+    c.vector_ops += packet.vector_ops;
+    for &(r, v, done) in &e.i {
+        if c.i_ready[r] > done {
+            return Err(format!("i{r} is written by two instructions, the later one is finished first"));
+        }
+        (c.i[r], c.i_ready[r]) = (v, done);
+    }
+    for &(r, from, to, v, done) in &e.v {
+        if c.v_ready[r][from..to].iter().any(|t| *t > done) {
+            return Err(format!("v{r} is written by two instructions, the later one is finished first"));
+        }
+        c.v[r][8 * from..8 * to].copy_from_slice(&v[8 * from..8 * to]);
+        c.v_ready[r][from..to].fill(done);
+    }
+    for &(a, raw, size) in &e.stores {
+        let a = a as usize;
+        all.mem[a..a + size].copy_from_slice(&raw[..size]);
+        let from = a.saturating_sub(16);
+        if all.code[from..a + size].iter().enumerate().any(|(k, c)| *c != 0 && from + k + all.decoded[*c as usize].bytes as usize > a) {
+            return Err(format!("a store into code at {:#x}", CMX as usize + a));
+        }
+    }
+    if let Some(to) = e.jump {
+        if c.jump.is_some() {
+            return Err("a branch inside the delay of another one".into());
+        }
+        c.jump = Some((to, now + 1 + DELAY));
+    }
+    Ok(())
+}
+
 /// Decode a packet and check what does not depend on the moment it runs.
-fn prepare(code: &[u8]) -> Result<Decoded, String> {
-    let (packet, bytes) = decode(code)?;
+fn prepare(packet: Packet, bytes: usize) -> Result<Decoded, String> {
     let mut d = Decoded { bytes: bytes as u32, ..Default::default() };
     let ops = match packet {
         Packet::Nop(c) => {
@@ -624,7 +656,13 @@ fn prepare(code: &[u8]) -> Result<Decoded, String> {
         let f = o.form();
         let what = meaning(&f.name).ok_or(format!("the model does not know {}", f.name))?;
         let mut args = [0; 3];
-        (0..f.fields.len().min(3)).for_each(|k| args[k] = o.arg(k));
+        for k in 0..f.fields.len().min(3) {
+            args[k] = i32::try_from(o.arg(k)).map_err(|_| format!("{}: a number of more than 32 bits", f.name))?;
+        }
+        if let (Do::IntImm(_), 2) = (what, f.fields.len()) {
+            // register and number: the register is read and written
+            args = [args[0], args[0], args[1]];
+        }
         match what {
             Do::Swizzle if d.lanes.is_some() || !ops.iter().any(|o| o.unit == Unit::Vau) => return Err("lane order without a vector instruction".into()),
             Do::Swizzle => d.lanes = Some(std::array::from_fn(|l| (args[0] >> (3 * l) & 7) as usize)),
@@ -637,7 +675,7 @@ fn prepare(code: &[u8]) -> Result<Decoded, String> {
             _ => {}
         }
         d.vector_ops += u64::from(o.unit == Unit::Vau);
-        d.acts.push(Act { what, op: *o, latency: f.latency, args });
+        d.acts.push(Act { what, form: o.form as u16, latency: f.latency as u32, args });
     }
     Ok(d)
 }
