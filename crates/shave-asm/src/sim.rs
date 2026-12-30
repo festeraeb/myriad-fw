@@ -530,7 +530,7 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
             Do::ClampAb => set(0, pick(&pick(&whole(c, 0)?, &whole(c, 1)?, true), &whole(c, 2)?, false)),
             Do::Copy => set(0, whole(c, 1)?),
             Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),
-            Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).round_ties_even() as i16 as u16))),
+            Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).trunc() as i16 as u16))),
             Do::HalfToByte => {
                 let h = halves(&whole(c, 1)?);
                 let mut v = [0; 16];

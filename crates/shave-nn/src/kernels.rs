@@ -33,7 +33,7 @@ fn address(register: &str, label: &str) -> String {
 }
 
 fn leave() -> String {
-    address("i0", "next") + "bru.jmp i0\n"
+    address("i0", "next") + "nop 2\nbru.jmp i0\n"
 }
 
 /// Start of a kernel: own part of the record; a SHAVE without work leaves at once.
@@ -42,7 +42,7 @@ fn enter(name: &str) -> String {
         format!("iau.shri.u32 {upper} {lower} 16\niau.shli {lower} {lower} 16\niau.shri.u32 {lower} {lower} 16\n")
     };
     format!(
-        "{name}:\niau.add i0 {RECORD} {MINE}\nlsu.ldo.32 i18 i0 {}\nlsu.ldo.32 i19 i0 {OWN}\n{}{}\
+        "{name}:\niau.add i0 {RECORD} {MINE}\nnop 1\nlsu.ldo.32 i18 i0 {}\nlsu.ldo.32 i19 i0 {OWN}\n{}{}\
          cmu.cmz.i32 i18\npeu.pc1c eq | bru.bra {name}_done\n{name}_piece:\n",
         OWN + 4,
         halves("i31", "i19"),
@@ -67,17 +67,17 @@ fn words(list: &[(&str, u32)]) -> String {
 /// The driver: `start` with the first record in i18, then record after record; `stop` halts and `next` goes on. It is the
 /// first program of a copy, `stop` its first byte: nothing runs into it, only jumps lead there.
 fn driver() -> String {
-    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nbru.jmp i0\n", address("i2", "stop"));
+    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nnop 2\nbru.jmp i0\n", address("i2", "stop"));
     let mut t = String::from("; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n");
     t += &(pack("stop:\nbru.swih 31\n") + ".align 16\n");
     t += "; walks through the records: word 0 is the distance from `stop` to the program of a record, word 1 its size in bytes\n";
-    t += &(pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}")) + ".align 16\n");
+    t += &(pack(&format!("start:\niau.addi {RECORD} i18 0\nnop 1\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\nnop 1\n{go}")) + ".align 16\n");
     t += "; record that halts; the LEON starts the SHAVE again at `next`\n";
     t += &pack(&format!("halt:\nbru.jmp {STOP}\n"));
     t += "; record that waits until all SHAVEs have come here: words 2 and 3 are the address of 12 counters and the number of this wait\n";
     let load: String = (0..12).map(|k| format!("lsu.ldo.32 i{} i2 {}\n", 4 + k, 4 * k)).collect();
     let least: String = (1..12).map(|k| format!("iau.mini i4 i4 i{}\n", 4 + k)).collect();
-    let own = format!("iau.shri.u32 i0 {MINE} 1\niau.add i0 i0 i2\nlsu.st.32 i3 i0\n");
+    let own = format!("iau.shri.u32 i0 {MINE} 1\niau.add i0 i0 i2\nnop 1\nlsu.sto.32 i3 i0 0\n");
     t += &pack(&format!("wait:\n{}{own}wait_more:\n{load}{least}cmu.cmii.i32 i4 i3\npeu.pc1c lt | bru.bra wait_more\n{}", words(&[("i2", 2), ("i3", 3)]), leave()));
     t
 }
@@ -202,7 +202,7 @@ fn conv(name: &str, bytes: bool, small: bool) -> String {
         t += &words(&[("i26", 12)]);
     }
     t += "iau.sub i23 i2 i1\niau.mini i23 i23 i18\niau.sub i18 i18 i23\n\
-          iau.shli i9 i31 2\niau.add i8 i8 i9\nlsu.ld.32 i25 i8\n\
+          iau.shli i9 i31 2\niau.add i8 i8 i9\nlsu.ldo.32 i25 i8 0\n\
           iau.mul i6 i6 i19\niau.mul i7 i7 i19\niau.mul i11 i11 i31\niau.mul i12 i12 i31\n\
           iau.shli i0 i1 4\niau.add i15 i15 i0\niau.add i29 i29 i0\niau.add i20 i4 i6\niau.add i21 i5 i7\niau.add i21 i21 i12\n\
           iau.add i10 i10 i11\niau.addi i27 i14 8\niau.subi i28 i28 1\n";
@@ -214,7 +214,7 @@ fn conv(name: &str, bytes: bool, small: bool) -> String {
     }
     t += &sum.map(|v| format!("cmu.cpvv v{v} v28\n")).concat();
     t += &address("i24", &format!("{name}_n"));
-    t += &format!("cmu.cmz.i32 i28\npeu.pc1c neq | bru.bra {name}_more\n{}{name}_more:\n", address("i24", &format!("{name}_l")));
+    t += &format!("nop 1\ncmu.cmz.i32 i28\npeu.pc1c neq | bru.bra {name}_more\n{}{name}_more:\n", address("i24", &format!("{name}_l")));
     let body = |copy: u8| join_waits(&g.lines(copy, |_| true));
     format!(
         "; convolution, {} input, {} weights: 92 cycles for 4 pixels x 8 outputs x 16 inputs\n{}{}{name}_n:\n{}{name}_l:\n{}{}",
@@ -235,7 +235,7 @@ fn conv(name: &str, bytes: bool, small: bool) -> String {
 fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &str, middle: impl Fn(&mut Grid) -> (String, i64, i64)) -> String {
     const LOOP: u8 = 2;
     const ALL: u8 = 3;
-    let load = latency("lsu0.ld.32");
+    let (load, word) = (latency("lsu0.ldx.64.l"), latency("lsu0.ldi.32"));
     let mut g = Grid::new(period, 0);
     // the branch stands alone, its six more cycles end the pass
     let branch = period - 7;
@@ -246,8 +246,8 @@ fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &s
     let (result, ready, end) = middle(&mut g);
     g.put("iau.subi i23 i23 1", 0, branch - 2, LOOP);
     // the stores have the narrowest choice of cycles
-    let place = g.put("lsu.ldi.32 i24 i29", ready - load - 5, end - 2 - load, ALL);
-    let place = g.put("iau.add i25 i21 i24", place + load, (end - 1).min(place + period), ALL) + 1;
+    let place = g.put("lsu.ldi.32 i24 i29", ready - word - 5, end - 2 - word, ALL);
+    let place = g.put("iau.add i25 i21 i24", place + word, (end - 1).min(place + period), ALL) + 1;
     let end = end.min(place - 1 + period);
     if bytes {
         g.put(&format!("lsu.st.64.l {result} i25"), ready.max(place), end, ALL);
@@ -260,7 +260,7 @@ fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &s
     let row0 = g.put("iau.add i8 i20 i14", first - 1, first + 3, ALL);
     let row1 = g.put("iau.add i9 i8 i12", row0 + 1, row0 + 4, ALL);
     let row2 = g.put("iau.add i10 i8 i13", row0 + 1, row0 + 5, ALL);
-    g.put("lsu.ldi.32 i14 i15", row0 - period + 1, row0 - load, ALL);
+    g.put("lsu.ldi.32 i14 i15", row0 - period + 1, row0 - word, ALL);
     for (k, u) in uses.iter().enumerate() {
         let (row, made) = [(8, row0), (9, row1), (10, row2)][k / 3];
         for (h, half) in ["l", "h"].iter().enumerate() {
@@ -345,7 +345,7 @@ fn average() -> String {
     let at = g.put("lsu.ldo.64.l v0 i4 0", 0, 0, 3);
     g.put("lsu.ldo.64.h v0 i4 8", at, at, 3);
     g.put("iau.add i4 i4 i5", at, at, 3);
-    g.put("vau.add.f16 v1 v1 v0", at + latency("lsu0.ld.32"), at + 7, 3);
+    g.put("vau.add.f16 v1 v1 v0", at + latency("lsu0.ldo.64.l"), at + 7, 3);
     // a unit is a block of 8 channels at one output pixel, which is the only one: i31 counts them
     let mut t = String::from("; average over all pixels: 8 cycles for each pixel of 8 channels\n");
     let outer = enter("mean")

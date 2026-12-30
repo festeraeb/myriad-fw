@@ -27,7 +27,7 @@ const AROUND: u32 = 9;
 /// it lies.
 fn program(body: &str) -> String {
     format!(
-        "start:\niau.add i0 i18 i17\nlsu0.ldo.32 i1 i0 0 | lsu1.ldo.32 i2 i0 4\nlsu0.ldil i3 {TURNS}\nnop 6\ncmu.cmz.i32 i1\nnop 1\npeu.pc1c eq | bru.bra out\nnop 6\n\
+        "start:\niau.add i0 i18 i17\nnop 2\nlsu0.ldo.32 i1 i0 0 | lsu1.ldo.32 i2 i0 4\nlsu0.ldil i3 {TURNS}\nnop 6\ncmu.cmz.i32 i1\nnop 1\npeu.pc1c eq | bru.bra out\nnop 6\n\
          loop:\n{body}iau.subi i3 i3 1\ncmu.cmz.i32 i3\npeu.pc1c neq | bru.bra loop\nnop 6\n\
          out:\nnop 8\nbru.jmp i30\nnop 6\n.align 16\nstop:\nbru.swih 31\nnop 6\n.align 16\nnext:\nbru.jmp i30\nnop 6\n"
     )

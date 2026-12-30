@@ -1,6 +1,7 @@
 ; depthwise 3x3: 17 cycles for a pixel of 8 channels
 dw9:
     iau.add i0 i16 i17
+    nop 1
     lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
     nop 6
     iau.shri.u32 i31 i19 16
@@ -135,5 +136,6 @@ dw9_same:
 dw9_done:
     lsu0.ldil i0 lo:next
     lsu0.ldih i0 hi:next
+    nop 2
     bru.jmp i0
     nop 6
