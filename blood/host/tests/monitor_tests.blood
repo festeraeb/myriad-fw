@@ -171,8 +171,20 @@ test "a network runs through all its stops, or says where it stays" {
         assert run_net(n)? == [100, 250, 999]
         assert Told.verdict() == ""
     }
-    provide { Replay([give.clone(), said('C', [LOW.payload, OP_NET, 3], [E_TIMEOUT]), said('D', [LOW.result, 8], [2, 0x805])]) } {
-        assert why(try run_net(n)) == "the network did not stop in time after stop 2; still running: SHAVE 0, 2, 11"
+    // then where every SHAVE is, why it stopped if it did, and its registers
+    let late: Vec<Exchange> = [give.clone(), said('C', [LOW.payload, OP_NET, 3], [E_TIMEOUT]), said('D', [LOW.result, 8], [2, 0x805])]
+    let words = "the network did not stop in time after stop 2; still running: SHAVE 0, 2, 11"
+    for k in 0..SHAVES {
+        late.push(said('P', [shave(k) + PC], [slice(k) + 0x120 + k]))
+        late.push(said('P', [shave(k) + HALT_REASON], [0x1000 + k]))
+        late.push(said('C', [LOW.payload, OP_GET_REGS, k], [OK]))
+        late.push(said('D', [LOW.result, 128], Vec.filled<u32>(32, 0xAB + k)))
+        let value = std.text.fmt_hex_u64(0xAB + k.to_u64(), 1)
+        words.push("\n  SHAVE $k: 0x${std.text.fmt_hex_u64(0x120 + k.to_u64(), 1)} behind its first program, reason 0x${std.text.fmt_hex_u64(0x1000 + k.to_u64(), 1)}, i0 to i31: ${std.text.join([value.clone() for _ in 0..32u32], " ")}")
+    }
+    provide { Replay(late) } {
+        assert why(try run_net(n)) == words
+        assert Told.verdict() == ""
     }
     provide { Replay([give, said('C', [LOW.payload, OP_NET, 3], [E_ARG])]) } { assert why(try run_net(n)) == "running the network: refused argument" }
 }

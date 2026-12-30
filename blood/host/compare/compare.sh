@@ -43,7 +43,7 @@ summary() {
 # README names.
 plain() {
     sed -E -e 's/^(  time .*): [0-9.-]+ ms (.*spread) [0-9.-]+/\1: # ms \2 #/' -e 's/^(  12 SHAVEs are) [0-9.infNa-]+/\1 #/' \
-        -e 's/after [0-9.]+ s: /after # s: /' \
+        -e 's#/dev/bus/usb/[0-9]*/[0-9]*#/dev/bus/usb/N/N#' -e 's/after [0-9.]+ s: /after # s: /' \
         -e 's/first wrong [^[]*\[/first wrong [/' \
         -e 's/"ms":[0-9.]+/"ms":#/' -e 's/^([0-9]+ pictures, )[0-9.]+ ms each/\1# ms each/' -e 's/^([0-9]+ pictures in )[0-9.]+ s$/\1# s/' -e 's/ @ 0x[0-9a-f]+\]/ @ #]/g' \
         -e '/^usage: shave12/,/^exit/{/^usage|^exit/!d; s/^usage.*/usage/}'
@@ -173,9 +173,9 @@ for n in 0 1 5 7 262140 262141 262144; do
     play "stream, an image of $n bytes" -- stream "$work/image$n.bin" 70180000 out.bin
 done
 play "run" -- run $files --power-on
-play "run --power-off" -- run $files --power-on --power-off
-play "run --power-off without --power-on" -- run $files --power-off
-play "run --power-off, a SHAVE hangs" STANDIN_DEFECT=hangs:9 -- run $files --power-on --power-off
+play "run --stay-powered" -- run $files --power-on --stay-powered
+play "run --stay-powered without --power-on" -- run $files --stay-powered
+play "run --stay-powered, a SHAVE hangs" STANDIN_DEFECT=hangs:9 -- run $files --power-on --stay-powered
 play "run, long boot stream" -- run "$work/rust/long40000.mvcmd" "$bin/images/leon.bin" --power-on --until a
 play "run without --power-on" -- run $files
 play "run, stick runs our firmware" STANDIN_START=ours -- run $files --power-on --until a
@@ -213,7 +213,7 @@ for n in 100:3 200:5 400:9 400:10 1000:7 1500:14; do
 done
 input=$here/tests/rust/lab.in
 play "lab" -- lab $files --power-on
-play "lab --power-off" -- lab $files --power-on --power-off
+play "lab --stay-powered" -- lab $files --power-on --stay-powered
 reader=true
 play "lab, nobody reads" -- lab $files --power-on
 reader=cat

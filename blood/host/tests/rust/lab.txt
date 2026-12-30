@@ -8,6 +8,6 @@ r 1180 00a0007010a0007020a0007030a00070
 p 701ea000 efbeadde
 again ok i5=e00d40d0
 store ok
-2 SHAVEs halted
+2 SHAVEs halted and switched off
 chip reset, the stick is back in its boot ROM: /dev/bus/usb/001/009
 exit 0

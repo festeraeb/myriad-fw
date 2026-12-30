@@ -250,6 +250,8 @@ pub fn run_jobs(jobs: [Job], serial: bool) -> RunResult needs { Link } fails { T
     RunResult { code: code, failed: r[1], jobs: stops }
 }
 
+fn bare(v: u32) -> str { std.text.fmt_hex_u64(v.to_u64(), 1) }
+
 /// Runs the list of a network from its start through all its stops: the count at each of them.
 pub fn run_net(n: Network) -> Vec<u32> needs { Link } fails { Trouble } {
     let p: Vec<u32> = [n.list, n.start, n.next, n.stop, n.flags, WAIT_LOOPS, TIMER]
@@ -259,7 +261,13 @@ pub fn run_net(n: Network) -> Vec<u32> needs { Link } fails { Trouble } {
     if code == E_TIMEOUT {
         let r = dump(Link.layout().result, NET_HEAD)?
         let open = std.text.join(["$k" for k in 0..SHAVES if r[1] >> k & 1 != 0], ", ")
-        fail Trouble { text: "the network did not stop in time after stop ${r[0]}; still running: SHAVE $open" }
+        let places = ""
+        for k in 0..SHAVES {
+            let (pc, reason) = (peek(shave(k) + PC)?, peek(shave(k) + HALT_REASON)?)
+            let i = std.text.join([bare(v) for v in registers(k)?], " ")
+            places.push("\n  SHAVE $k: 0x${bare(pc.wrapping_sub(n.code[k.to_u64()]))} behind its first program, reason 0x${bare(reason)}, i0 to i31: $i")
+        }
+        fail Trouble { text: "the network did not stop in time after stop ${r[0]}; still running: SHAVE $open$places" }
     }
     if code != OK { fail Trouble { text: "running the network: ${answer_text(code)}" } }
     dump(Link.layout().result, NET_HEAD + n.stops.to_u32())?.view_of()[NET_HEAD.to_u64()..].to_vec()

@@ -75,6 +75,6 @@ STAGE d  all 12 together
   yes all 12 started together write their own index and the right sum: right rounds of 10 per SHAVE: 10 10 10 10 10 10 10 10 10 10 10 10
 STAGE d  PASS
 
-12 SHAVEs halted
+12 SHAVEs halted and switched off
 chip reset, the stick is back in its boot ROM: /dev/bus/usb/001/009
 exit 0

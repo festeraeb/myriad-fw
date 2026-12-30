@@ -19,10 +19,17 @@ use shave_nn::compile;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-/// Low word of the running counter; 0 as long as we do not know it.
+/// Low word of a counter that runs in the model. On our stick it stands still.
 pub const TIMER: u32 = 0x10F2_00E8;
-/// Wait loops of the LEON per stop, about half a second.
+/// Without a counter the LEON counts the turns of its waiting loop: so many cycles each (measured by `shave12 speed`).
+const TURN: u64 = 38;
+/// Turns of that loop per stop, 38 million cycles.
 const LIMIT: u32 = 1_000_000;
+
+/// The counter to ask for, and the cycles one count stands for.
+fn clock<L: Link>(m: &Monitor<L>) -> (u32, u64) {
+    if m.link.model() { (TIMER, 1) } else { (0, TURN) }
+}
 
 fn programs(i: &Image) -> Programs {
     Programs { code: i.code, labels: [i.start, i.next, i.stop], flags: i.flags }
@@ -36,12 +43,14 @@ impl<L: Link> Chip for Monitor<L> {
         self.stream_out(at, n)
     }
     fn go(&mut self, image: &Image, list: Option<u32>) -> R<u64> {
-        let r = self.net(list.unwrap_or(0), &programs(image), 1, LIMIT, TIMER)?;
-        Ok(r[0] as u64)
+        let (timer, each) = clock(self);
+        let r = self.net(list.unwrap_or(0), &programs(image), 1, LIMIT, timer)?;
+        Ok(r[0] as u64 * each)
     }
     fn list(&mut self, image: &Image, list: u32, stops: usize) -> R<Vec<u64>> {
-        let r = self.net(list, &programs(image), stops as u32, LIMIT, TIMER)?;
-        Ok(r.into_iter().map(u64::from).collect())
+        let (timer, each) = clock(self);
+        let r = self.net(list, &programs(image), stops as u32, LIMIT, timer)?;
+        Ok(r.into_iter().map(|t| t as u64 * each).collect())
     }
 }
 
@@ -159,7 +168,7 @@ impl Job {
             }
         }
         say!("{score:?}");
-        say!("{:.2} ms per picture with both transfers; the last one ran for a count of {}", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
+        say!("{:.2} ms per picture with both transfers; the last one took the SHAVEs {} cycles", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
         if self.image.steps.len() > 1 {
             let mut before = 0;
             for (s, t) in self.image.steps.iter().zip(&cycles) {

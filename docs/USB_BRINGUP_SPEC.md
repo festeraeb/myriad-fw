@@ -548,7 +548,7 @@ called wrong here, and the scheduler keeps clear of it.
 * **The lowest SHAVE wins** when several want the same memory, always. Six SHAVEs that asked for a counter in every cycle kept the other six from ever finishing, so a SHAVE that waits asks about every 30 cycles.
 
 With these rules the 576 programs of `trial` end the same on the chip and in the model, and so do four rounds of 200 random programs (seeds 7 to 10, 21,000 packets). The networks give the same
-bytes as the model, all of them in every layer. Not known yet: how many cycles a network takes on the chip. The counter at 0x10F200E8 stands still on our stick, so there are only times taken by the host.
+bytes as the model, all of them in every layer. The counter at 0x10F200E8 stands still on our stick; the LEON counts the turns of its waiting loop instead, 38 cycles each (`shave12 speed`). By that measure networks need two to three times the cycles of the model, which knows no waiting for memory (docs/NETWORKS.md).
 
 `trial` runs its programs in groups that build on each other. A difference stops the groups behind it, and nothing more is run once a program went somewhere else: a core that runs wild can take the stick down.
 So run it before `fuzz`, `speed` and `net` when the assembler has changed.

@@ -52,7 +52,7 @@ test "an error on the USB side ends the run with its words, and the stick still 
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
                 put_files(log)?
                 provide { Plugged(log, ROM, fault) } {
-                    assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))) == words
+                    assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))) == words
                     assert find_usb(ROM).is_some() && find_usb(OURS) == .None
                 }
             }
@@ -85,7 +85,7 @@ AFTER THE RESET: no 03e7:2150 on the USB bus after 0 s. Unplug the stick and plu
         for (fault, words, printed) in faults {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
                 put_files(log)?
-                provide { Plugged(log, ROM, fault) } { assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("a"))) == words }
+                provide { Plugged(log, ROM, fault) } { assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("a"))) == words }
                 assert std.sys.Stdio.Capture.stdout_text()?.ends_with(printed)
             }
         }
@@ -100,7 +100,7 @@ test "a stick that does not listen is asked again" {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
                 put_files(log)?
                 provide { Plugged(log, OURS, Fault { deaf: deaf }) } {
-                    on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))?
+                    on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))?
                     assert Told.verdict() == "" && find_usb(ROM).is_some()
                 }
                 let waited = std.sys.Clock.Test.reading()
@@ -111,7 +111,7 @@ test "a stick that does not listen is asked again" {
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
             put_files(log)?
             provide { Plugged(log, OURS, Fault { deaf: 1000 }) } {
-                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))) == "no 03e7:2150 on the USB bus after 0 s"
+                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))) == "no 03e7:2150 on the USB bus after 0 s"
                 assert std.sys.Clock.Test.reading() > 30_000_000_000
             }
         }
@@ -125,7 +125,7 @@ test "a stick that runs a firmware already is asked to reset itself first" {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
                 put_files(log)?
                 provide { Plugged(log, id, Fault {}) } {
-                    on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))?
+                    on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))?
                     assert Told.verdict() == ""
                 }
                 assert std.sys.Stdio.Capture.stdout_text()?.starts_with("stick runs ${id.text()}, asking it to reset\nstick in its boot ROM: ")
@@ -140,17 +140,17 @@ test "without a stick, or with a wrong file, nothing is sent" {
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
             put_files(log)?
             provide { Plugged(log, ROM, Fault {}) } {
-                assert why(try on_the_stick(PAYLOAD, STREAM, LOW, false, stages("d"))) == "the first file is not a boot stream (usbmon.mvcmd)"
-                assert why(try on_the_stick("missing", PAYLOAD, LOW, false, stages("d"))) == "missing: No such file or directory (os error 2)"
+                assert why(try on_the_stick(PAYLOAD, STREAM, LOW, true, stages("d"))) == "the first file is not a boot stream (usbmon.mvcmd)"
+                assert why(try on_the_stick("missing", PAYLOAD, LOW, true, stages("d"))) == "missing: No such file or directory (os error 2)"
                 let wrong: Vec<Vec<u8>> = [
                     [], [1, 2, 3, 4, 5], [0x7F, 'E', 'L', 'F', 1, 2, 3, 4], ['M', 'A', '2', 'x', 0xA8, 0, 0, 0], Vec.filled<u8>(LONGEST + 4, 1),
                 ]
                 for bytes in wrong {
                     std.sys.Fs.write("wrong.bin", bytes)?
-                    assert why(try on_the_stick(STREAM, "wrong.bin", LOW, false, stages("d"))) == "the second file is not a LEON program (leon.bin)"
+                    assert why(try on_the_stick(STREAM, "wrong.bin", LOW, true, stages("d"))) == "the second file is not a LEON program (leon.bin)"
                 }
                 std.sys.Fs.remove("/sys/bus/usb/devices/1-10/idVendor")?
-                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))) == "no Movidius stick on this machine"
+                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))) == "no Movidius stick on this machine"
                 assert Told.verdict() == "0 of ${log.len()} requests came"
             }
             assert std.sys.Stdio.Capture.stdout_text()? == ""
@@ -169,7 +169,7 @@ test "a LEON program that does not answer is not used" {
             std.sys.Fs.write(STREAM, log[0].request)?
             std.sys.Fs.write(PAYLOAD, [1, 0, 0, 0, 5, 0, 0, 0])?
             provide { Plugged(list, ROM, Fault {}) } {
-                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("a"))) == "the LEON program answers 0x00000001"
+                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("a"))) == "the LEON program answers 0x00000001"
                 assert Told.verdict() == ""
             }
         }
@@ -183,7 +183,7 @@ test "an echo with one wrong bit is no echo" {
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
             put_files(log)?
             provide { Plugged(log, ROM, Fault {}) } {
-                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, false, stages("d"))) == "the monitor does not echo what we send"
+                assert why(try on_the_stick(STREAM, PAYLOAD, LOW, true, stages("d"))) == "the monitor does not echo what we send"
                 assert find_usb(ROM).is_some()
             }
         }

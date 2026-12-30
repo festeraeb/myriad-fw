@@ -350,6 +350,7 @@ fn network(n: shave12.Network) -> str {
 }
 
 fn classes(n: shave12.Network) -> str fails { shave12.Trouble } {
+    shave12.colours(n)?
     let _ = shave12.parts_of(n)?
     let r = shave12.Reader.new(n)?
     let _ = shave12.Fit.of(n)?

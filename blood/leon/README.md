@@ -12,8 +12,9 @@ and called in the same way, so the host tool and the USB monitor need no change.
 | Arithmetic that does not fit into 32 bits | wraps around, unnoticed | resets the chip |
 | All five stages in the emulator (`check_leon.py`) | pass | pass |
 | Networks in the model (`shave12 net model`) | right answers | the same output |
-| All five stages on the stick | pass (2026-12-29, the version of that day) | NOT RUN YET: the stick hung on 2026-12-30 before its turn came |
-| Stage e on the stick, on 1 SHAVE and on 12 | 0.8763 ms and 0.0895 ms (the same day) | not measured |
+| All five stages on the stick | pass (2026-12-29, the version of that day) | pass (2026-12-30, twice, in turn with Rust) |
+| Stage e on the stick, on 1 SHAVE and on 12 | 0.875 ms and 0.0889 ms (2026-12-30) | 0.875 ms and 0.0885 ms (the same day) |
+| Digits and person or not on the stick | all bytes as in the model | all bytes as in the model |
 
 ## Build and test
 

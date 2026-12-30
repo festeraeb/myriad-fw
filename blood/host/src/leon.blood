@@ -17,6 +17,9 @@ pub const SLICE: u32 = 0x2_0000
 
 /// Register block of a SHAVE, its CMX slice, its bit in the power registers.
 pub fn shave(n: u32) -> u32 { 0x20F0_0000 + 0x1_0000 * n }
+/// In it: why it halted, and its program counter.
+pub const HALT_REASON: u32 = 0x100C
+pub const PC: u32 = 0x1024
 pub fn slice(n: u32) -> u32 { CMX + SLICE * n }
 pub fn island(n: u32) -> u32 { 8 << n }
 

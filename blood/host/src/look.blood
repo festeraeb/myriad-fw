@@ -54,14 +54,18 @@ pub bundle Eyes = { Bench, Libm, Source, std.sys.Process }
 /// All pictures so far: how many, their milliseconds together, and in how many of them each class was found.
 struct Sum { pictures: u64, ms: f64, names: Vec<u64> }
 
+/// Can a picture be its input? Others would get some of their values from nowhere.
+pub fn colours(net: Network) fails { Trouble } {
+    if net.input.c != 1 && net.input.c != 3 {
+        fail Trouble { text: "the network wants ${net.input.c} values per pixel, and a picture has 3 colours or 1 grey" }
+    }
+}
+
 /// From the words behind PAYLOAD: the network, then files, `fps=N` and `save=FOLDER` in any order.
 pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Trouble } {
     if words.is_empty() { fail Trouble { text: "which network?" } }
     let net = read_network(words[0])?
-    // others would get some of their values from nowhere
-    if net.input.c != 1 && net.input.c != 3 {
-        fail Trouble { text: "the network wants ${net.input.c} values per pixel, and a picture has 3 colours or 1 grey" }
-    }
+    colours(net)?
     let parts = parts_of(net)?
     let job = Look { parts: parts, reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
     for w in words[1..] {

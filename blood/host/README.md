@@ -8,7 +8,8 @@ the stick. No packages, only the standard library.
 It has `link`, `stream`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
 networks, `net`, `trial`, `fuzz`, `speed` and `manners`, and what runs in a model of the chip (`model`, `socket`).
 
-**Nothing of this ran on the chip yet, neither the stages nor a network.** All tests and comparisons below use a model of it.
+**It runs on the stick** (2026-12-30): the stages, `look` and `raw`, also together with the LEON program and the compiler in Blood. 1000 digits: 984 right, the same answers as all in Rust, byte for byte.
+Most tests and comparisons below use a model of the chip.
 
 ## Build
 
@@ -20,14 +21,14 @@ The tool wants a processor with AVX2. `BLOOD_CPU=generic ./build.sh` makes one t
 
     out/shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE     SPARC object -> flat image for one address
     out/shave12 stream IMAGE ADDRESS STREAM                 flat image -> boot stream
-    out/shave12 run STREAM PAYLOAD [--power-on] [--power-off] [--top] [--until a..e]     the five stages
-    out/shave12 lab STREAM PAYLOAD [--power-on] [--power-off] [--top]     pieces of machine code from standard input
-    out/shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--power-off] [--top]     what a network sees
-    out/shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--power-off] [--top] < PICTURES > ANSWERS     the same as plain numbers
+    out/shave12 run STREAM PAYLOAD [--power-on] [--stay-powered] [--top] [--until a..e]     the five stages
+    out/shave12 lab STREAM PAYLOAD [--power-on] [--stay-powered] [--top]     pieces of machine code from standard input
+    out/shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--stay-powered] [--top]     what a network sees
+    out/shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--stay-powered] [--top] < PICTURES > ANSWERS     the same as plain numbers
 
 `STREAM` is `out/usbmon.mvcmd` and `PAYLOAD` is `out/leon.bin` of the firmware build; for the two files in `out/top`, made by
-`tools/build.sh top`, add `--top`. `--power-on` allows switching on the power islands of the SHAVEs, `--power-off` switches
-them off again at the end (**not tried on the chip yet**, neither from here nor from the Rust tool). The user needs write access to the
+`tools/build.sh top`, add `--top`. `--power-on` allows switching on the power islands of the SHAVEs. At the end
+the tool halts them and switches them off again, so the next network finds a quiet chip; with `--stay-powered` it only halts them. The user needs write access to the
 stick's node under `/dev/bus/usb`. Exit: 0 all stages or lab lines went well, 1 a failure, 64 wrong arguments. Without arguments the tool
 prints this list and the commands of the lab.
 
@@ -116,7 +117,7 @@ there is stops the whole machine. Every single run has a limit of 8 GB of its ow
   chip in the Rust tree; the exact one runs whole networks): the same traffic, text and exit code, and the reset as the last request, 372 runs with each tool.
   With the stick in its boot ROM, running our firmware or the stock one, with broken chips, USB errors and spoiled replies, when the
   stick stops answering or stays away after the reset, and with the `top` build. The end of a run too:
-  a USB error or silence at every request of the halting, and `--power-off`.
+  a USB error or silence at every request of the halting, and `--stay-powered`.
 * `look` (`compare/look.sh`): a small network for persons with 12 sizes of pictures as files and from standard input, SqueezeNet with 6
   sizes as files and 6 others from standard input, films, `save=` (the same arguments for ffmpeg and the same files), and what may be wrong
   with files, streams, folders and ffmpeg. Pictures that come late, in drops or never. A network with random weights that finds a lot, its
@@ -132,8 +133,7 @@ there is stops the whole machine. Every single run has a limit of 8 GB of its ow
   answers, also with numbers that are none; 3000 networks with odd facts in their text; the corners of 2000 pictures; 3000 times up to 29 boxes from several looks put together; 5000 streams of pictures with faults; 2520 network
   files with one other word. 500 damaged network files go through both whole tools: the same ones are refused, with the same words.
 
-This shows that both tools behave the same, not that either works on the chip. `compare/compare.sh stick 3` does the same comparison on the
-real stick, three rounds with both tools in turn, with times; it has only been tried with the stand-in in place of the stick.
+`compare/compare.sh stick 3` does the same comparison on the real stick, three rounds with both tools in turn, with times. On 2026-12-30 both sent and printed the same.
 `compare/compare.sh speed` measures, see below.
 
 If the Rust tree changes: `compare/stand-in/src/lib.rs` and `compare/rust-*/src` use its crates.
@@ -150,7 +150,7 @@ lab with its end. The largest picture, 20000 x 20000, needs 1.2 GB.
 
 ## Speed
 
-**On the stick: not measured.** When it can be: `compare/compare.sh stick 3`.
+On the stick (`compare/compare.sh stick`, 2026-12-30), start to end: `run` 3.23 to 3.24 s, Rust 3.23 to 3.25 s; `look` 2.98 to 3.09 s, Rust 3.00 to 3.08 s. Nearly all of it is the stick starting and resetting.
 
 What the tools themselves need for `run`, with the answers of the stick taken from a recording (`STANDIN_REPLAY` of the stand-in, its own
 work included). Measured with the state of fa374c8, not again since. Three rounds of 21 full runs with each tool in turn, on a busy machine; smallest and largest median of the three:

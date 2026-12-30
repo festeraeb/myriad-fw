@@ -7,7 +7,7 @@ in that memory and writes the list of work for the 12 cores.
 It is a port of the Rust crates `shave-asm` and `shave-nn` of this repository as of commit 897d774; [docs/NETWORKS.md](../../docs/NETWORKS.md)
 is the guide for the whole. It uses [Blood](https://github.com/anomalyco/blood) 0.0.26, its standard library and one function of the C
 maths library. The measure: for the same input the same bytes. State of 2026-12-30: wherever both
-programs wrote a file it was the same, byte for byte ([Proof](#proof)); some options and networks are refused only here (below). Nothing here was tried on a stick, only in the model of the chip.
+programs wrote a file it was the same, byte for byte ([Proof](#proof)); some options and networks are refused only here (below). What it compiles runs on the stick (2026-12-30: digits, person or not); the comparisons use the model of the chip.
 
 ## Commands
 

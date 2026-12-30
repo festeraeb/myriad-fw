@@ -66,7 +66,16 @@ out/shave12 look model - NAME.shvn PHOTO.jpg               # names (and boxes) f
 out/shave12 net model out FOLDER 1                         # the same through the firmware images, instruction by instruction: slow
 ```
 
-The model computes with 16-bit floats like the chip. It does not know how long the memory lets the cores wait, so its times are too short.
+The model computes with 16-bit floats like the chip. It does not know how long the memory lets the cores wait, so its times are too short. Measured on the stick on 2026-12-30:
+
+| Network | Cycles on the stick | In the model | One picture, both transfers included |
+|---|---|---|---|
+| digits | 116,000 | 36,500 | 0.8 ms |
+| person or not | 451,000 | 163,000 | 2.1 ms |
+| SqueezeNet 1.1 (`top`) | 10.6 million | 5.8 million | 23 ms |
+| our camera network, 320 x 192 (`top`) | 10.6 million | 5.7 million | 25 ms |
+
+The rest is waiting for memory: all cores together get about 16 bytes a cycle out of one 128 KB slice (`shave12 speed`), and a tensor lies in few slices. Depthwise layers wait the longest, four times as long as they compute.
 
 ## 5. On the stick
 

@@ -73,7 +73,7 @@ input=$work/pictures/deep.ppm
 play "look, person, 16 bits from standard input" "${nets[@]}" -- look $files "$person" --power-on
 input=/dev/null
 play "look, a high strip in a very wide network" "${nets[@]}" -- look $files "$work/wide.shvn" "$work/pictures/1x20000.png" --power-on
-play "look, person, --power-off" "${nets[@]}" -- look $files "$person" "${all[2]}" --power-on --power-off
+play "look, person, --stay-powered" "${nets[@]}" -- look $files "$person" "${all[2]}" --power-on --stay-powered
 play "look, person, save=" "${nets[@]}" -- look $files "$person" save=saved "${all[@]:1:5}" --power-on
 
 # networks that look at the corners too: the small one of the tests, with other shares, and below those with many boxes
@@ -114,7 +114,7 @@ top
 for net in boxes crop; do "$rust_nets" note $net.shvn $net-parts.shvn parts 0.6; done
 play "top: look, corners, boxes, 12 files" "${nets[@]}" -- look $files "$work/boxes-parts.shvn" "${all[@]}" --power-on
 play "top: look, corners, boxes in the middle of the picture, 12 files with things" "${nets[@]}" -- look $files "$work/crop-parts.shvn" "${seen[@]}" --power-on
-play "top: look, squeezenet, --power-off" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" "${all[2]}" --power-on --power-off
+play "top: look, squeezenet, --stay-powered" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" "${all[2]}" --power-on --stay-powered
 play "top: look, squeezenet, 6 files" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" "${all[@]:0:6}" --power-on
 input=$work/pictures/second.ppm
 play "top: look, squeezenet, 6 others from standard input" "${nets[@]}" -- look $files "$bin/squeezenet.shvn" --power-on
@@ -137,7 +137,7 @@ play "raw, digits, 40 pictures" "${nets[@]}" -- raw $files "$digits" --power-on
 input=$work/pictures/raw-short
 play "raw, digits, the last picture is cut off" "${nets[@]}" -- raw $files "$digits" --power-on
 for n in $(seq 70 2 90); do play "raw, no answer after $n requests" "${nets[@]}" STANDIN_SILENT=$n -- raw $files "$digits" --power-on; done
-play "raw, digits, --power-off" "${nets[@]}" -- raw $files "$digits" --power-on --power-off
+play "raw, digits, --stay-powered" "${nets[@]}" -- raw $files "$digits" --power-on --stay-powered
 play "raw, input does not wait" "${nets[@]}" STANDIN_NONBLOCK=1 -- raw $files "$digits" --power-on
 # the program at the other end wants its answer, 40 bytes, before it sends the next picture
 asks() {
