@@ -9,7 +9,7 @@
 //! 4 bytes CRC-32 of all that, as in zip files: a damaged program could make the stick hang.
 
 use crate::net::Shape;
-use crate::plan::{View, CMX, R, SHAVES};
+use crate::plan::{View, CMX, FAR, FAR_END, R, SHAVES};
 
 /// A tensor in memory, seen from outside.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,7 +152,10 @@ impl Image {
         // instructions begin at any byte; only the stop is looked for by its 16 bytes
         let code = |c: &u32| whole(*c, 16, 16) && [(self.start, 1), (self.next, 1), (self.stop, 16)].iter().all(|&(d, step)| d < 1 << 17 && whole(c.wrapping_add(d), 16, step));
         let wrong = |what: &str| Err(format!("the file of the network is damaged: impossible address or size for {what}"));
-        if let Some((at, b)) = self.parts.iter().find(|p| !whole(p.0, p.1.len() as u32, 4)) {
+        if let Some((at, b)) = self.parts.iter().find(|p| {
+            let far = p.0 >= FAR && p.0 % 4 == 0 && p.0 as u64 + p.1.len() as u64 <= FAR_END as u64;
+            !far && !whole(p.0, p.1.len() as u32, 4)
+        }) {
             return wrong(&format!("{} bytes at {at:#x}", b.len()));
         }
         for (good, what) in [

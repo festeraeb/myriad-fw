@@ -33,7 +33,7 @@ fn address(register: &str, label: &str) -> String {
 }
 
 fn leave() -> String {
-    address("i0", "next") + "bru.jmp i0\n"
+    address("i0", "next") + "nop 2\nbru.jmp i0\n"
 }
 
 /// Start of a kernel: own part of the record; a SHAVE without work leaves at once.
@@ -42,7 +42,7 @@ fn enter(name: &str) -> String {
         format!("iau.shri.u32 {upper} {lower} 16\niau.shli {lower} {lower} 16\niau.shri.u32 {lower} {lower} 16\n")
     };
     format!(
-        "{name}:\niau.add i0 {RECORD} {MINE}\nlsu.ldo.32 i18 i0 {}\nlsu.ldo.32 i19 i0 {OWN}\n{}{}\
+        "{name}:\niau.add i0 {RECORD} {MINE}\nnop 1\nlsu.ldo.32 i18 i0 {}\nlsu.ldo.32 i19 i0 {OWN}\n{}{}\
          cmu.cmz.i32 i18\npeu.pc1c eq | bru.bra {name}_done\n{name}_piece:\n",
         OWN + 4,
         halves("i31", "i19"),
@@ -67,17 +67,17 @@ fn words(list: &[(&str, u32)]) -> String {
 /// The driver: `start` with the first record in i18, then record after record; `stop` halts and `next` goes on. It is the
 /// first program of a copy, `stop` its first byte: nothing runs into it, only jumps lead there.
 fn driver() -> String {
-    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nbru.jmp i0\n", address("i2", "stop"));
+    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nnop 2\nbru.jmp i0\n", address("i2", "stop"));
     let mut t = String::from("; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n");
     t += &(pack("stop:\nbru.swih 31\n") + ".align 16\n");
     t += "; walks through the records: word 0 is the distance from `stop` to the program of a record, word 1 its size in bytes\n";
-    t += &(pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}")) + ".align 16\n");
+    t += &(pack(&format!("start:\niau.addi {RECORD} i18 0\nnop 1\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\nnop 1\n{go}")) + ".align 16\n");
     t += "; record that halts; the LEON starts the SHAVE again at `next`\n";
     t += &pack(&format!("halt:\nbru.jmp {STOP}\n"));
     t += "; record that waits until all SHAVEs have come here: words 2 and 3 are the address of 12 counters and the number of this wait\n";
     let load: String = (0..12).map(|k| format!("lsu.ldo.32 i{} i2 {}\n", 4 + k, 4 * k)).collect();
     let least: String = (1..12).map(|k| format!("iau.mini i4 i4 i{}\n", 4 + k)).collect();
-    let own = format!("iau.shri.u32 i0 {MINE} 1\niau.add i0 i0 i2\nlsu.st.32 i3 i0\n");
+    let own = format!("iau.shri.u32 i0 {MINE} 1\niau.add i0 i0 i2\nnop 1\nlsu.sto.32 i3 i0 0\n");
     t += &pack(&format!("wait:\n{}{own}wait_more:\n{load}{least}cmu.cmii.i32 i4 i3\npeu.pc1c lt | bru.bra wait_more\n{}", words(&[("i2", 2), ("i3", 3)]), leave()));
     t
 }
@@ -86,8 +86,9 @@ fn driver() -> String {
 /// over a vector and multiplied with one of them, 16 products per running sum. The sums of the 4 pixels take turns,
 /// 16 products and 7 waiting cycles each: 92 cycles for 512 products. The loads for the next 16 inputs run in between.
 /// `bytes`: input of 1 byte per value (0..255 stands for 0..1). `small`: weights of 1 byte, one scale per output channel.
-/// `packed`: weights of 4, 2 or 1 bits, see [`unpack`]; the loop is the one for weights of 1 byte.
-fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
+/// `packed`: weights of 8, 4, 2 or 1 bits that every SHAVE first brings into its own room, see [`fetch`] and [`unpack`]; the
+/// loop is the one for weights of 1 byte. `far`: they come from the memory outside the slices.
+fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>, far: bool) -> String {
     // copies of the loop body: N, L for the last 16 inputs of a group of pixels, P before the first group
     const N: u8 = 1;
     const L: u8 = 2;
@@ -199,7 +200,7 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
     let mut t = enter(name);
     if let Some(bits) = packed {
         // a new block of outputs is unpacked once, whatever the number of its pieces
-        t = t.replace(&format!("{name}_piece:\n"), &format!("{name}_fresh:\n")) + &unpack(name, bits) + &format!("{name}_piece:\n");
+        t = t.replace(&format!("{name}_piece:\n"), &format!("{name}_fresh:\n")) + &unpack(name, bits, far) + &format!("{name}_piece:\n");
     }
     // i1: first unit in this piece, i19: piece, i31: block of 8 output channels, i18: units left
     t += &words(&[("i2", 6), ("i15", 4), ("i29", 5), ("i4", 2), ("i5", 3), ("i6", 7), ("i7", 8), ("i8", 10), ("i14", 13), ("i28", 14), ("i10", 15), ("i11", 16), ("i12", 17), ("i13", 18)]);
@@ -208,7 +209,7 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
     }
     t += "iau.sub i23 i2 i1\niau.mini i23 i23 i18\niau.sub i18 i18 i23\n\
 ";
-    t += &if packed.is_some() { own_room("i25") } else { "iau.shli i9 i31 2\niau.add i8 i8 i9\nlsu.ld.32 i25 i8\n".into() };
+    t += &if packed.is_some() { own_room("i25") } else { "iau.shli i9 i31 2\niau.add i8 i8 i9\nnop 1\nlsu.ldo.32 i25 i8 0\n".into() };
     t += "iau.mul i6 i6 i19\niau.mul i7 i7 i19\niau.mul i11 i11 i31\niau.mul i12 i12 i31\n\
           iau.shli i0 i1 4\niau.add i15 i15 i0\niau.add i29 i29 i0\niau.add i20 i4 i6\niau.add i21 i5 i7\niau.add i21 i21 i12\n\
           iau.add i10 i10 i11\niau.addi i27 i14 8\niau.subi i28 i28 1\n";
@@ -220,12 +221,12 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
     }
     t += &sum.map(|v| format!("cmu.cpvv v{v} v28\n")).concat();
     t += &address("i24", &format!("{name}_n"));
-    t += &format!("cmu.cmz.i32 i28\npeu.pc1c neq | bru.bra {name}_more\n{}{name}_more:\n", address("i24", &format!("{name}_l")));
+    t += &format!("nop 1\ncmu.cmz.i32 i28\npeu.pc1c neq | bru.bra {name}_more\n{}{name}_more:\n", address("i24", &format!("{name}_l")));
     let body = |copy: u8| join_waits(&g.lines(copy, |_| true));
     format!(
         "; convolution, {} input, {} weights: 92 cycles for 4 pixels x 8 outputs x 16 inputs\n{}{}{name}_n:\n{}{name}_l:\n{}{}",
         if bytes { "1-byte" } else { "16-bit" },
-        match packed { Some(4) => "4-bit", Some(2) => "2-bit", Some(_) => "1-bit", None if small => "1-byte", None => "16-bit" },
+        match packed { Some(8) => "1-byte", Some(4) => "4-bit", Some(2) => "2-bit", Some(_) => "1-bit", None if small => "1-byte", None => "16-bit" },
         pack(&t),
         body(2),
         body(0),
@@ -236,7 +237,7 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>) -> String {
 
 /// Address of the room this SHAVE unpacks weights into, from the list in word 19 of the record. Uses i8 and i9.
 fn own_room(register: &str) -> String {
-    format!("lsu.ldo.32 i8 {RECORD} {}\niau.shri.u32 i9 {MINE} 1\niau.add i8 i8 i9\nlsu.ld.32 {register} i8\n", 4 * ROOM_WORD)
+    format!("lsu.ldo.32 i8 {RECORD} {}\niau.shri.u32 i9 {MINE} 1\niau.add i8 i8 i9\nnop 1\nlsu.ldo.32 {register} i8 0\n", 4 * ROOM_WORD)
 }
 
 /// Word of a record with the address of 12 addresses: where every SHAVE unpacks weights.
@@ -250,12 +251,27 @@ pub fn unpacked(bits: u32) -> (u8, u8) {
 
 /// Write the weights of one block of 8 outputs (i31) as bytes into the room of this SHAVE. A word holds 32 / `bits` weights;
 /// four of them, 8 bits apart, become the four bytes of a word at once: shift, and, or.
-fn unpack(name: &str, bits: u32) -> String {
+/// `far`: the block is copied to the end of the room first, 8 bytes at a time, and unpacked from there: what is written never
+/// gets ahead of what is read, because 64 weights are read before they are written.
+fn unpack(name: &str, bits: u32, far: bool) -> String {
     let (keep, add) = unpacked(bits);
     let whole = |r: &str, b: u8| format!("lsu.ldil {r} {0}\nlsu.ldih {r} {0}\n", b as u32 * 0x101);
     let mut t = own_room("i3")
         + &words(&[("i2", 10), ("i7", 14)])
-        + &format!("iau.shli i0 i31 2\niau.add i2 i2 i0\nlsu.ld.32 i2 i2\niau.add i7 i7 i7\n{}{}{name}_unpack:\n", whole("i4", keep), whole("i5", add));
+        + "iau.shli i0 i31 2\niau.add i2 i2 i0\nnop 1\nlsu.ldo.32 i2 i2 0\n";
+    if far {
+        // bytes of 16 inputs: 128 in the room, 16 * bits where they come from
+        let vectors = 2 * bits;
+        t += &format!("iau.muli i0 i7 {}\niau.add i5 i3 i0\niau.addi i6 i5 0\niau.addi i4 i7 0\nnop 1\n{name}_fetch:\n", 128 - 16 * bits);
+        t += &(0..vectors).map(|k| format!("lsu.ldi.64.l v{k} i2\n")).collect::<String>();
+        t += "iau.subi i4 i4 1\n";
+        t += &(0..vectors).map(|k| format!("lsu.sti.64.l v{k} i5\n")).collect::<String>();
+        t += &format!("cmu.cmz.i32 i4\npeu.pc1c neq | bru.bra {name}_fetch\niau.addi i2 i6 0\nnop 1\n");
+    }
+    if bits == 8 {
+        return t;
+    }
+    t += &format!("iau.add i7 i7 i7\n{}{}{name}_unpack:\n", whole("i4", keep), whole("i5", add));
     // 64 weights a turn, half a block of 16 inputs
     let n = 2 * bits;
     t += &(0..n).map(|k| format!("lsu.ldi.32 i{} i2\n", 8 + k)).collect::<String>();
@@ -294,7 +310,7 @@ fn next_unpacked(name: &str, pieces: u32) -> String {
 fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &str, middle: impl Fn(&mut Grid) -> (String, i64, i64)) -> String {
     const LOOP: u8 = 2;
     const ALL: u8 = 3;
-    let load = latency("lsu0.ld.32");
+    let (load, word) = (latency("lsu0.ldx.64.l"), latency("lsu0.ldi.32"));
     let mut g = Grid::new(period, 0);
     // the branch stands alone, its six more cycles end the pass
     let branch = period - 7;
@@ -305,8 +321,8 @@ fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &s
     let (result, ready, end) = middle(&mut g);
     g.put("iau.subi i23 i23 1", 0, branch - 2, LOOP);
     // the stores have the narrowest choice of cycles
-    let place = g.put("lsu.ldi.32 i24 i29", ready - load - 5, end - 2 - load, ALL);
-    let place = g.put("iau.add i25 i21 i24", place + load, (end - 1).min(place + period), ALL) + 1;
+    let place = g.put("lsu.ldi.32 i24 i29", ready - word - 5, end - 2 - word, ALL);
+    let place = g.put("iau.add i25 i21 i24", place + word, (end - 1).min(place + period), ALL) + 1;
     let end = end.min(place - 1 + period);
     if bytes {
         g.put(&format!("lsu.st.64.l {result} i25"), ready.max(place), end, ALL);
@@ -319,7 +335,7 @@ fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &s
     let row0 = g.put("iau.add i8 i20 i14", first - 1, first + 3, ALL);
     let row1 = g.put("iau.add i9 i8 i12", row0 + 1, row0 + 4, ALL);
     let row2 = g.put("iau.add i10 i8 i13", row0 + 1, row0 + 5, ALL);
-    g.put("lsu.ldi.32 i14 i15", row0 - period + 1, row0 - load, ALL);
+    g.put("lsu.ldi.32 i14 i15", row0 - period + 1, row0 - word, ALL);
     for (k, u) in uses.iter().enumerate() {
         let (row, made) = [(8, row0), (9, row1), (10, row2)][k / 3];
         for (h, half) in ["l", "h"].iter().enumerate() {
@@ -404,7 +420,7 @@ fn average() -> String {
     let at = g.put("lsu.ldo.64.l v0 i4 0", 0, 0, 3);
     g.put("lsu.ldo.64.h v0 i4 8", at, at, 3);
     g.put("iau.add i4 i4 i5", at, at, 3);
-    g.put("vau.add.f16 v1 v1 v0", at + latency("lsu0.ld.32"), at + 7, 3);
+    g.put("vau.add.f16 v1 v1 v0", at + latency("lsu0.ldo.64.l"), at + 7, 3);
     // a unit is a block of 8 channels at one output pixel, which is the only one: i31 counts them
     let mut t = String::from("; average over all pixels: 8 cycles for each pixel of 8 channels\n");
     let outer = enter("mean")
@@ -441,21 +457,29 @@ fn fill() -> String {
 pub fn all() -> Vec<(&'static str, String)> {
     vec![
         ("driver", driver()),
-        ("conv_hh", conv("conv_hh", false, false, None)),
-        ("conv_hb", conv("conv_hb", false, true, None)),
-        ("conv_bh", conv("conv_bh", true, false, None)),
-        ("conv_bb", conv("conv_bb", true, true, None)),
+        ("conv_hh", conv("conv_hh", false, false, None, false)),
+        ("conv_hb", conv("conv_hb", false, true, None, false)),
+        ("conv_bh", conv("conv_bh", true, false, None, false)),
+        ("conv_bb", conv("conv_bb", true, true, None, false)),
         ("dw9", depthwise()),
         ("max9", largest("max9", false)),
         ("max9b", largest("max9b", true)),
         ("mean", average()),
         ("fill", fill()),
-        ("conv_h4", conv("conv_h4", false, true, Some(4))),
-        ("conv_h2", conv("conv_h2", false, true, Some(2))),
-        ("conv_h1", conv("conv_h1", false, true, Some(1))),
-        ("conv_b4", conv("conv_b4", true, true, Some(4))),
-        ("conv_b2", conv("conv_b2", true, true, Some(2))),
-        ("conv_b1", conv("conv_b1", true, true, Some(1))),
+        ("conv_h4", conv("conv_h4", false, true, Some(4), false)),
+        ("conv_h2", conv("conv_h2", false, true, Some(2), false)),
+        ("conv_h1", conv("conv_h1", false, true, Some(1), false)),
+        ("conv_b4", conv("conv_b4", true, true, Some(4), false)),
+        ("conv_b2", conv("conv_b2", true, true, Some(2), false)),
+        ("conv_b1", conv("conv_b1", true, true, Some(1), false)),
+        ("conv_h8f", conv("conv_h8f", false, true, Some(8), true)),
+        ("conv_h4f", conv("conv_h4f", false, true, Some(4), true)),
+        ("conv_h2f", conv("conv_h2f", false, true, Some(2), true)),
+        ("conv_h1f", conv("conv_h1f", false, true, Some(1), true)),
+        ("conv_b8f", conv("conv_b8f", true, true, Some(8), true)),
+        ("conv_b4f", conv("conv_b4f", true, true, Some(4), true)),
+        ("conv_b2f", conv("conv_b2f", true, true, Some(2), true)),
+        ("conv_b1f", conv("conv_b1f", true, true, Some(1), true)),
     ]
 }
 

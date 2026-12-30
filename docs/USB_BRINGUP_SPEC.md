@@ -529,9 +529,21 @@ Code 7 was another matter: with random bodies some packets acted as branches and
 
 ### 18.4 What the first network run has to confirm
 
-Not proven on our stick when this was written; `shave12 trial` tests each point in surroundings that do no harm when it is wrong: the long header; the lane numbers of SWZV8; the numbers
-of the conditions (eq 0, neq 1, lt 2, lte 3, gt 4, gte 5); that BRU.BRA counts from the start of its packet, and what its 8-bit field means (we write the bytes of code executed in the 6 cycles after it);
-BRU.JMP under a condition; CMII, LDX, CLAMPAB, SHL and SHR with a number; two loads that step the same register in a row; the latencies of MACPW (12), CMU (3), IAU.MUL (2).
+Not proven on our stick when this was written:
+
+* the long header; the lane numbers of SWZV8; the numbers of the conditions (eq 0, neq 1, lt 2, lte 3, gt 4, gte 5);
+* that BRU.BRA counts from the start of its packet, and what its 8-bit field means (we write the bytes of code executed in the 6 cycles after it; runs on the stick had at most 24 of them, the kernels have up to 66);
+  BRU.JMP under a condition, and with 5 bytes behind it;
+* CMII, LDX, CLAMPAB, MINI, LDI.32, ST.64.H, SHL and SHR with a number; two loads that step the same register in a row; how CPVV.F16.U8FS rounds;
+* the latencies of MACPW (12), CMU (3), IAU.MUL (2) and of loads into integer registers (7: measured for vector registers only);
+* a sum that is an address in the very next cycle (the loops do that; outside them the kernels wait a cycle, before a jump two);
+* ADD and MUL that start 1 to 4 cycles behind MACPW, while its sum is still being added up;
+* whether copies and maxima of the CMU change the flags of a comparison;
+* what happens to numbers below 2^-14 (**M**: they count as zero; no byte of our three networks depends on it).
+
+`shave12 trial` tries each of these points before a network is run: 565 small programs in groups that build on each other. First numbers, then addresses, packets without the CMU and with it, jumps, branches, conditions, loops,
+the kernels themselves with small jobs, the edges of the number range, and at last the long transfers. A difference stops the groups behind it, and nothing more is run once a program went somewhere else: a core
+that runs wild can take the stick down. So run it before `fuzz`, `speed` and `net`, and use `lab` only for what trial has shown to be true.
 
 About starts and stops (19.4) three things are not known, and the programs are written so that they do not matter: whether the program counter register of a running SHAVE runs ahead of the work
 (so `stop` is the first thing in every copy, where only jumps lead; no code runs into it); whether the halt reason of the stop before is still there after a start (so the program counter

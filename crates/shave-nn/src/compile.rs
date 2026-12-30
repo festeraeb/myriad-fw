@@ -3,7 +3,7 @@
 use crate::image::{Image, Port, Stop};
 use crate::kernels::{Code, Programs};
 use crate::net::{Net, Op, Shape, Window};
-use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, CMX, R, SHAVES, SLICE};
+use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, CMX, FAR, R, SHAVES, SLICE};
 use crate::strips::{choose, cut};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +19,8 @@ pub struct Options {
     pub small: bool,
     /// Weights of 4, 2 or 1 bits where the numbers of a layer allow it without a change.
     pub pack: bool,
+    /// Weights of ordinary convolutions in the 512 MB outside the slices; every SHAVE fetches the block it works on.
+    pub far: bool,
     /// Slices that hold weights, from slice 0 on: how many. Without a number as few as possible; the last of them is then
     /// shared with tensors.
     pub weights: Option<usize>,
@@ -37,12 +39,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { small: true, pack: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![], room: u32::MAX }
+        Options { small: true, pack: true, far: false, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![], room: u32::MAX }
     }
 }
 
 impl Options {
-    /// From words like `half`, `unpacked`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
+    /// From words like `half`, `unpacked`, `ddr`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
     /// something else is left alone.
     pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> R<Options> {
         let mut o = Options::default();
@@ -51,6 +53,7 @@ impl Options {
             match w.split_once('=').unwrap_or((w, "")) {
                 ("half", "") => o.small = false,
                 ("unpacked", "") => o.pack = false,
+                ("ddr", "") => o.far = true,
                 ("timing", "") => o.timing = true,
                 ("weights", n) => o.weights = Some(n.parse().map_err(|_| bad())?),
                 ("bytes", t) => o.bytes.push(t.into()),
@@ -476,9 +479,9 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
                 let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * ins + i) * win.kh + y) * win.kw + x];
                 let ws = Weights { ins, outs: bias.len(), at: &at, bias, scale: (src.factor, dst.factor), lo: *lo, hi: *hi };
                 if *depthwise {
-                    w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
+                    w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws, o.far)
                 } else {
-                    w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small, o.pack)
+                    w.conv(s.layer, &a, &b, s.out.h, s.out.w, &s.win, &ws, o.small, o.pack, o.far)
                 }
             }
             Op::MaxPool(_) => w.largest(&a, &b, s.out.c, s.out.h, s.out.w, &s.win),
@@ -487,7 +490,7 @@ fn pass(net: &Net, o: &Options, stores: &[Store], steps: &[Step], w: &mut Writer
                 let at = |_: usize, _: usize, _: usize, _: usize| 1.0 / (win.kh * win.kw) as f32;
                 let far = f32::INFINITY;
                 let ws = Weights { ins: 1, outs: s.out.c, at: &at, bias: &vec![0.0; s.out.c], scale: (src.factor, dst.factor), lo: -far, hi: far };
-                w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws)
+                w.depthwise(&a, &b, s.out.h, s.out.w, &s.win, &ws, o.far)
             }
             Op::AvgPool(_) if (s.out.h, s.out.w) == (1, 1) && s.win.top == 0 && s.win.left == 0 => {
                 w.mean(&a, &b, s.out.c, s.win.kh, s.win.kw, dst.factor / src.factor)
@@ -612,6 +615,9 @@ pub(crate) fn layout(net: &Net, o: &Options, programs: &Programs, stores: &[Stor
     }
     rooms.retain(|r| r.1 > r.0);
     let mut note: Vec<String> = w.used.iter().map(|(what, n)| format!("{what} {n}")).collect();
+    if w.far > FAR {
+        note.push(format!("weights outside the slices {}", w.far - FAR));
+    }
     note.push(format!("code 12 x {}, work list {}, weights {all} up to {end:#x}", code.size, w.records.len()));
     if !w.packed.is_empty() {
         let l: Vec<String> = w.packed.iter().map(|(l, b)| format!("{} {b}", net.layers[*l].name)).collect();
@@ -635,7 +641,7 @@ fn packing_saves(net: &Net, ranges: &Ranges, o: &Options, programs: &Programs) -
 /// Without strips in the options they are chosen here, where a network needs them.
 pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     let programs = Programs::default();
-    let o = &Options { pack: o.pack && packing_saves(net, ranges, o, &programs)?, ..o.clone() };
+    let o = &Options { pack: o.pack && (o.far || packing_saves(net, ranges, o, &programs)?), ..o.clone() };
     let (o, stores, steps, l) = if o.strips.is_empty() && o.bytes.is_empty() {
         choose(net, ranges, &programs, o)?
     } else {
@@ -656,7 +662,7 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
     let parts = join(w.parts)?;
     let tensors = stores.iter().filter(|t| t.life.0 != usize::MAX).map(|t| t.begin() + t.size);
-    let end = parts.iter().map(|(at, b)| at + b.len() as u32).chain(tensors).max().ok_or("the network computes nothing")?;
+    let end = parts.iter().filter(|p| p.0 < FAR).map(|(at, b)| at + b.len() as u32).chain(tensors).max().ok_or("the network computes nothing")?;
     let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
     notes.extend(o.strips.iter().map(|(a, b, n)| ("strips".into(), format!("{a} to {b}: {n}"))));
     notes.extend(o.bytes.iter().map(|t| ("bytes".into(), t.clone())));

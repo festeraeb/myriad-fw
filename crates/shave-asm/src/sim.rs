@@ -279,8 +279,16 @@ pub struct Wait {
     pub patience: f64,
 }
 
+/// Where the memory outside the slices begins.
+pub const FAR: u32 = 0x8000_0000;
+/// Cycles a core stands still for one load from there: 12 cores that read 8 bytes at a time got about 1000 MB/s at 600 MHz
+/// (ZeroMips/aiy-myriad, docs/lab-notes.md); not measured on our stick.
+const FAR_WAIT: u64 = 57;
+
 pub struct Machine {
     pub mem: Vec<u8>,
+    /// The memory outside the slices, as far as something was put there. Cores only read it.
+    pub far: Vec<u8>,
     pub cores: Vec<Core>,
     pub now: u64,
     /// Bytes loaded and stored per 128 KiB slice.
@@ -332,6 +340,7 @@ struct Effects {
 /// The rest of the machine, as a packet of one core sees it.
 struct Around<'a> {
     mem: &'a mut [u8],
+    far: &'a [u8],
     now: u64,
     traffic: &'a mut [u64; 16],
     wait: Option<Wait>,
@@ -344,6 +353,7 @@ impl Machine {
     pub fn new(cores: usize) -> Self {
         Machine {
             mem: vec![0; CMX_BYTES],
+            far: vec![],
             cores: (0..cores).map(|n| Core::new(Some(n))).collect(),
             now: 0,
             traffic: [0; 16],
@@ -367,6 +377,12 @@ impl Machine {
     }
 
     pub fn put(&mut self, at: u32, bytes: &[u8]) {
+        if at >= FAR {
+            let a = (at - FAR) as usize;
+            self.far.resize(self.far.len().max(a + bytes.len()), 0);
+            self.far[a..a + bytes.len()].copy_from_slice(bytes);
+            return;
+        }
         let a = (at - CMX) as usize;
         self.mem[a..a + bytes.len()].copy_from_slice(bytes);
         self.code[a.saturating_sub(16)..a + bytes.len()].fill(0);
@@ -456,8 +472,8 @@ impl Machine {
             return Ok(());
         }
         c.free_at = now + 1;
-        let Machine { mem, now, traffic, wait, ports, code, decoded, effects, .. } = self;
-        run_packet(c, &decoded[k], effects, &mut Around { mem, now: *now, traffic, wait: *wait, ports, code, decoded })
+        let Machine { mem, far, now, traffic, wait, ports, code, decoded, effects, .. } = self;
+        run_packet(c, &decoded[k], effects, &mut Around { mem, far, now: *now, traffic, wait: *wait, ports, code, decoded })
     }
 }
 
@@ -530,7 +546,7 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
             Do::ClampAb => set(0, pick(&pick(&whole(c, 0)?, &whole(c, 1)?, true), &whole(c, 2)?, false)),
             Do::Copy => set(0, whole(c, 1)?),
             Do::IntToHalf => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::from_f32(h as i16 as f32)))),
-            Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).round_ties_even() as i16 as u16))),
+            Do::HalfToInt => set(0, vector(halves(&whole(c, 1)?).map(|h| f16::to_f32(h).trunc() as i16 as u16))),
             Do::HalfToByte => {
                 let h = halves(&whole(c, 1)?);
                 let mut v = [0; 16];
@@ -561,12 +577,18 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                 let base = int_at(c, 1)?;
                 let at = base.wrapping_add(match how { 2 => a.args[2] as u32, 3 => int_at(c, 2)?, _ => 0 });
                 let size = if m == Mem::Word { 4 } else { 8 };
-                let p = at.checked_sub(CMX).map(|a| a as usize).filter(|a| a + size <= CMX_BYTES).ok_or_else(|| format!("{}: address {at:#010x}", name()))?;
+                let load = matches!(a.what, Do::Load(..));
+                let far = at.checked_sub(FAR).map(|a| a as usize).filter(|a| load && a + size <= all.far.len());
+                let p = if far.is_some() { far } else { at.checked_sub(CMX).map(|a| a as usize).filter(|a| a + size <= CMX_BYTES) }.ok_or_else(|| format!("{}: address {at:#010x}", name()))?;
                 if p % size != 0 {
                     return Err(format!("{}: address {at:#010x} is not a multiple of {size}", name()));
                 }
-                all.traffic[p >> 17] += size as u64;
-                if let Some(w) = all.wait {
+                if far.is_some() {
+                    c.resume = c.resume.max(all.now + 1) + FAR_WAIT;
+                } else {
+                    all.traffic[p >> 17] += size as u64;
+                }
+                if let Some(w) = all.wait.filter(|_| far.is_none()) {
                     let (port, asked) = (&mut all.ports[p / w.part], all.now as f64);
                     let served = port.max(asked);
                     *port = served + w.access;
@@ -587,7 +609,7 @@ fn run_packet(c: &mut Core, packet: &Decoded, e: &mut Effects, all: &mut Around)
                     e.stores.push((p as u32, raw, size));
                     continue;
                 }
-                let raw = &all.mem[p..p + size];
+                let raw = if far.is_some() { &all.far[p..p + size] } else { &all.mem[p..p + size] };
                 let mut v = [0u8; 16];
                 let wide = |f: &dyn Fn(u8) -> u16| vector(std::array::from_fn(|k| f(raw[k])));
                 match m {

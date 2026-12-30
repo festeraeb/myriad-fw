@@ -1,6 +1,7 @@
 ; convolution, 16-bit input, 2-bit weights: 92 cycles for 4 pixels x 8 outputs x 16 inputs
 conv_h2:
     iau.add i0 i16 i17
+    nop 1
     lsu0.ldo.32 i18 i0 84 | lsu1.ldo.32 i19 i0 80
     nop 6
     iau.shri.u32 i31 i19 16
@@ -16,11 +17,13 @@ conv_h2_fresh:
     lsu0.ldo.32 i8 i16 76 | iau.shri.u32 i9 i17 1
     nop 6
     iau.add i8 i8 i9
-    lsu0.ld.32 i3 i8 | lsu1.ldo.32 i2 i16 40
+    nop 1
+    lsu0.ldo.32 i3 i8 0 | lsu1.ldo.32 i2 i16 40
     lsu0.ldo.32 i7 i16 56 | iau.shli i0 i31 2
     nop 5
     iau.add i2 i2 i0
-    lsu0.ld.32 i2 i2 | lsu1.ldil i4 49344 | iau.add i7 i7 i7
+    nop 1
+    lsu0.ldo.32 i2 i2 0 | lsu1.ldil i4 49344 | iau.add i7 i7 i7
     lsu0.ldih i4 49344 | lsu1.ldil i5 0
     lsu0.ldih i5 0
     nop 4
@@ -75,7 +78,8 @@ conv_h2_piece:
     lsu0.ldo.32 i8 i16 76 | iau.shri.u32 i9 i17 1
     nop 6
     iau.add i8 i8 i9
-    lsu0.ld.32 i25 i8 | iau.mul i6 i6 i19
+    nop 1
+    lsu0.ldo.32 i25 i8 0 | iau.mul i6 i6 i19
     iau.mul i7 i7 i19
     iau.mul i11 i11 i31
     iau.mul i12 i12 i31
@@ -99,8 +103,10 @@ conv_h2_piece:
     cmu.cpvv v23 v28
     cmu.cpvv v24 v28
     cmu.cpvv v25 v28 | lsu0.ldil i24 lo:conv_h2_n
-    cmu.cmz.i32 i28 | lsu0.ldih i24 hi:conv_h2_n
+    lsu0.ldih i24 hi:conv_h2_n
     nop 2
+    nop 1
+    cmu.cmz.i32 i28
     peu.pc1c neq | bru.bra conv_h2_more
     nop 6
     lsu0.ldil i24 lo:conv_h2_l
@@ -365,5 +371,6 @@ conv_h2_same:
 conv_h2_done:
     lsu0.ldil i0 lo:next
     lsu0.ldih i0 hi:next
+    nop 2
     bru.jmp i0
     nop 6

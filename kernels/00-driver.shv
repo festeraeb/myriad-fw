@@ -6,20 +6,24 @@ stop:
 ; walks through the records: word 0 is the distance from `stop` to the program of a record, word 1 its size in bytes
 start:
     iau.addi i16 i18 0
+    nop 1
     lsu0.ldo.32 i0 i16 0 | lsu1.ldil i2 lo:stop
     lsu0.ldih i2 hi:stop
     nop 5
     iau.add i0 i0 i2
+    nop 2
     bru.jmp i0
     nop 6
 next:
     lsu0.ldo.32 i1 i16 4
     nop 6
     iau.add i16 i16 i1
+    nop 1
     lsu0.ldo.32 i0 i16 0 | lsu1.ldil i2 lo:stop
     lsu0.ldih i2 hi:stop
     nop 5
     iau.add i0 i0 i2
+    nop 2
     bru.jmp i0
     nop 6
 .align 16
@@ -32,7 +36,8 @@ wait:
     lsu0.ldo.32 i2 i16 8 | lsu1.ldo.32 i3 i16 12 | iau.shri.u32 i0 i17 1
     nop 6
     iau.add i0 i0 i2
-    lsu0.st.32 i3 i0
+    nop 1
+    lsu0.sto.32 i3 i0 0
 wait_more:
     lsu0.ldo.32 i4 i2 0 | lsu1.ldo.32 i5 i2 4
     lsu0.ldo.32 i6 i2 8 | lsu1.ldo.32 i7 i2 12
@@ -57,5 +62,6 @@ wait_more:
     nop 6
     lsu0.ldil i0 lo:next
     lsu0.ldih i0 hi:next
+    nop 2
     bru.jmp i0
     nop 6

@@ -83,6 +83,11 @@ fn steps(weights: &[f32], bits: u32) -> Option<f32> {
 /// Number under which the rooms for unpacked weights are kept among the weights.
 const ROOMS: usize = usize::MAX;
 
+/// The memory outside the slices, 512 MB. It answers only after it was started.
+pub const FAR: u32 = 0x8000_0000;
+pub const FAR_END: u32 = 0xA000_0000;
+pub const FAR_TABLES: u32 = 0x9000_0000;
+
 /// Memory handed out from one end to the other.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -131,6 +136,10 @@ pub struct Writer<'a> {
     /// Cycles of work given to every SHAVE since the last wait.
     pub load: [u64; SHAVES],
     pub waits: u32,
+    /// Where the next weights go in the memory outside the slices.
+    pub far: u32,
+    /// Tables there, behind all weights: what a kernel reads once for every block.
+    pub far_tables: Room,
     /// Layers with weights of 4, 2 or 1 bits: how many bits.
     pub packed: BTreeMap<usize, u32>,
 }
@@ -174,6 +183,8 @@ impl<'a> Writer<'a> {
             programs: BTreeSet::new(),
             load: [0; SHAVES],
             waits: 0,
+            far: FAR,
+            far_tables: Room { from: FAR_TABLES, to: FAR_END },
             packed: BTreeMap::new(),
         }
     }
@@ -184,6 +195,19 @@ impl<'a> Writer<'a> {
             return Ok(at);
         }
         let at = self.tables.take(bytes.len(), 16, what)?;
+        self.keep(at, bytes, what)
+    }
+
+    /// The same in the memory outside the slices.
+    fn far_table(&mut self, bytes: Vec<u8>, what: &str) -> R<u32> {
+        if let Some(&at) = self.known.get(&bytes) {
+            return Ok(at);
+        }
+        let at = self.far_tables.take(bytes.len(), 16, what)?;
+        self.keep(at, bytes, what)
+    }
+
+    fn keep(&mut self, at: u32, bytes: Vec<u8>, what: &str) -> R<u32> {
         *self.used.entry(what.into()).or_default() += bytes.len();
         self.known.insert(bytes.clone(), at);
         self.parts.push((at, bytes));
@@ -289,9 +313,10 @@ impl<'a> Writer<'a> {
     }
 
     /// One convolution over `h` x `w` output pixels. `layer`: number under which its weights are kept; `small`: weights of
-    /// 1 byte, or of 4, 2 or 1 bits if all of them can be written so without a change and `pack` is set.
+    /// 1 byte, or of 4, 2 or 1 bits if all of them can be written so without a change and `pack` is set. `far`: they lie in
+    /// the memory outside the slices.
     #[allow(clippy::too_many_arguments)]
-    pub fn conv(&mut self, layer: usize, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights, small: bool, pack: bool) -> R<()> {
+    pub fn conv(&mut self, layer: usize, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights, small: bool, pack: bool, far: bool) -> R<()> {
         // the input values of a window, 8 per vector, and where each vector lies from the first pixel of the window
         let size = src.size() as usize;
         let values = src.pixel as usize / size;
@@ -343,8 +368,9 @@ impl<'a> Writer<'a> {
         });
         let (bits, unit) = match grid {
             Some((bits, u)) => (Some(bits), u),
-            None => (None, unit),
+            None => ((far && small).then_some(8), unit),
         };
+        let far = far && bits.is_some();
         let mut constants = vec![];
         for o in 0..outs {
             let f = |g: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * o + l < k.outs { g(8 * o + l) } else { 0.0 }).collect::<Vec<f32>>();
@@ -364,7 +390,9 @@ impl<'a> Writer<'a> {
         };
         let mut rooms = 0;
         if let Some(b) = bits {
-            self.packed.insert(layer, b);
+            if b < 8 {
+                self.packed.insert(layer, b);
+            }
             let most = self.sizes.get(&ROOMS).map_or(0, |s| s.1).max(128 * blocks);
             self.sizes.insert(ROOMS, (SHAVES, most));
             let at = self.placed.get(&ROOMS).cloned().unwrap_or_else(|| (0..SHAVES as u32).map(|n| 0xC000_0000 + n).collect());
@@ -374,13 +402,23 @@ impl<'a> Writer<'a> {
         }
         // the first time only the size is of interest: the place is chosen when all sizes are known. Until then numbers that
         // no other table can hold, so that the tables take the same room both times.
-        self.sizes.insert(layer, (outs, bytes));
-        let places = self.placed.get(&layer).cloned().unwrap_or_else(|| (0..outs as u32).map(|o| 0x8000_0000 + layer as u32 * 1024 + o).collect());
-        if self.placed.contains_key(&layer) && self.written.insert(layer) {
+        let places: Vec<u32> = if far {
+            if !self.placed.contains_key(&layer) {
+                let mut room = Room { from: self.far, to: FAR_TABLES };
+                let at = (0..outs).map(|_| room.take(bytes, 16, "weights outside the slices")).collect::<R<_>>()?;
+                self.far = room.from;
+                self.placed.insert(layer, at);
+            }
+            self.placed[&layer].clone()
+        } else {
+            self.sizes.insert(layer, (outs, bytes));
+            self.placed.get(&layer).cloned().unwrap_or_else(|| (0..outs as u32).map(|o| 0x4000_0000 + layer as u32 * 1024 + o).collect())
+        };
+        if self.code.is_some() && self.placed.contains_key(&layer) && self.written.insert(layer) {
             let inputs = || vectors.iter().flat_map(|v| v.1.iter().copied());
             for (o, at) in places.iter().enumerate() {
                 let mut b: Vec<u8> = vec![];
-                if let Some(bits) = bits {
+                if let Some(bits) = bits.filter(|b| *b < 8) {
                     // four weights 8 bits apart in every word: first the ones that need no shift to the top of their byte
                     let all: Vec<u8> = inputs().flat_map(|i| (0..8).map(move |l| (l, i))).map(|(l, i)| weight(8 * o + l, i).round_ties_even() as i8 as u8).collect();
                     for w in all.chunks_exact(32 / bits as usize) {
@@ -400,25 +438,18 @@ impl<'a> Writer<'a> {
         put_words(&mut t, places);
         let places = self.table(t, "addresses of weights")?;
 
-        let program = match (src.bytes, bits, small) {
-            (false, Some(4), _) => "conv_h4",
-            (false, Some(2), _) => "conv_h2",
-            (false, Some(_), _) => "conv_h1",
-            (true, Some(4), _) => "conv_b4",
-            (true, Some(2), _) => "conv_b2",
-            (true, Some(_), _) => "conv_b1",
-            (false, None, false) => "conv_hh",
-            (false, None, true) => "conv_hb",
-            (true, None, false) => "conv_bh",
-            (true, None, true) => "conv_bb",
+        let kind = match bits {
+            Some(b) => format!("{b}{}", if far { "f" } else { "" }),
+            None => if small { "b" } else { "h" }.into(),
         };
+        let program = format!("conv_{}{kind}", if src.bytes { "b" } else { "h" });
         for c in cover(h, w, 4) {
             let (sources, positions, groups) = self.positions(c, w, 4, 4, win, src, dst)?;
             let s0 = src.at.wrapping_add(src.offset(win.top + (c.first * win.sh) as i64, win.left) as u32);
             let d0 = dst.at.wrapping_add(dst.offset(c.first as i64, 0) as u32);
             let per = c.pieces * groups;
             let own = self.share(outs * per, (92 * blocks) as u64).map(|(u, count)| [u / per, u % per / groups, u % groups, count]);
-            self.record(program, &[
+            self.record(&program, &[
                 s0, d0, sources, positions, groups as u32,
                 (c.rows * win.sh) as u32 * src.row, c.rows as u32 * dst.row, c.pieces as u32,
                 places, 0, 128 * blocks as u32, table, blocks as u32, constants, 32, 16, limits, rooms,
@@ -462,7 +493,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Depthwise convolution up to 3x3; `at` of the weights is asked with input 0.
-    pub fn depthwise(&mut self, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights) -> R<()> {
+    pub fn depthwise(&mut self, src: &View, dst: &View, h: usize, w: usize, win: &Windows, k: &Weights, far: bool) -> R<()> {
         let mut t = vec![];
         for b in 0..k.outs.div_ceil(8) {
             let lanes = |f: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * b + l < k.outs { f(8 * b + l) } else { 0.0 }).collect::<Vec<f32>>();
@@ -472,7 +503,7 @@ impl<'a> Writer<'a> {
             }
             put_halves(&mut t, lanes(&|o| k.bias[o] * k.scale.1));
         }
-        let constants = self.table(t, "weights of a depthwise layer")?;
+        let constants = if far { self.far_table(t, "weights of depthwise layers outside the slices")? } else { self.table(t, "weights of a depthwise layer")? };
         let limits = self.limits(k.lo * k.scale.1, k.hi * k.scale.1, 1.0)?;
         self.pixels("dw9", 17, src, dst, k.outs, h, w, win, (constants, 160), limits)
     }
@@ -602,6 +633,7 @@ pub(crate) mod tests {
         bytes: bool,
         small: bool,
         bits: Option<u32>,
+        far: bool,
     }
 
     fn check(c: &Case, seed: u64) -> String {
@@ -633,11 +665,11 @@ pub(crate) mod tests {
         let at = |o: usize, i: usize, y: usize, x: usize| weights[((o * c.ins + i) * c.win.kh + y) * c.win.kw + x];
         let ws = Weights { ins: c.ins, outs: c.outs, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.5, hi: 1.0 };
         let mut w = Writer::new(None, tables(&k));
-        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true).unwrap();
+        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true, c.far).unwrap();
         assert_eq!(w.packed.get(&0).copied(), c.bits);
         w.place_weights(slices_for_weights(&k)).unwrap();
         w = Writer { placed: w.placed, ..Writer::new(Some(&k), tables(&k)) };
-        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true).unwrap();
+        w.conv(0, &src, &dst, c.h, c.w, &c.win, &ws, c.small, true, c.far).unwrap();
         assert_eq!(w.packed.get(&0).copied(), c.bits);
         let work: u64 = w.records.chunks_exact(RECORD_BYTES as usize).map(|r| (0..12).map(|n| u16::from_le_bytes([r[OWN as usize + 4 + 8 * n], r[OWN as usize + 5 + 8 * n]]) as u64).max().unwrap()).sum();
         let cycles = finish(w, &mut m);
@@ -692,28 +724,28 @@ pub(crate) mod tests {
         let one = Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 };
         let three = Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 };
         let mut cases = vec![];
-        for b in [4, 2, 1] {
-            let bits = Some(b);
+        for (b, far) in [(4, false), (2, false), (1, false), (8, true), (4, true), (2, true), (1, true)] {
+            let bits = (b < 8).then_some(b);
             cases.extend([
-                Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: true, bits },
-                Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits },
-                Case { ins: 48, outs: 100, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: true, bits },
-                Case { ins: 16, outs: 40, h: 13, w: 13, win: three, pixel: 32, bytes: false, small: true, bits },
+                Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: true, bits, far },
+                Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits, far },
+                Case { ins: 48, outs: 100, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: true, bits, far },
+                Case { ins: 16, outs: 40, h: 13, w: 13, win: three, pixel: 32, bytes: false, small: true, bits, far },
                 // one block of outputs for all SHAVEs, and many of them for each
-                Case { ins: 16, outs: 8, h: 24, w: 24, win: three, pixel: 32, bytes: false, small: true, bits },
-                Case { ins: 64, outs: 256, h: 1, w: 1, win: one, pixel: 128, bytes: false, small: true, bits },
+                Case { ins: 16, outs: 8, h: 24, w: 24, win: three, pixel: 32, bytes: false, small: true, bits, far },
+                Case { ins: 64, outs: 256, h: 1, w: 1, win: one, pixel: 128, bytes: false, small: true, bits, far },
             ]);
             if b > 1 {
                 // places without an input need a zero
-                cases.push(Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits });
-                cases.push(Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits });
+                cases.push(Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits, far });
+                cases.push(Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits, far });
             }
         }
-        cases.push(Case { ins: 8, outs: 16, h: 12, w: 12, win: Windows { kh: 2, kw: 1, ..one }, pixel: 8, bytes: true, small: true, bits: Some(1) });
+        cases.push(Case { ins: 8, outs: 16, h: 12, w: 12, win: Windows { kh: 2, kw: 1, ..one }, pixel: 8, bytes: true, small: true, bits: Some(1), far: false });
         std::thread::scope(|s| {
-            let done: Vec<_> = cases.iter().enumerate().map(|(k, c)| (c.bits, s.spawn(move || check(c, 777 + k as u64)))).collect();
-            for (b, t) in done {
-                println!("{} bits: {}", b.unwrap(), t.join().unwrap());
+            let done: Vec<_> = cases.iter().enumerate().map(|(k, c)| (c.bits.unwrap_or(8), c.far, s.spawn(move || check(c, 777 + k as u64)))).collect();
+            for (b, far, t) in done {
+                println!("{b} bits{}: {}", if far { " from far" } else { "" }, t.join().unwrap());
             }
         });
     }
@@ -724,18 +756,18 @@ pub(crate) mod tests {
         let three = Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 };
         let cases = [
             // one block of 16 inputs, two, three; more SHAVEs than groups of pixels; rests of 1, 2, 3 pixels
-            Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: false, bits: None },
-            Case { ins: 8, outs: 16, h: 5, w: 5, win: one, pixel: 16, bytes: false, small: true, bits: None },
-            Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits: None },
-            Case { ins: 48, outs: 40, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: false, bits: None },
+            Case { ins: 16, outs: 8, h: 1, w: 4, win: one, pixel: 32, bytes: false, small: false, bits: None, far: false },
+            Case { ins: 8, outs: 16, h: 5, w: 5, win: one, pixel: 16, bytes: false, small: true, bits: None, far: false },
+            Case { ins: 32, outs: 24, h: 3, w: 6, win: one, pixel: 64, bytes: false, small: true, bits: None, far: false },
+            Case { ins: 48, outs: 40, h: 7, w: 9, win: one, pixel: 96, bytes: false, small: false, bits: None, far: false },
             // part of a joined tensor, outputs that do not fill a vector
-            Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits: None },
-            Case { ins: 8, outs: 16, h: 13, w: 13, win: three, pixel: 16, bytes: false, small: true, bits: None },
-            Case { ins: 16, outs: 100, h: 6, w: 7, win: three, pixel: 32, bytes: false, small: false, bits: None },
+            Case { ins: 24, outs: 10, h: 4, w: 11, win: one, pixel: 80, bytes: false, small: true, bits: None, far: false },
+            Case { ins: 8, outs: 16, h: 13, w: 13, win: three, pixel: 16, bytes: false, small: true, bits: None, far: false },
+            Case { ins: 16, outs: 100, h: 6, w: 7, win: three, pixel: 32, bytes: false, small: false, bits: None, far: false },
             // pictures of 1 byte per value, 4 and 8 per pixel
-            Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits: None },
-            Case { ins: 3, outs: 8, h: 23, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: false, bits: None },
-            Case { ins: 1, outs: 8, h: 28, w: 28, win: Windows { kh: 5, kw: 5, top: -2, left: -2, ..one }, pixel: 8, bytes: true, small: false, bits: None },
+            Case { ins: 3, outs: 8, h: 40, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: true, bits: None, far: false },
+            Case { ins: 3, outs: 8, h: 23, w: 24, win: Windows { sh: 2, sw: 2, top: 0, left: 0, ..three }, pixel: 4, bytes: true, small: false, bits: None, far: false },
+            Case { ins: 1, outs: 8, h: 28, w: 28, win: Windows { kh: 5, kw: 5, top: -2, left: -2, ..one }, pixel: 8, bytes: true, small: false, bits: None, far: false },
         ];
         std::thread::scope(|s| {
             let done: Vec<_> = cases.iter().enumerate().map(|(k, c)| s.spawn(move || check(c, 12345 + k as u64))).collect();
@@ -783,7 +815,7 @@ pub(crate) mod tests {
                 let at = |o: usize, _: usize, y: usize, x: usize| weights[(o * 3 + y) * 3 + x];
                 let mut wr = Writer::new(Some(&k), tables(&k));
                 if kind == "dw9" {
-                    wr.depthwise(&src, &dst, h, w, &win, &Weights { ins: 1, outs: c, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.0, hi: 0.9 }).unwrap();
+                    wr.depthwise(&src, &dst, h, w, &win, &Weights { ins: 1, outs: c, at: &at, bias: &bias, scale: (1.0, 0.5), lo: -1.0, hi: 0.9 }, false).unwrap();
                 } else {
                     wr.largest(&src, &dst, c, h, w, &win).unwrap();
                 }

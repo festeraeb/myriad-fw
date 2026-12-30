@@ -8,8 +8,9 @@
 #            id is ix iy: the same for integer registers (iy: written in part); u s: number, signed number;
 #            z: eight lane numbers; c: condition; l: label; n: filled in by the assembler
 #
-# Forms and field positions: checked on our stick unless spec section 18 says otherwise. The list of forms comes from
-# npunlock-work (MIT), whose author read them out of the vendor's assembler; no vendor code is used here.
+# Forms and field positions: 44 forms were run on our stick (spec 18.1); what no run there has shown yet stands in spec 18.4, and
+# `shave12 trial` tries every form the kernels use. The list of forms comes from npunlock-work (MIT), whose author read them out
+# of the vendor's assembler; no vendor code is used here.
 
 # packets of two units that have a short header: code, first unit, second unit. All others use the header that names every unit.
 pair 1 vau cmu
