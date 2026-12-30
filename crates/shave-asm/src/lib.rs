@@ -7,8 +7,13 @@
 //! Form of a one-unit packet, little endian: low 4 bits say which pair of units, then two 2-bit sizes, then the body.
 #![forbid(unsafe_code)]
 
+pub mod asm;
+pub mod f16;
+pub mod isa;
 pub mod model;
 pub mod programs;
+pub mod sched;
+pub mod sim;
 
 /// Integer register i0..i31.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

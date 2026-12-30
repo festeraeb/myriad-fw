@@ -72,6 +72,13 @@ impl<L: Link> Monitor<L> {
         self.word(&request(b'P', &[at]))
     }
 
+    pub fn poke(&mut self, at: u32, value: u32) -> R<()> {
+        match self.word(&request(b'W', &[at, value]))? {
+            v if v == value => Ok(()),
+            v => Err(format!("writing {at:#010x}: the monitor answers {v:#010x}")),
+        }
+    }
+
     /// Load into the monitor's scratch window.
     pub fn load(&mut self, at: u32, words: &[u32]) -> R<()> {
         for (i, piece) in words.chunks(LOAD / 4).enumerate() {
@@ -159,6 +166,18 @@ impl<L: Link> Monitor<L> {
             OK => self.dump(RESULT, 32),
             code => Err(format!("reading the registers of SHAVE {n}: {}", name(code))),
         }
+    }
+
+    /// Words of the register block of SHAVE `n`.
+    pub fn block(&mut self, n: u32, offset: u32, words: u32) -> R<Vec<u32>> {
+        self.call_with(&[offset, words], OP_GET_BLOCK, n)?;
+        self.dump(RESULT, words)
+    }
+
+    pub fn set_block(&mut self, n: u32, offset: u32, words: &[u32]) -> R<()> {
+        let mut p = vec![offset, words.len() as u32];
+        p.extend(words);
+        self.call_with(&p, OP_SET_BLOCK, n)
     }
 
     /// Hand the jobs over; [`Self::start`] runs them as often as wanted.

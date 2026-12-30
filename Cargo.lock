@@ -11,6 +11,13 @@ name = "shave-ctl"
 version = "0.1.0"
 
 [[package]]
+name = "shave-nn"
+version = "0.1.0"
+dependencies = [
+ "shave-asm",
+]
+
+[[package]]
 name = "shave12"
 version = "0.1.0"
 dependencies = [

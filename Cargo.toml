@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/shave-ctl", "crates/shave-asm", "host"]
+members = ["crates/shave-ctl", "crates/shave-asm", "crates/shave-nn", "host"]
 exclude = ["fw"]
 resolver = "2"
 

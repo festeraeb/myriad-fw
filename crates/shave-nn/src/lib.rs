@@ -1,0 +1,9 @@
+//! Small image networks on the 12 SHAVEs of a Myriad 2, from an ONNX file to the work list the firmware runs.
+#![forbid(unsafe_code)]
+
+pub mod compile;
+pub mod kernels;
+pub mod net;
+pub mod onnx;
+pub mod plan;
+pub mod run;

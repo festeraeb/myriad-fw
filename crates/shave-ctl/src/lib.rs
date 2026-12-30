@@ -88,6 +88,13 @@ pub const OP_GET_REGS: u32 = 6;
 /// arg = rounds, PARAM = jobs, wait limit, one after the other (1) or together (0), then [`JOB_WORDS`] per job.
 pub const OP_RUN: u32 = 7;
 
+/// arg = SHAVE, PARAM = offset in its register block, words: copied to RESULT.
+pub const OP_GET_BLOCK: u32 = 8;
+/// arg = SHAVE, PARAM = offset in its register block, words, then the words.
+pub const OP_SET_BLOCK: u32 = 9;
+/// Largest block of the two operations above.
+pub const BLOCK_WORDS: u32 = 128;
+
 pub const HELLO: u32 = 0x5348_5631;
 /// The host passes this only when it was started with --power-on.
 pub const POWER_KEY: u32 = 0x504F_5752;
@@ -360,6 +367,19 @@ pub fn dispatch(b: &mut impl Bus, op: u32, arg: u32) -> u32 {
                 b.wr(shave(arg) + sreg::CTRL, CTRL_HALT);
             }
             for i in 0..32 {
+                let v = b.rd(from + 4 * i);
+                b.wr(to + 4 * i, v);
+            }
+            OK
+        }
+        OP_GET_BLOCK | OP_SET_BLOCK => {
+            let (off, words) = (b.rd(PARAM), b.rd(PARAM + 4));
+            if arg >= SHAVES || off & 3 != 0 || !(0x1000..0x2000).contains(&off) || words > BLOCK_WORDS {
+                return E_ARG;
+            }
+            let regs = shave(arg) + off;
+            let (from, to) = if op == OP_SET_BLOCK { (PARAM + 8, regs) } else { (regs, RESULT) };
+            for i in 0..words {
                 let v = b.rd(from + 4 * i);
                 b.wr(to + 4 * i, v);
             }

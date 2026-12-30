@@ -1,0 +1,10 @@
+[package]
+name = "shave-nn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Reads a small image network (ONNX) and turns it into work for the 12 SHAVEs of a Myriad 2"
+
+[dependencies]
+shave-asm = { path = "../shave-asm" }

@@ -5,8 +5,10 @@
 //!   shave12 run STREAM PAYLOAD [--power-on] [--until a..e]
 //!   shave12 model [--power-on] [--islands-on] [--until a..e]    the same stages against the model, no stick
 //!   shave12 socket PATH PAYLOAD [..]                   the same against an emulator on a socket (tools/check_leon.py)
+//!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
 
 mod chip;
+mod lab;
 mod link;
 mod monitor;
 mod stages;
@@ -46,7 +48,7 @@ fn stick_in_rom() -> R<std::path::PathBuf> {
     usb::find(ROM).pop().ok_or("no Movidius stick on this machine".into())
 }
 
-fn on_the_stick(stream: &str, payload: &str, o: &stages::Options) -> R<()> {
+fn on_the_stick(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<Usb>) -> R<()>) -> R<()> {
     let (stream, payload) = (read(stream)?, read(payload)?);
     let rom = stick_in_rom()?;
     println!("stick in its boot ROM: {}", rom.display());
@@ -61,7 +63,7 @@ fn on_the_stick(stream: &str, payload: &str, o: &stages::Options) -> R<()> {
     let result = match m.link.ask(&hello) {
         Ok(back) if back == hello => m.install(&to_words(&payload)).and_then(|()| {
             println!("LEON program loaded and answering\n");
-            stages::run(&mut m, o)
+            work(&mut m)
         }),
         Ok(_) => Err("the monitor does not echo what we send".into()),
         Err(e) => Err(e),
@@ -95,7 +97,8 @@ fn main() -> ExitCode {
             (|| write(image, &link::link(&read(object)?, number(base)?, first)?))()
         }
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)))(),
-        ["run", stream, payload, ..] => on_the_stick(stream, payload, &o),
+        ["run", stream, payload, ..] => on_the_stick(stream, payload, |m| stages::run(m, &o)),
+        ["lab", stream, payload, ..] => on_the_stick(stream, payload, |m| lab::run(m, o.power)),
         ["socket", path, payload, ..] => {
             println!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));
