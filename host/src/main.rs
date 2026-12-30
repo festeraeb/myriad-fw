@@ -13,8 +13,8 @@
 //!   shave12 speed STREAM PAYLOAD                       waiting times of the memory (host/src/speed.rs)
 //!   shave12 manners MONITOR                            the monitor as built, in the model, with odd requests (host/src/leon.rs)
 //!
-//! At the end the SHAVEs are halted and the chip is reset, so the next network finds it as after its boot. `--power-off` also
-//! switches the SHAVEs off before the reset; that was not tried on the chip yet.
+//! At the end the SHAVEs are halted and switched off, then the chip is reset, so the next network finds it as after its boot.
+//! With `--stay-powered` they are only halted.
 //!
 //! For `run`, `lab`, `look`, `net`, `raw`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
@@ -41,7 +41,7 @@ fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<AnyLink
 }
 
 fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
-    s.power_off = std::env::args().any(|a| a == "--power-off");
+    s.power_off = !std::env::args().any(|a| a == "--stay-powered");
     let done = work(&mut s.m);
     let quiet = s.quiet();
     done.and(quiet).and_then(|()| s.faults())
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
             None => return usage(),
         }
     }
-    let known = |a: &&str| matches!(*a, "-" | "--power-on" | "--power-off" | "--islands-on" | "--until");
+    let known = |a: &&str| matches!(*a, "-" | "--power-on" | "--stay-powered" | "--islands-on" | "--until");
     if args.iter().any(|a| a.starts_with('-') && !known(a)) {
         return usage();
     }

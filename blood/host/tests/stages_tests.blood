@@ -54,10 +54,10 @@ test "stages a to d send what the Rust tool sends and print what it prints" {
         let list = recorded("run")?
         let text = std.sys.Fs.read_text("tests/rust/run.txt")?
         provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
-            talk(loaded(list), false, .Stages { power: true, until: "d" })?
+            talk(loaded(list), true, .Stages { power: true, until: "d" })?
             assert Told.verdict() == ""
             let printed = std.sys.Stdio.Capture.stdout_text()?
-            assert printed.starts_with("LEON program loaded") && printed.ends_with("STAGE d  PASS\n\n12 SHAVEs halted\n") && text.contains(printed)
+            assert printed.starts_with("LEON program loaded") && printed.ends_with("STAGE d  PASS\n\n12 SHAVEs halted and switched off\n") && text.contains(printed)
         }
     }
 }
@@ -69,7 +69,7 @@ test "the lab sends what the Rust tool sends and prints what it prints" {
         let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
         provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
             std.sys.Stdio.Capture.feed_text(lines)
-            talk(loaded(list), false, .Lab { power: true })?
+            talk(loaded(list), true, .Lab { power: true })?
             assert Told.verdict() == ""
             let printed = std.sys.Stdio.Capture.stdout_text()?
             assert printed.starts_with("LEON program loaded") && printed.contains("\nadd ok i5=7000a080\n") && text.contains(printed)
@@ -85,7 +85,7 @@ test "a wrong answer of the chip is a NO, and the run fails" {
         while list[k].request != command('C', [LOW.payload, OP_GET_REGS, 0]) { k += 1 }
         list[k + 1].reply[4 * 5] += 1
         provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
-            let failure = why(try talk(loaded(list), false, .Stages { power: true, until: "d" }))
+            let failure = why(try talk(loaded(list), true, .Stages { power: true, until: "d" }))
             assert failure == "stage b failed: the MA2450 reads these differently: IAU.ADD i5 i6 i7"
             let printed = std.sys.Stdio.Capture.stdout_text()?
             assert printed.contains("  NO  IAU.ADD i5 i6 i7 does what we think: i5=0xe00140d1 (halt reason ")
@@ -165,7 +165,7 @@ test "every step of the stages can say no" {
             let list = whole.clone()
             let _ = change(mut list, one)
             provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
-                assert why(try talk(loaded(whole), false, stages("d"))) == "stage $words"
+                assert why(try talk(loaded(whole), true, stages("d"))) == "stage $words"
             }
         }
     }
@@ -187,7 +187,7 @@ test "a probe that does not stop in time is a NO" {
         // stage b goes on to its end; stage c would begin with the key for the power
         let end = call_number(list, OP_BRING_UP, 1, 0) - 1
         provide { Replay(cut_short(list, end, 4)), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
-            assert why(try talk(loaded(whole), false, stages("d"))) == "stage b failed: the MA2450 reads these differently: NOP 1 to 8"
+            assert why(try talk(loaded(whole), true, stages("d"))) == "stage b failed: the MA2450 reads these differently: NOP 1 to 8"
             assert Told.verdict() == ""
             assert std.sys.Stdio.Capture.stdout_text()?.contains(
                 "  NO  NOP 1 to 8 does what we think: 7 of 8, first wrong NOP 1 [00]: nothing changed (did not stop where it should, halt reason ")
@@ -204,7 +204,7 @@ test "the lab says when code does not stop, and resets the SHAVE" {
         let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
         provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
             std.sys.Stdio.Capture.feed_text(lines)
-            talk(loaded(whole), false, .Lab { power: true })?
+            talk(loaded(whole), true, .Lab { power: true })?
             assert Told.verdict() == ""
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\nadd NOSTOP reason=0x3f000 pc=0x70000110 i5=7000a080\n")
         }
@@ -212,7 +212,7 @@ test "the lab says when code does not stop, and resets the SHAVE" {
 }
 
 /// The recording ends with the echo, the parameter, the halt and its answer: a map of the SHAVEs that were halted.
-test "at the end the SHAVEs are halted, and with --power-off switched off" {
+test "at the end the SHAVEs are halted and switched off, with --stay-powered only halted" {
     provide { std.sys.Host, Libm } {
         let whole = recorded("lab")?
         let lines = std.sys.Fs.read_text("tests/rust/lab.in")?

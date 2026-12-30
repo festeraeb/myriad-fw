@@ -253,7 +253,7 @@ pub fn decode(code: &[u8]) -> Result<(Packet, usize), String> {
     let mut ops = vec![];
     for (u, size) in list.into_iter().filter(|&(_, s)| s != 0) {
         let bits = u.bits(size);
-        let body = (w >> at & ((1 << bits) - 1)) as u64;
+        let body = (w.checked_shr(at).unwrap_or(0) & ((1 << bits) - 1)) as u64;
         at += bits;
         let table = if u == Lsu1 { Lsu0 } else { u };
         let fits = |f: &Form| f.unit == table && f.size == size && (body << 8) & f.fixed == f.word & f.fixed & !0xFF;

@@ -10,8 +10,8 @@
 /// The assembler checks the packet, not the timing: that is what the model is for (Rust, crates/shave-asm/src/sim.rs).
 namespace asm
 
-/// Conditions by number.
-pub const CONDITIONS: [str; 6] = ["eq", "neq", "lt", "lte", "gt", "gte"]
+/// Conditions by number: 1 for equal, 2 for greater, 4 for less, added up (measured on the stick). Number 0 is never true.
+pub const CONDITIONS: [str; 7] = ["never", "eq", "gt", "gte", "lt", "lte", "neq"]
 /// Cycles that are still executed after a branch.
 pub const BRANCH_DELAY: u64 = 6
 /// The core fetches 16 bytes per cycle: a longer packet would stall.

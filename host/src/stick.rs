@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
 pub struct Stick {
     pub m: Monitor<AnyLink>,
-    /// Switch the SHAVEs off, not only halt them, before the chip is reset. NOT TRIED ON THE CHIP YET.
+    /// Switch the SHAVEs off, not only halt them, before the chip is reset, so the next network finds a quiet chip.
     pub power_off: bool,
     /// The LEON program is there and can be called.
     installed: bool,
@@ -85,7 +85,7 @@ impl Stick {
         let ours = usb::wait_for(OURS, Duration::from_secs(15))?;
         say(format!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display()));
         std::thread::sleep(Duration::from_millis(1500));
-        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, power_off: false, installed: false, say };
+        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, power_off: true, installed: false, say };
         s.echo()?;
         s.m.install(&to_words(payload))?;
         s.installed = true;
@@ -101,9 +101,9 @@ impl Stick {
         }
         say("MODEL ONLY: no stick is used.\n".into());
         if payload == "-" {
-            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, power_off: false, installed: true, say });
+            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, power_off: true, installed: true, say });
         }
-        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, power_off: false, installed: false, say };
+        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, power_off: true, installed: false, say };
         s.m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
         s.installed = true;
         Ok(s)

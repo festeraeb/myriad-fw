@@ -36,9 +36,9 @@ pub fn unit_of(text: &str) -> Unit {
     isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}")).1
 }
 
-fn uses_of(text: &str) -> Uses {
+fn uses_of(text: &str, unit: Unit) -> Uses {
     let name = text.split_whitespace().next().unwrap_or("").replacen("lsu.", "lsu0.", 1);
-    let (form, unit) = isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}"));
+    let form = isa().find(&name).unwrap_or_else(|| panic!("unknown instruction in {text}")).0;
     let f = &isa().forms[form];
     uses(&f.name, unit, f.latency as u8)
 }
@@ -67,12 +67,13 @@ impl Grid {
         (at - self.start).rem_euclid(self.period)
     }
 
-    /// Results that would meet inside the unit, also with those of the pass before and the next one, whichever copy it is.
-    fn meets(&self, row: i64, text: &str) -> bool {
-        let (unit, mine) = (unit_of(text), uses_of(text));
-        self.placed.iter().filter(|p| p.unit == unit).any(|p| {
-            let (other, k) = (uses_of(&p.text), (row - self.row(p.at)).rem_euclid(self.period));
-            (0..16).step_by(self.period as usize).any(|n| k + n > 0 && clash(&other, &mine, k + n) || clash(&mine, &other, self.period - k + n))
+    /// Results that would meet, also with those of the pass before and the next one, whichever copy it is; in one cycle
+    /// only those of the same copy count.
+    fn meets(&self, row: i64, unit: Unit, text: &str, copies: u8) -> bool {
+        let mine = uses_of(text, unit);
+        self.placed.iter().any(|p| {
+            let (other, k) = (uses_of(&p.text, p.unit), (row - self.row(p.at)).rem_euclid(self.period));
+            (0..16).step_by(self.period as usize).any(|n| (k + n > 0 || p.copies & copies != 0) && clash(&other, &mine, k + n) || clash(&mine, &other, self.period - k + n))
         })
     }
 
@@ -94,7 +95,7 @@ impl Grid {
         let unit = before.unwrap_or_else(|| panic!("nothing steps {base} at {step}")).unit;
         let bits = body_bits(text);
         let row = self.row(step + 1);
-        if from <= step + 1 && step < to && !self.closed.contains(&row) && self.free(row, unit, text, bits, copies) {
+        if from <= step + 1 && step < to && !self.closed.contains(&row) && self.free(row, unit, text, bits, copies) && !self.meets(row, unit, text, copies) {
             let text = text.replacen("lsu.", if unit == Unit::Lsu0 { "lsu0." } else { "lsu1." }, 1);
             self.placed.push(Placed { at: step + 1, unit, text, copies });
             return step + 1;
@@ -109,10 +110,10 @@ impl Grid {
         let bits = body_bits(text);
         for at in from..=to {
             let row = self.row(at);
-            if self.closed.contains(&row) || self.meets(row, text) {
+            if self.closed.contains(&row) {
                 continue;
             }
-            if let Some(&unit) = units.iter().find(|u| self.free(row, **u, text, bits, copies)) {
+            if let Some(&unit) = units.iter().find(|u| self.free(row, **u, text, bits, copies) && !self.meets(row, **u, text, copies)) {
                 let text = if any { text.replacen("lsu.", if unit == Unit::Lsu0 { "lsu0." } else { "lsu1." }, 1) } else { text.into() };
                 self.placed.push(Placed { at, unit, text, copies });
                 return at;
@@ -225,7 +226,6 @@ pub fn pack(source: &str) -> String {
         let mut at = r.iter().chain(&w).map(ready).max().unwrap_or(0).max(last);
         // a stepped register: only the unit that did it may use it in the very next cycle
         let fresh = |at: i64, unit: Unit| r.iter().chain(&w).any(|x| stepped.get(x).is_some_and(|s: &(i64, Unit)| s.1 != unit && at < s.0 + 2));
-        let mine = uses_of(t);
         // an old value is still read by an instruction that stands later
         at = w.iter().map(|x| read.get(x).copied().unwrap_or(0)).max().unwrap_or(0).max(at);
         let units = if any { vec![Unit::Lsu0, Unit::Lsu1] } else { vec![ops[0].unit] };
@@ -233,7 +233,8 @@ pub fn pack(source: &str) -> String {
             while rows.len() <= at as usize {
                 rows.push(vec![]);
             }
-            let meets = |u: Unit| (1..16.min(at + 1)).any(|k| rows[(at - k) as usize].iter().any(|x| x.0 == u && clash(&uses_of(&x.1), &mine, k)));
+            let meets = |u: Unit| (1..16.min(at + 1)).any(|k| rows[(at - k) as usize].iter().any(|x| clash(&uses_of(&x.1, x.0), &uses_of(t, u), k)))
+                || rows[at as usize].iter().any(|x| clash(&uses_of(&x.1, x.0), &uses_of(t, u), 0));
             match units.iter().find(|u| rows[at as usize].iter().all(|x| x.0 != **u && !ports_meet((x.0, &x.1), (**u, t))) && !fresh(at, **u) && !meets(**u)) {
                 Some(u) => break *u,
                 None => at += 1,

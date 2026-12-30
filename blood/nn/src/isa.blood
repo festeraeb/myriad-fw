@@ -193,10 +193,10 @@ fn header(ops: [Op]) -> (u64, u32) {
             }
         }
     }
-    // the header that names every unit
+    // the header that names every unit: a whole byte 0x0F, then two bits for each of them (measured on the stick)
     let head: u64 = 0xF
-    for o in ops { head |= o.size().to_u64() << (4 + 2 * o.unit.index()) }
-    (head, 20)
+    for o in ops { head |= o.size().to_u64() << (8 + 2 * o.unit.index()) }
+    (head, 24)
 }
 
 /// Add the lowest `bits` bits of a number to the bytes, from bit `at` on. The first bit of a byte is its lowest.
@@ -228,7 +228,7 @@ pub fn decode(code: [u8]) -> (Packet, u64) fails { text.Trouble } {
 /// The units a header names, each with the size of its body (0: not in this packet), and the bit where the bodies start.
 fn units(code: [u8], h: u64) -> (Vec<(Unit, u8)>, u32) fails { text.Trouble } {
     let (kind, s1, s2) = (h & 15, (h >> 4 & 3).to_u8(), (h >> 6).to_u8())
-    if kind == 15 { return ([(u, take(code, 4 + 2 * u.index().to_u32(), 2).to_u8()) for u in Unit.values()], 20) }
+    if h == 15 { return ([(u, take(code, 8 + 2 * u.index().to_u32(), 2).to_u8()) for u in Unit.values()], 24) }
     for p in ISA.pairs {
         if p.code == kind { return ([(p.first, s1), (p.second, s2)], 8) }
     }

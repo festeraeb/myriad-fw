@@ -11,7 +11,7 @@ const USAGE: str = "usage: shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE    ob
        shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--top] < PICTURES > ANSWERS
                                                           the same as plain numbers, for other programs
   --power-on  allows switching on the power islands of the SHAVEs     --top  for the firmware of `tools/build.sh top`
-  --power-off  switches the SHAVEs off at the end, not only halts them; not tried on the chip yet
+  --stay-powered  only halts the SHAVEs at the end; without it they are switched off too, so the next network finds a quiet chip
   the lab, one command a line:"
 
 bundle World = { Kernel, Libm, Source, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process }
@@ -51,7 +51,7 @@ pub fn main() -> u8 {
 
 fn act(args: [str]) needs { World } fails { Trouble, Usage } {
     let power = false
-    let power_off = false
+    let power_off = true
     let layout = LOW
     let until = "e"
     let words: Vec<str> = []
@@ -59,7 +59,7 @@ fn act(args: [str]) needs { World } fails { Trouble, Usage } {
     while i < args.len() {
         match args[i] {
             "--power-on" => { power = true }
-            "--power-off" => { power_off = true }
+            "--stay-powered" => { power_off = false }
             "--top" => { layout = TOP }
             "--until" => {
                 i += 1

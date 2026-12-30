@@ -9,7 +9,7 @@ Our own firmware for the Intel Movidius NCS1 (Myriad 2, MA2450), and a compiler 
 | Boots, USB, memory read and write, own code on the LEON processor | yes, since 2026-10-31 | yes |
 | All 12 SHAVE vector cores run our code | yes, since 2026-12-29 | yes |
 | Vector instructions: 44 of the forms our networks use | yes, 2026-12-30 | yes |
-| Whole neural networks | **not yet** | yes: digits, person or not, SqueezeNet 1.1 |
+| Whole neural networks | yes, 2026-12-30: digits 0.8 ms, person or not 2.1 ms, SqueezeNet 1.1 23 ms per picture, with both transfers | yes, the same bytes |
 
 - In the model the three networks give the class ONNX Runtime gives, on all but 7 of 2,038 test pictures (weights in 8 bits).
 - The model runs the firmware images as they are built, instruction by instruction. It does not know how long the memory lets the cores wait.
