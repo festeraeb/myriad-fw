@@ -175,17 +175,21 @@ pub struct Score {
     pub right_class: usize,
 }
 
+/// The larger difference. An answer that is no number is the worst of all; `max` would forget it.
+fn worse(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
+}
+
 impl Score {
     pub fn add(&mut self, got: &[f32], want: &[f32], label: Option<usize>) {
         self.pictures += 1;
-        let far = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, |m, x| if x.is_nan() { x } else { m.max(x) });
-        self.largest_difference = if far.is_nan() { far } else { self.largest_difference.max(far) };
+        self.largest_difference = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(self.largest_difference, worse);
         self.same_class += usize::from(top(got) == top(want));
         self.right_class += usize::from(Some(top(got)) == label);
     }
     pub fn join(&mut self, o: &Score) {
         self.pictures += o.pictures;
-        self.largest_difference = self.largest_difference.max(o.largest_difference);
+        self.largest_difference = worse(self.largest_difference, o.largest_difference);
         self.same_class += o.same_class;
         self.right_class += o.right_class;
     }
@@ -194,6 +198,18 @@ impl Score {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_answer_stays_in_the_score() {
+        let mut s = Score::default();
+        s.add(&[1.0, f32::NAN, 2.0], &[1.0, 1.0, 1.0], None);
+        s.add(&[1.0], &[1.5], None);
+        assert!(s.largest_difference.is_nan());
+        let mut whole = Score { largest_difference: 0.25, ..Score::default() };
+        whole.join(&s);
+        whole.join(&Score::default());
+        assert!(whole.largest_difference.is_nan() && whole.pictures == 2);
+    }
 
     #[test]
     fn lists_in_json() {

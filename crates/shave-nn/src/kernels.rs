@@ -65,13 +65,13 @@ fn words(list: &[(&str, u32)]) -> String {
 }
 
 /// The driver: `start` with the first record in i18, then record after record; `stop` halts and `next` goes on. It is the
-/// first program of a copy, `start` its first byte.
+/// first program of a copy, `stop` its first byte: nothing runs into it, only jumps lead there.
 fn driver() -> String {
-    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nbru.jmp i0\n", address("i2", "start"));
-    let mut t = String::from("; walks through the records: word 0 is the distance from `start` to the program of a record, word 1 its size in bytes\n");
-    t += &pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}"));
-    t += "; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n.align 16\n";
+    let go = format!("lsu.ldo.32 i0 {RECORD} 0\n{}iau.add i0 i0 i2\nbru.jmp i0\n", address("i2", "stop"));
+    let mut t = String::from("; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n");
     t += &(pack("stop:\nbru.swih 31\n") + ".align 16\n");
+    t += "; walks through the records: word 0 is the distance from `stop` to the program of a record, word 1 its size in bytes\n";
+    t += &(pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}")) + ".align 16\n");
     t += "; record that halts; the LEON starts the SHAVE again at `next`\n";
     t += &pack(&format!("halt:\nbru.jmp {STOP}\n"));
     t += "; record that waits until all SHAVEs have come here: words 2 and 3 are the address of 12 counters and the number of this wait\n";
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn copies_leave_long_pieces() {
         let c = Programs::default().code(&["mean".to_string()].into()).unwrap();
-        assert_eq!((c.label("start"), c.size % 16), (Ok(0), 0));
+        assert_eq!((c.label("stop"), c.size % 16), (Ok(0), 0));
         let free = c.free();
         assert_eq!(free.len(), 7);
         assert_eq!((free[0], free[1].1 - free[1].0), ((CMX, CMX + SLICE - c.size), 2 * SLICE - 2 * c.size));

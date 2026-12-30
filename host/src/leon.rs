@@ -3,9 +3,9 @@
 //! What it finds are mistakes in those two programs. It knows nothing of time, caches or the USB cable.
 
 use crate::board::Board;
-use crate::monitor::{to_words, Link};
+use crate::monitor::{request, to_words, Link};
 use crate::usb::R;
-use shave_ctl::{Bus, CMX, SLICES_END};
+use shave_ctl::{Bus, CMX, LEON, SLICES_END};
 
 /// Where the boot ROM puts the monitor and starts it.
 const LOADED: u32 = 0x7018_0000;
@@ -49,6 +49,8 @@ pub struct Whole {
     /// Bytes of events the monitor has not taken yet, and where the next one goes.
     pending: u32,
     event_at: u32,
+    /// The monitor has started its first transfer.
+    listens: bool,
 }
 
 impl Cpu {
@@ -131,7 +133,7 @@ impl Whole {
         board.wr(DCTL, 1 << 31);
         // registers hold anything
         let cpu = Cpu { pc: LOADED, npc: LOADED + 4, g: [0xDEAD_BEEF; 8], w: [[0xDEAD_BEEF; 16]; 8], cwp: 0, wim: 2, y: 0, icc: [false; 4], steps: 0 };
-        let mut s = Whole { board, cpu, started: [None; 4], pending: 0, event_at: 0 };
+        let mut s = Whole { board, cpu, started: [None; 4], pending: 0, event_at: 0, listens: false };
         s.event(1 | 1 << 8)?;
         s.event(1 | 2 << 8)?;
         let device = s.control(&[0x80, 6, 0, 1, 0, 0, 18, 0])?;
@@ -200,9 +202,10 @@ impl Whole {
 
     fn event(&mut self, e: u32) -> R<()> {
         // the first one has to wait until the monitor listens
-        while self.board.rd(DCTL) >> 31 == 0 || self.started[0].is_none() && self.event_at == 0 {
+        while self.board.rd(DCTL) >> 31 == 0 || self.started[0].is_none() && !self.listens {
             self.step().map_err(|e| format!("the LEON at {:#010x}: {e}", self.cpu.pc))?;
         }
+        self.listens = true;
         let at = self.board.rd(EVENT_BUFFER) + self.event_at;
         self.board.machine.put(at, &e.to_le_bytes());
         self.event_at = (self.event_at + 4) & 0xFFF;
@@ -230,6 +233,46 @@ impl Whole {
         self.send(EP[0], STATUS_OUT, &[])?;
         self.event(complete(0))?;
         Ok(data)
+    }
+
+    /// What no other check here tries: many events, pauses, an empty packet, and requests for memory the monitor does not
+    /// give or take (`tools/build.sh` runs this with every image).
+    pub fn manners(&mut self) -> R<()> {
+        // more events than there is room for before the ring begins again
+        for _ in 0..500 {
+            self.control(&[0x80, 0, 0, 0, 0, 0, 2, 0])?;
+        }
+        let idle = [0; 3].map(|_| {
+            (0..100_000).try_for_each(|_| self.step())?;
+            // %l5: passes of the main loop since the last sign of life
+            let passes = self.cpu.get(21);
+            self.echoes().map(|()| passes)
+        });
+        let [_, a, b] = idle.map(|n| n.unwrap_or(0));
+        if a < 1000 || b > a + a / 2 {
+            return Err(format!("requests do not reset the idle counter: {a}, then {b}"));
+        }
+        self.send(EP[2], NORMAL, &[])?;
+        self.echoes()?;
+        let end = CMX + 0x20_0000;
+        let refused = [
+            (b'G', end, 4), (b'G', end - 4, 8), (b'G', CMX + 4, 0x20_0000), (b'G', CMX - 4, 4), (b'G', 0x8000_0000, 4), (b'G', CMX, 0),
+            (b'S', LEON, 512), (b'S', LEON - 512, 513), (b'S', CMX - 512, 512), (b'S', CMX, 0), (b'S', CMX, u32::MAX), (b'S', CMX, 0x20_0000),
+        ];
+        for (op, at, n) in refused {
+            if self.ask(&request(op, &[at, n]))? != 0xBAD0_BAD0u32.to_le_bytes() {
+                return Err(format!("the monitor does not refuse {} {at:#010x} {n:#x}", op as char));
+            }
+        }
+        for (at, n) in [(end - 4, 4), (CMX, 0x20_0000)] {
+            self.ask_for(&request(b'G', &[at, n as u32]), n)?;
+        }
+        self.echoes()
+    }
+
+    fn echoes(&mut self) -> R<()> {
+        let hello = [0xF1; 64];
+        if self.ask(&hello)? == hello { Ok(()) } else { Err("no echo".into()) }
     }
 
     // ---- the LEON's side

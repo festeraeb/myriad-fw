@@ -14,7 +14,7 @@ TARGET=$PWD/$OUT/target
 CARGO_TARGET_DIR=$TARGET cargo build -q --release -p shave12 "${FEATURES[@]}"
 cp "$TARGET/release/shave12" "$OUT/shave12"
 # Run-time cap of the monitor: about 60 s instead of 20 (0x03000000 polls), so a whole run fits; 0x5A000000 is 10 minutes, 0 is
-# no cap, for programs that keep the stick (it still resets itself after 27 s without a request).
+# no cap, for programs that keep the stick (it still resets itself after about 18 s without a request or a USB event).
 [ "${ABS_POLLS:-}" != 0 ] || DEFS+=(--defsym NO_ABS_CAP=1)
 "$MC" --triple=sparcel -filetype=obj --defsym ABS_POLLS="${ABS_POLLS:-0x09000000}" "${DEFS[@]}" usb/usbmon.s -o "$OUT/usbmon.o"
 "$OUT/shave12" link "$OUT/usbmon.o" 0x70180000 .text "$OUT/usbmon.bin"
@@ -28,3 +28,4 @@ cp "${OBJ[0]}" "$OUT/leon.o"
 # both images, run instruction by instruction in a model of the chip (host/src/leon.rs)
 "$OUT/shave12" trial model "$OUT" - > "$OUT/check.txt" || { grep -v " same$" "$OUT/check.txt"; exit 1; }
 tail -1 "$OUT/check.txt"
+"$OUT/shave12" manners "$OUT/usbmon.bin"

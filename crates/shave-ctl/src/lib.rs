@@ -379,6 +379,8 @@ fn net(b: &mut impl Bus, stops: u32) -> u32 {
         let first = if k == 0 && list != 0 { start } else { next };
         for n in 0..SHAVES {
             let code = b.rd(PARAM + 28 + 4 * n);
+            // one that stopped by itself still has CTRL_RUN there; every start proven on the chip goes from halted to running
+            b.wr(shave(n) + sreg::CTRL, CTRL_HALT);
             b.wr(shave(n) + sreg::CLEAR_STATUS, 0xFFFF_FFFF);
             b.wr(shave(n) + sreg::PC, code.wrapping_add(first));
         }
@@ -389,7 +391,8 @@ fn net(b: &mut impl Bus, stops: u32) -> u32 {
         let mut left = limit;
         for n in 0..SHAVES {
             let (s, end) = (shave(n), b.rd(PARAM + 28 + 4 * n).wrapping_add(stop));
-            // the reason alone may still be the one of the stop before; the program counter was set since
+            // the reason alone may still be the one of the stop before; the program counter was set since. No code runs into
+            // `stop` (it is the first thing in every copy), so a counter that is some packets ahead of the work is not taken for it
             while b.rd(s + sreg::PC) & !15 != end || b.rd(s + sreg::HALT_REASON) & HALT_SWIH_1F != HALT_SWIH_1F {
                 if left == 0 {
                     return late(b, k, stop);

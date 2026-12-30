@@ -63,8 +63,8 @@ impl Stick {
         Ok(s)
     }
 
-    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for about 27 seconds; whoever wants the
-    /// stick to stay as it is between two pieces of work calls this now and then.
+    /// 512 bytes there and back. The monitor stops listening when it has heard nothing for about 18 seconds, and resets the chip
+    /// some 9 seconds later; whoever wants the stick to stay as it is between two pieces of work calls this now and then.
     pub fn echo(&mut self) -> R<()> {
         if self.m.link.model() {
             return Ok(());

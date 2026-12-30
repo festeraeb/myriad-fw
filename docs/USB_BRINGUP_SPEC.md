@@ -171,8 +171,8 @@ side: SETUP buffer/TRB handling that makes the core NYET/not ACK, receive FIFO a
 
 Checked against Linux (drivers/usb/dwc3 core.h, ep0.c, gadget.c) and found matching: DEPCMD register order (PAR2 +0, PAR1 +4,
 PAR0 +8, CMD +12); command numbers (DEPCFG 1, DEPXFERCFG 2, SETSTALL 4, CLEARSTALL 5, STARTXFER 6, STARTCFG 9); DEPCFG for ep0 (type
-control, max packet 64 << 3, XferComplete + XferNotReady enables, endpoint number in bits 31:25 of param1, modify action at
-connect-done); TRB layout and control words (HWO 0, LST 1, ISP_IMI 10, IOC 11, TRBCTL 9:4: setup 2, status2 3, status3 4, data 5);
+control, max packet 64 << 3, XferComplete + XferNotReady enables (wrong for the IN side, see section 14, bug 2), endpoint number in bits
+31:25 of param1, modify action at connect-done); TRB layout and control words (HWO 0, LST 1, ISP_IMI 10, IOC 11, TRBCTL 9:4: setup 2, status2 3, status3 4, data 5);
 setup TRB length 8; data stage started immediately after SETUP (Linux relies on "a data transfer already in the controller's
 cache" and ignores the first XferNotReady(data)); status type 2 for no-data requests, 3 after a data stage; device event decode
 (type in bits 11:8: 0 disconnect, 1 reset, 2 connect-done) and endpoint event decode (endpoint bits 5:1, type 9:6, status 15:12,
@@ -307,13 +307,18 @@ bugs in usbmon.s's endpoint-0 state machine, found by switching from the timing 
 2. **Bug 1 (assembler local label).** The branch taken when the data stage ends was `be 1f` and the next `1:` below it belonged to the
    unrelated "status stage finished" code, so the end of every data stage was handled as the end of a status stage: the firmware armed a
    new SETUP receive and never started the OUT status stage. Fixed with a named label (`data_sent`).
-3. **Bug 2 (completion events).** The core never raises XferComplete for IN transfers (control IN, status IN, bulk IN) and for our
+3. **Bug 2 (completion events).** No XferComplete arrives for IN transfers (control IN, status IN, bulk IN) and for our
    bulk OUT transfers, although the TRBs are executed (the TRB's HWO bit clears, the size field updates and the data moves). XferComplete
-   for the control OUT endpoint, XferNotReady, bus reset and connect-done events do arrive. I did not find the reason (the event enable
-   bits match Linux's); enabling extra event bits (XferInProgress and others) did not change it. The workaround that is in the file:
+   for the control OUT endpoint, XferNotReady, bus reset and connect-done events do arrive. The way round it that is in the file:
    the status request is accepted while the data stage has not been reported complete (NRDY_ANY), IN completion is detected by polling
    the TRB's HWO bit (POLL_DONE for the control status, BULK_POLL for the bulk reply), and the bulk OUT TRB is polled in the main loop.
    Switch off with -DNO_FIXES.
+   **The reason, found 2026-12-30 by reading the assembled code: we never switched these events on.** The constant with the enable bit
+   stood in the delay slot of the call (`call depcmd` / `set 0x2000500, %o3`), and `set` with a number like that is two instructions: the
+   first ran before the call, the second, with the low 10 bits, after it. Only endpoint 0 OUT has a constant of one instruction, and only
+   there the event came. The experiments with other event bits changed nothing for the same reason. The file now says plainly what the chip
+   has been running with (EP_0IN, EP_1OUT, EP_1IN: no XferComplete). Whether the events come once they are switched on has not been tried;
+   the polling has to go in the same step, or every transfer is handled twice.
 4. **Debug aids added:** vendor control request 0xC0/0x50 reads a 32-bit word at an address (wValue = low half, wIndex = high half), used
    by tools/peekctl.py and tools/bulkdiag.py to read TRBs, event ring and registers from the host while the firmware runs.
    Note that reading generates control transfers and therefore events.
@@ -528,6 +533,10 @@ Not proven on our stick when this was written; `shave12 trial` tests each point 
 of the conditions (eq 0, neq 1, lt 2, lte 3, gt 4, gte 5); that BRU.BRA counts from the start of its packet, and what its 8-bit field means (we write the bytes of code executed in the 6 cycles after it);
 BRU.JMP under a condition; CMII, LDX, CLAMPAB, SHL and SHR with a number; two loads that step the same register in a row; the latencies of MACPW (12), CMU (3), IAU.MUL (2).
 
+About starts and stops (19.4) three things are not known, and the programs are written so that they do not matter: whether the program counter register of a running SHAVE runs ahead of the work
+(so `stop` is the first thing in every copy, where only jumps lead; no code runs into it); whether the halt reason of the stop before is still there after a start (so the program counter
+decides); whether a SHAVE that stopped by itself starts again without having been halted (so the LEON writes 0x804 before every 0x800, as in all runs that have been on the chip).
+
 ## 19. Neural networks: how the work lies in memory
 
 `crates/shave-nn` turns an ONNX file into one image (`.shvn`): programs, weights, tables, and a list of records. The LEON starts the 12 SHAVEs once per picture and looks again when they stop.
@@ -566,7 +575,7 @@ Weights of ordinary convolutions are 8-bit whole numbers with one scale per outp
 
 ### 19.4 The LEON's part
 
-Operation 10 of the LEON program: clear the 12 counters, start all SHAVEs at `start` (or at `next`, behind a stop), wait until every program counter is in the 16 bytes of `stop`, note the time, go on. With one stop at the end this is one start per picture; with a
+Operation 10 of the LEON program: clear the 12 counters, halt and start all SHAVEs at `start` (or at `next`, behind a stop), wait until every program counter is in the 16 bytes of `stop`, the first ones of every copy, note the time, go on. With one stop at the end this is one start per picture; with a
 stop after every layer it is a profile. The host sends the picture and fetches the answer with the two stream commands of the monitor (`S`, `G`), one USB transfer each.
 
 ### 19.5 Checks without a stick

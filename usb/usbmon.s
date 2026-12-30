@@ -8,19 +8,20 @@
 !   'L' load, 'C' call, 'D' dump, 'S' stream in, 'G' stream out: see the handlers below
 !   'R' at byte 0                                 -> resets the chip (back to the boot ROM)
 !   anything else                                 -> echoed back
-! Peeking or poking an unmapped or misaligned address traps with traps off and halts the chip.
+! Peeking or poking an unmapped or misaligned address traps, and every trap resets the chip.
 !
 ! One flat assembly file: every address is the load address plus a label difference, so no linker is needed.
-! No register windows are used (no save/restore), so no trap table is needed either. Routines keep their
+! No register windows are used (no save/restore). Routines keep their
 ! return address in their own register: queue_setup %l0, config_bulk %l1, arm_out %l4, trb_start %l7;
 ! depcmd, copy and fail are leaves.
 !
 ! Fault codes: fail(n) waits n * 2^27 loop passes (~0.65 s per code at 600 MHz) then resets the chip, so the time
 ! until the stick returns as 03e7:2150 says where it stopped. 0 = 'R' command, 1 = core soft reset stuck,
-! 2 = endpoint command stuck, 5 = transfer start stuck, 3 = endpoint command error, 4 = controller would not leave halt,
-! 7 = PLL0 would not lock, 8 + step = idle (no USB event for IDLE_POLLS polls; also the safety net that hands
-! the stick back), where step is the furthest point reached: 1 bus reset, 2 connected, 3 setup packet received,
-! 4 status stage started, 5 status stage done.
+! 2 = endpoint command stuck, 5 = transfer start stuck, 3 = endpoint command error (also a bus reset of the configured
+! device: its transfers are not ended), 4 = controller would not leave halt, 6 = no data after an 'S', 7 = PLL0 would not
+! lock, 14 = run-time cap ABS_POLLS, 8 + step = idle (no request and no USB event for IDLE_POLLS polls; also the safety
+! net that hands the stick back), where step is the furthest point reached: 1 bus reset, 2 connected, 3 setup packet
+! received, 4 status stage started, 5 status stage done.
 !
 ! With --defsym TOP=1 everything lies in the last 48 KB of the memory, so that networks can use the rest.
 !
@@ -45,11 +46,9 @@
 	.equ SCR_LO, 0x701E0000
 	.equ SCR_HI, 0x701F0000
 	.endif
-	.ifndef EVX
-	.equ EVX, 0
-	.endif
-	! The core never reports XferComplete for our IN transfers (the data went out; the host sees it), so IN completion is detected
-	! by polling the TRB's HWO bit, and the status request is accepted without the data-complete event. NO_FIXES = the old behaviour.
+	! Only endpoint 0 OUT reports the end of its transfers (XferComplete); for the others that event is not switched on, see EP_*
+	! below. Their end is seen by polling the TRB's HWO bit, and the status request is accepted without the data-complete event.
+	! NO_FIXES = without the polling.
 	.ifndef NO_FIXES
 	.equ NRDY_ANY, 1
 	.equ POLL_DONE, 1
@@ -77,6 +76,14 @@
 	.equ DSTS, 0x70C
 	.equ DALEPENA, 0x720
 
+	! Second parameter of an endpoint's configuration: number << 25, and the events it reports: 0x100 XferComplete, 0x400
+	! XferNotReady. The ones without XferComplete are what the chip has been proven with. To switch it on, take the polling out in
+	! the same step (else a transfer is handled twice), and keep a constant of two instructions out of a delay slot.
+	.equ EP_0OUT, 0x500
+	.equ EP_0IN, 0x2000400
+	.equ EP_1OUT, 0x4000000
+	.equ EP_1IN, 0x6000000
+
 	! ep0 states
 	.equ S_SETUP, 0
 	.equ S_DATA_IN, 1
@@ -94,11 +101,19 @@
 	.text
 	.ifdef TOP
 loader:
+	rd %psr, %g1			! no interrupts while the end of the memory is overwritten: the boot ROM's own data may be there
+	or %g1, 0xf00, %g1
+	wr %g1, %g0, %psr
+	nop
+	nop
+	nop
 	set 0x1200C704, %g1		! DCTL: stop the controller first, the boot ROM's buffers may be where we are going
 	st %g0, [%g1]
 	set 0x400000, %g4
 	set 0x100000, %g3
-1:	ld [%g1 + 8], %g2		! DSTS: DEVCTRLHLT
+1:	ld [%g1 - 0x2F8], %g2		! GEVNTCOUNT: it halts only when its events are acknowledged
+	st %g2, [%g1 - 0x2F8]
+	ld [%g1 + 8], %g2		! DSTS: DEVCTRLHLT
 	andcc %g2, %g4, %g0
 	bne 2f
 	nop
@@ -392,12 +407,12 @@ _start:
 	mov 1, %o1
 	set 0x200, %o2
 	call depcmd
-	set 0x500, %o3
+	set EP_0OUT, %o3
 	mov 1, %o0			! ep0 IN
 	mov 1, %o1
 	set 0x200, %o2
 	call depcmd
-	set 0x2000500 | EVX, %o3
+	set EP_0IN, %o3
 	mov 0, %o0			! one transfer resource each
 	mov 2, %o1
 	mov 1, %o2
@@ -468,7 +483,7 @@ main_loop:
 	nop
 9:
 	.endif
-	.ifdef BULK_POLL		! the core does not report completion of the bulk transfers either: look at the OUT TRB's HWO bit
+	.ifdef BULK_POLL		! has a request come? The OUT TRB's HWO bit says so
 	cmp %i5, 0
 	be 8f
 	nop
@@ -476,6 +491,7 @@ main_loop:
 	andcc %g1, 1, %g0
 	bne 8f
 	nop
+	mov 0, %l5			! a request is a sign of life too
 	mov 0, %i5
 	ba bulk_out_ev
 	mov 1, %g2
@@ -633,12 +649,12 @@ conn_done:				! re-state
 	mov 1, %o1
 	set 0x80000200, %o2
 	call depcmd
-	set 0x500, %o3
+	set EP_0OUT, %o3
 	mov 1, %o0
 	mov 1, %o1
 	set 0x80000200, %o2
 	call depcmd
-	set 0x2000500 | EVX, %o3
+	set EP_0IN, %o3
 	ba main_loop
 	nop
 
@@ -992,7 +1008,9 @@ bulk_out_ev:
 	set 0xffffff, %g2
 	and %g1, %g2, %g1
 	set 512, %g2
-	sub %g2, %g1, %o3
+	subcc %g2, %g1, %o3
+	be next_request			! an empty packet: the buffer still holds the request before
+	nop
 	add %g5, 0x400, %g3
 	ldub [%g3], %g1
 	cmp %g1, 0x50			! 'P' peek
@@ -1106,7 +1124,11 @@ not_in:
 	cmp %o3, 0
 	be cmd_bad
 	nop
-	set 0x200000, %g1
+	set 0x70200000, %g1		! up to the end of the memory
+	cmp %o2, %g1
+	bgeu cmd_bad
+	nop
+	sub %g1, %o2, %g1
 	cmp %o3, %g1
 	bgu cmd_bad
 	nop
@@ -1186,7 +1208,7 @@ pr_fail:
 	ba fail
 	mov 2, %o0
 	.endif
-	call arm_out
+	ba next_request
 	nop
 	.endif
 	ba main_loop
@@ -1196,6 +1218,7 @@ bulk_in_ev:
 	cmp %g2, 1
 	bne main_loop
 	nop
+next_request:
 	call arm_out
 	nop
 	ba main_loop
@@ -1215,7 +1238,7 @@ config_bulk:
 	mov 1, %o1
 	set 0x1004, %o2			! bulk, 512
 	call depcmd
-	set 0x4000100 | EVX, %o3		! XferComplete, endpoint 2
+	set EP_1OUT, %o3
 	mov 3, %o0
 	mov 1, %o1
 	.ifdef BULK_FIFO0
@@ -1224,7 +1247,7 @@ config_bulk:
 	set 0x21004, %o2		! bulk, 512, TX FIFO 1
 	.endif
 	call depcmd
-	set 0x6000100 | EVX, %o3		! XferComplete, endpoint 3
+	set EP_1IN, %o3
 	mov 2, %o0
 	mov 2, %o1
 	mov 1, %o2
@@ -1380,7 +1403,7 @@ copy:
 
 ! fail(%o0 units): wait, then reset the chip into the boot ROM.
 fail:
-	sll %o0, 27, %g1		! 4 units (~1.8 s) per code
+	sll %o0, 27, %g1		! about 0.65 s per unit at 600 MHz
 	cmp %g1, 0
 	be 2f
 	nop

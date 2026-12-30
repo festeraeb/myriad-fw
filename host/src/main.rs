@@ -10,6 +10,7 @@
 //!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         a network against the answers of another program (host/src/net.rs)
 //!   shave12 trial|fuzz STREAM PAYLOAD [..]             the chip against the model, program by program (host/src/trial.rs)
 //!   shave12 speed STREAM PAYLOAD                       waiting times of the memory (host/src/speed.rs)
+//!   shave12 manners MONITOR                            the monitor as built, in the model, with odd requests (host/src/leon.rs)
 //!
 //! For `run`, `lab`, `look`, `net`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
@@ -18,7 +19,7 @@
 use shave12::monitor::{to_words, AnyLink, Monitor};
 use shave12::stick::{read, Stick};
 use shave12::usb::R;
-use shave12::{chip, lab, link, look, net, speed, stages, trial};
+use shave12::{chip, lab, leon, link, look, net, speed, stages, trial};
 use std::process::ExitCode;
 
 fn write(path: &str, data: &[u8]) -> R<()> {
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["speed", stream, payload, ..] => connected(stream, payload, |m| speed::run(m, o.power)),
+        ["manners", monitor] => read(monitor).and_then(|b| leon::Whole::new(&b)?.manners()).map(|()| println!("the monitor behaves")),
         ["trial", stream, payload, file, ref names @ ..] => {
             let names: Vec<&str> = names.iter().copied().filter(|n| !n.starts_with("--")).collect();
             connected(stream, payload, |m| trial::trial(m, o.power, file, &names))
@@ -104,6 +106,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | trial .. | fuzz .. | speed .. | lab .. | socket .. | link .. | stream ..");
+    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }

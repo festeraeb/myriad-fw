@@ -116,7 +116,7 @@ pub struct Monitor<L> {
     pub link: L,
 }
 
-fn request(op: u8, words: &[u32]) -> Vec<u8> {
+pub(crate) fn request(op: u8, words: &[u32]) -> Vec<u8> {
     [op, 0, 0, 0].into_iter().chain(words.iter().flat_map(|w| w.to_le_bytes())).collect()
 }
 
