@@ -218,6 +218,10 @@ pub struct Core {
     pub cycles: u64,
     /// Instructions of the vector unit issued.
     pub vector_ops: u64,
+    /// Its own time: cycles in which it did not wait for the memory. All times below are in it.
+    clock: u64,
+    /// Time of the machine at which it goes on.
+    resume: u64,
     free_at: u64,
     v_ready: [[u64; 2]; 32],
     i_ready: [u64; 32],
@@ -240,6 +244,8 @@ impl Core {
             stopped: Some(0),
             cycles: 0,
             vector_ops: 0,
+            clock: 0,
+            resume: 0,
             free_at: 0,
             v_ready: [[0; 2]; 32],
             i_ready: [0; 32],
@@ -252,12 +258,26 @@ impl Core {
     }
 }
 
+/// How the memory makes cores wait that want the same part of it. Without this the model knows no waiting.
+#[derive(Clone, Copy, Debug)]
+pub struct Wait {
+    /// Bytes that share one port.
+    pub part: usize,
+    /// Cycles a port needs for an access of up to 8 bytes.
+    pub access: f64,
+    /// Cycles an access may be late before its core has to wait.
+    pub patience: f64,
+}
+
 pub struct Machine {
     pub mem: Vec<u8>,
     pub cores: Vec<Core>,
     pub now: u64,
     /// Bytes loaded and stored per 128 KiB slice.
     pub traffic: [u64; 16],
+    pub wait: Option<Wait>,
+    /// When the port of each part of the memory is free again.
+    ports: Vec<f64>,
     /// Number of the decoded packet that begins at a byte; 0: not decoded yet.
     code: Vec<u32>,
     decoded: Vec<Decoded>,
@@ -302,6 +322,8 @@ impl Machine {
             cores: (0..cores).map(|_| Core::new()).collect(),
             now: 0,
             traffic: [0; 16],
+            wait: None,
+            ports: vec![],
             code: vec![0; CMX_BYTES],
             decoded: vec![Decoded::default()],
             effects: Effects::default(),
@@ -312,6 +334,7 @@ impl Machine {
     pub fn reset(&mut self) {
         self.cores.iter_mut().for_each(|c| *c = Core::new());
         (self.now, self.traffic) = (0, [0; 16]);
+        self.ports.fill(0.0);
         self.decoded.truncate(1);
         self.code.fill(0);
     }
@@ -328,22 +351,29 @@ impl Machine {
 
     /// Let core `n` run from `pc`. Its registers stay as they are.
     pub fn start(&mut self, n: usize, pc: u32) {
-        let now = self.now;
         let c = &mut self.cores[n];
-        (c.pc, c.stopped, c.free_at, c.jump, c.last_term, c.cycles) = (pc, None, now, None, None, 0);
+        (c.pc, c.stopped, c.free_at, c.resume, c.jump, c.last_term, c.cycles) = (pc, None, c.clock, 0, None, None, 0);
     }
 
     /// All started cores until they stop.
     pub fn run(&mut self, max: u64) -> Result<(), String> {
         let end = self.now + max;
         let began = self.now;
+        if let Some(w) = self.wait {
+            self.ports.resize(CMX_BYTES / w.part, 0.0);
+        }
         while self.cores.iter().any(|c| c.stopped.is_none()) {
             if self.now >= end {
                 let at: Vec<String> = self.cores.iter().enumerate().filter(|c| c.1.stopped.is_none()).map(|(n, c)| format!("{n} at {:#x}", c.pc)).collect();
                 return Err(format!("still running after {max} cycles: {}", at.join(", ")));
             }
             for n in 0..self.cores.len() {
-                if self.cores[n].stopped.is_none() && self.cores[n].free_at <= self.now {
+                let c = &mut self.cores[n];
+                if c.stopped.is_some() || c.resume > self.now {
+                    continue;
+                }
+                c.clock += 1;
+                if c.free_at < c.clock {
                     let pc = self.cores[n].pc;
                     self.step(n).map_err(|e| format!("SHAVE {n}, cycle {}, {pc:#010x}: {e}", self.now - began))?;
                     if self.cores[n].stopped.is_some() {
@@ -357,7 +387,7 @@ impl Machine {
     }
 
     fn step(&mut self, n: usize) -> Result<(), String> {
-        let now = self.now;
+        let now = self.cores[n].clock - 1;
         if let Some((to, at)) = self.cores[n].jump {
             if now == at {
                 self.cores[n].pc = to;
@@ -392,7 +422,7 @@ impl Machine {
     }
 
     fn packet(&mut self, n: usize, packet: &Decoded, e: &mut Effects) -> Result<(), String> {
-        let now = self.now;
+        let now = self.cores[n].clock - 1;
         let c = &mut self.cores[n];
         let lanes = &packet.lanes;
         let taken = match packet.when {
@@ -495,6 +525,13 @@ impl Machine {
                         return Err(format!("{}: address {at:#010x} is not a multiple of {size}", o.form().name));
                     }
                     self.traffic[p >> 17] += size as u64;
+                    if let Some(w) = self.wait {
+                        let (port, asked) = (&mut self.ports[p / w.part], self.now as f64);
+                        let served = port.max(asked);
+                        *port = served + w.access;
+                        // it stands still after this packet, for whole cycles
+                        c.resume = c.resume.max(self.now + 1 + (served - asked - w.patience).max(0.0) as u64);
+                    }
                     if how == 1 {
                         e.i.push((a.args[1] as usize, base.wrapping_add(size as u32), now + 1));
                     }

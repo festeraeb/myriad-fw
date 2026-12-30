@@ -9,6 +9,8 @@ const HELP: &str = "model FOLDER [N] [options]: compile a network and run its fi
   keep                     write the ranges to the folder, so that they are the same next time
   threads=N                pictures at the same time
   save=FILE                write the compiled network
+  wait=BYTES,CYCLES,LATE   let the cores wait for each other: bytes of memory with one port, cycles for an access of 8 bytes,
+                           cycles it may be late without harm (a guess, until the chip is measured)
 Where everything lies in memory, which first layers are computed in strips of rows and which tensors have 1 byte per value
 is chosen by the program. Only to try something else: weights=SLICES strips=LAYER,LAYER,N bytes=TENSOR half (16-bit weights)";
 
@@ -47,10 +49,19 @@ fn main() -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
+    let wait = match value("wait=").first() {
+        None => None,
+        Some(t) => {
+            let x: Vec<f64> = t.split(',').map(|x| x.parse().map_err(|_| format!("wait={t}"))).collect::<Result<_, _>>()?;
+            let [part, access, patience] = x[..] else { return Err(format!("wait={t}")) };
+            Some(shave_asm::sim::Wait { part: part as usize, access, patience })
+        }
+    };
     let threads = number("threads=")?.unwrap_or(1).min(n);
     let one = |first: usize| -> Result<(Score, Vec<u64>), String> {
         let (mut score, mut cycles) = (Score::default(), vec![]);
         let mut m = shave_asm::sim::Machine::new(12);
+        m.wait = wait;
         run::load(&mut m, &image)?;
         for k in (first..n).step_by(threads) {
             let picture = f.picture(k)?;
