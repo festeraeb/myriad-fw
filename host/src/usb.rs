@@ -110,6 +110,22 @@ impl Usb {
         Ok(())
     }
 
+    /// `n` bytes, unless the device ends the transfer before.
+    pub fn receive_long(&self, n: usize, timeout: Duration) -> R<Vec<u8>> {
+        let mut buf = vec![0; n];
+        let mut at = 0;
+        while at < n {
+            let end = n.min(at + PIECE);
+            let got = self.bulk(0x81, &mut buf[at..end], timeout)?;
+            at += got;
+            if at < end {
+                break;
+            }
+        }
+        buf.truncate(at);
+        Ok(buf)
+    }
+
     pub fn receive(&self, timeout: Duration) -> R<Vec<u8>> {
         let mut buf = vec![0; 512];
         let n = self.bulk(0x81, &mut buf, timeout)?;

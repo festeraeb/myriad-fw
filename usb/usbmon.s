@@ -5,7 +5,7 @@
 ! endpoints 0x01 OUT / 0x81 IN, then serves a tiny monitor on the bulk pipe:
 !   'P' at byte 0, address at bytes 4..7          -> replies with the 32-bit word at that address
 !   'W' at byte 0, address 4..7, value 8..11      -> stores the word, replies with the value
-!   'L' load, 'C' call, 'D' dump: see the handlers below
+!   'L' load, 'C' call, 'D' dump, 'S' stream in, 'G' stream out: see the handlers below
 !   'R' at byte 0                                 -> resets the chip (back to the boot ROM)
 !   anything else                                 -> echoed back
 ! Peeking or poking an unmapped or misaligned address traps with traps off and halts the chip.
@@ -22,6 +22,8 @@
 ! the stick back), where step is the furthest point reached: 1 bus reset, 2 connected, 3 setup packet received,
 ! 4 status stage started, 5 status stage done.
 !
+! With --defsym TOP=1 everything lies in the last 48 KB of the memory, so that networks can use the rest.
+!
 ! Data (D = 0x701C0000, CMX, outside the image; D-cache off so DMA needs no flushing):
 !   +0x000 TRB ep0 OUT, +0x010 TRB ep0 IN, +0x020 TRB ep1 OUT, +0x030 TRB ep1 IN
 !   +0x100 setup packet, +0x200 ep0 data, +0x400 bulk rx (512), +0x600 bulk tx (512), +0x1000 event buffer (4 KiB)
@@ -29,7 +31,20 @@
 ! Registers held throughout: %g4 DWC3 base + 0xC000, %g5 D, %g6 event offset, %g7 ep0 state, %l2 event buffer,
 ! %l3 current configuration, %l5 idle polls, %l6 current event.
 
-	.equ BASE, 0x70180000
+	.equ LOADED, 0x70180000		! where the boot ROM puts this image and starts it
+	.ifdef TOP			! the same numbers are in crates/shave-ctl
+	.equ BASE, 0x701F4000
+	.equ DATA, 0x701F6000
+	.equ TRAPS, 0x701F8000		! trap table, 4 KiB
+	.equ SCR_LO, 0x701F9000		! scratch window for loaded code and data
+	.equ SCR_HI, 0x70200000
+	.else
+	.equ BASE, LOADED
+	.equ DATA, 0x701C0000
+	.equ TRAPS, DATA + 0x3000
+	.equ SCR_LO, 0x701E0000
+	.equ SCR_HI, 0x701F0000
+	.endif
 	.ifndef EVX
 	.equ EVX, 0
 	.endif
@@ -40,9 +55,6 @@
 	.equ POLL_DONE, 1
 	.equ BULK_POLL, 1
 	.endif
-	.equ DATA, 0x701C0000
-	.equ SCR_LO, 0x701E0000		! scratch window for loaded code and data
-	.equ SCR_HI, 0x701F0000
 	.ifndef IDLE_POLLS
 	.equ IDLE_POLLS, 0x4000000
 	.endif
@@ -80,13 +92,44 @@
 	.equ T_NORMAL, 0xC13
 
 	.text
+	.ifdef TOP
+loader:
+	set 0x1200C704, %g1		! DCTL: stop the controller first, the boot ROM's buffers may be where we are going
+	st %g0, [%g1]
+	set 0x400000, %g4
+	set 0x100000, %g3
+1:	ld [%g1 + 8], %g2		! DSTS: DEVCTRLHLT
+	andcc %g2, %g4, %g0
+	bne 2f
+	nop
+	subcc %g3, 1, %g3
+	bne 1b
+	nop
+2:	set LOADED + (_start - loader), %o1
+	set BASE, %o0
+	set image_end - _start, %o2
+3:	ld [%o1], %g1
+	st %g1, [%o0]
+	add %o1, 4, %o1
+	subcc %o2, 4, %o2
+	bg 3b
+	add %o0, 4, %o0
+	set 0x210003, %g1		! flush the instruction cache
+	sta %g1, [%g0] 2
+	nop
+	nop
+	nop
+	set BASE, %g1
+	jmpl %g1, %g0
+	nop
+	.endif
 	.global _start
 _start:
 	set 0x10003, %g1		! I-cache and burst fetch on, D-cache off
 	sta %g1, [%g0] 2
 
 	.ifndef NO_TRAPS		! every trap resets the chip into the boot ROM (a crashing payload hands the stick back instead of halting it)
-	set DATA + 0x3000, %g1		! trap table, 4 KiB aligned, 256 entries of 4 words: "ba,a trap_handler" then padding
+	set TRAPS, %g1		! trap table, 4 KiB aligned, 256 entries of 4 words: "ba,a trap_handler" then padding
 	set BASE + (trap_handler - _start), %g2
 	set 256, %g3
 	set 0x3fffff, %g4
@@ -102,7 +145,7 @@ _start:
 	subcc %g3, 1, %g3
 	bne 7b
 	add %g1, 16, %g1
-	set DATA + 0x3000, %g1
+	set TRAPS, %g1
 	wr %g1, %g0, %tbr
 	nop
 	nop
@@ -1006,6 +1049,70 @@ dump_word:
 	ba bulk_send
 	nop
 not_dump:
+	cmp %g1, 0x53			! 'S' stream in: address 4..7, bytes 8..11; the next transfer from the host goes there. Replies with its length
+	bne not_in
+	nop
+	ld [%g3 + 4], %o2
+	ld [%g3 + 8], %o3
+	set 0x70000000, %g1
+	cmp %o2, %g1
+	blu cmd_bad
+	nop
+	set BASE, %g1			! up to the monitor
+	cmp %o2, %g1
+	bgeu cmd_bad
+	nop
+	sub %g1, %o2, %g1
+	add %o3, 511, %o3		! the core wants whole packets of room
+	andn %o3, 511, %o3
+	cmp %o3, %g1
+	bgu cmd_bad
+	nop
+	cmp %o3, 0
+	be cmd_bad
+	nop
+	mov %o3, %i2
+	mov 2, %o0
+	add %g5, 0x20, %o1
+	call trb_start
+	set T_NORMAL, %o4
+	set 0x8000000, %g3		! no data for some seconds: reset
+5:	ld [%g5 + 0x2C], %g1
+	andcc %g1, 1, %g0
+	be 6f
+	nop
+	subcc %g3, 1, %g3
+	bne 5b
+	nop
+	ba fail
+	mov 6, %o0
+6:	ld [%g5 + 0x28], %g1		! what did not come
+	set 0xffffff, %g2
+	and %g1, %g2, %g1
+	sub %i2, %g1, %g1
+	st %g1, [%g5 + 0x600]
+	ba bulk_send
+	mov 4, %o3
+not_in:
+	cmp %g1, 0x47			! 'G' stream out: address 4..7, bytes 8..11 as one transfer
+	bne not_out
+	nop
+	ld [%g3 + 4], %o2
+	ld [%g3 + 8], %o3
+	set 0x70000000, %g1
+	cmp %o2, %g1
+	blu cmd_bad
+	nop
+	cmp %o3, 0
+	be cmd_bad
+	nop
+	set 0x200000, %g1
+	cmp %o3, %g1
+	bgu cmd_bad
+	nop
+	ba send_from
+	nop
+not_out:
 	cmp %g1, 0x43			! 'C' call: 'C', addr 4..7, arg0 8..11, arg1 12..15; calls addr(arg0, arg1), replies with the returned %o0
 	bne 1f
 	nop
@@ -1053,9 +1160,10 @@ cmd_bad:
 	call copy
 	mov %o3, %o2
 bulk_send:
+	add %g5, 0x600, %o2
+send_from:				! %o3 bytes from %o2
 	mov 3, %o0
 	add %g5, 0x30, %o1
-	add %g5, 0x600, %o2
 	call trb_start
 	set T_NORMAL, %o4
 	.ifdef BULK_POLL
@@ -1320,3 +1428,4 @@ str0:	.byte 4, 3, 0x09, 0x04
 str1:	.byte 18, 3, 'C', 0, 'E', 0, 'S', 0, 'A', 0, 'R', 0, 'o', 0, 'p', 0, 's', 0
 	.byte 0, 0
 str2:	.byte 20, 3, 'm', 0, 'y', 0, 'r', 0, 'i', 0, 'a', 0, 'd', 0, '-', 0, 'f', 0, 'w', 0
+image_end:

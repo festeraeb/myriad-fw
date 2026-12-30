@@ -64,8 +64,8 @@ fn driver() -> String {
     let go = format!("lsu.ldo.32 i0 {RECORD} 0\nbru.jmp i0\n");
     let mut t = String::from("; walks through the records: word 0 is the program of a record, word 1 its size in bytes\n");
     t += &pack(&format!("start:\niau.addi {RECORD} i18 0\n{go}next:\nlsu.ldo.32 i1 {RECORD} 4\niau.add {RECORD} {RECORD} i1\n{go}"));
-    t += "; where a SHAVE stops; the address is in i30\n";
-    t += &pack("stop:\nbru.swih 31\n");
+    t += "; where a SHAVE stops; the address is in i30. The LEON knows a stop by the 16 bytes the program counter is in\n.align 16\n";
+    t += &(pack("stop:\nbru.swih 31\n") + ".align 16\n");
     t += "; record that halts; the LEON starts the SHAVE again at `next`\n";
     t += &pack(&format!("halt:\nbru.jmp {STOP}\n"));
     t += "; record that waits until all SHAVEs have come here: words 2 and 3 are the address of 12 counters and the number of this wait\n";
@@ -386,6 +386,12 @@ pub fn all() -> Vec<(&'static str, String)> {
         ("mean", average()),
         ("fill", fill()),
     ]
+}
+
+/// All programs at the start of the memory.
+pub fn programs() -> Result<shave_asm::asm::Program, String> {
+    let text: String = all().into_iter().map(|k| k.1).collect();
+    shave_asm::asm::assemble(&text, shave_asm::sim::CMX)
 }
 
 #[cfg(test)]

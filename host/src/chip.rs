@@ -172,7 +172,7 @@ impl Link for Chip {
         let bad = 0xBAD0_BAD0u32;
         let reply = match q[0] {
             b'P' => self.rd(w[1]),
-            b'L' if w[1] >= PAYLOAD && w[1] <= 0x701E_FE00 => {
+            b'L' if w[1] >= SCRATCH.0 && w[1] <= SCRATCH.1 - 512 => {
                 for (i, &v) in w[4..].iter().enumerate() {
                     self.wr(w[1] + 4 * i as u32, v);
                 }

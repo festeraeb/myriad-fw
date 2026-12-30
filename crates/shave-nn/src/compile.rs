@@ -1,5 +1,6 @@
-//! From a network to an image: everything that goes into the chip's memory once, and where the picture and the answer lie.
+//! From a network to an [`Image`]: strips, factors, addresses, and from them the tables and the work list.
 
+use crate::image::{Image, Port, Stop};
 use crate::net::{Net, Op, Shape, Window};
 use crate::plan::{join, unit, Room, View, Weights, Windows, Writer, R, SLICE};
 use shave_asm::asm::Program;
@@ -31,6 +32,34 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options { small: true, weights: None, more: vec![], timing: false, strips: vec![], bytes: vec![] }
+    }
+}
+
+impl Options {
+    /// From words like `half`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
+    /// something else is left alone.
+    pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> R<Options> {
+        let mut o = Options::default();
+        for w in words {
+            let bad = || format!("cannot read {w}");
+            match w.split_once('=').unwrap_or((w, "")) {
+                ("half", "") => o.small = false,
+                ("timing", "") => o.timing = true,
+                ("weights", n) => o.weights = Some(n.parse().map_err(|_| bad())?),
+                ("bytes", t) => o.bytes.push(t.into()),
+                ("strips", t) => {
+                    let [a, b, n] = t.split(',').collect::<Vec<_>>()[..] else { return Err(bad()) };
+                    o.strips.push((a.into(), b.into(), n.parse().map_err(|_| bad())?));
+                }
+                ("more", t) => {
+                    let mut e = t.split(',').map(|x| u32::from_str_radix(x, 16));
+                    let (Some(Ok(a)), Some(Ok(b)), None) = (e.next(), e.next(), e.next()) else { return Err(bad()) };
+                    o.more.push((a, b));
+                }
+                _ => {}
+            }
+        }
+        Ok(o)
     }
 }
 
@@ -97,81 +126,6 @@ impl Ranges {
         }
         Ok(r)
     }
-}
-
-/// A tensor in memory, seen from outside.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Port {
-    pub view: View,
-    pub shape: Shape,
-    /// Stored value divided by true value.
-    pub factor: f32,
-    /// All its memory with the border: address and bytes.
-    pub memory: (u32, u32),
-}
-
-impl Port {
-    /// Bytes from the first to the last value.
-    pub fn span(&self) -> usize {
-        ((self.shape.h as u32 - 1) * self.view.row + self.shape.w as u32 * self.view.pixel) as usize
-    }
-    /// A picture of 1 byte per value, colours of a pixel together: what is written, and where. The zeros around it are
-    /// written too, because the memory may have been used for something else.
-    pub fn picture(&self, p: &[u8]) -> R<(u32, Vec<u8>)> {
-        let s = self.shape;
-        if p.len() != s.count() || !self.view.bytes {
-            return Err(format!("the network wants {} x {} pixels of {} bytes", s.w, s.h, s.c));
-        }
-        let (begin, size) = self.memory;
-        let first = (self.view.at - begin) as usize;
-        let mut out = vec![0; size as usize];
-        for (k, px) in p.chunks_exact(s.c).enumerate() {
-            let at = first + k / s.w * self.view.row as usize + k % s.w * self.view.pixel as usize;
-            out[at..at + s.c].copy_from_slice(px);
-        }
-        Ok((begin, out))
-    }
-    /// True values in the order channel, row, column from the bytes at `view.at`.
-    pub fn values(&self, b: &[u8]) -> Vec<f32> {
-        let (s, v) = (self.shape, self.view);
-        (0..s.count()).map(|n| {
-            let (c, y, x) = (n / s.w / s.h, n / s.w % s.h, n % s.w);
-            let at = y * v.row as usize + x * v.pixel as usize + c * v.size() as usize;
-            let stored = if v.bytes { b[at] as f32 / 255.0 } else { shave_asm::f16::to_f32(u16::from_le_bytes([b[at], b[at + 1]])) };
-            stored / self.factor
-        }).collect()
-    }
-}
-
-/// What was done before a stop.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Stop {
-    pub name: String,
-    /// Multiply-adds of its convolutions.
-    pub work: u64,
-    /// The tensor of the network that is complete now, and where it lies until something else needs the memory.
-    pub tensor: Option<(usize, Port)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Image {
-    /// Everything to write before the first run, by address.
-    pub parts: Vec<(u32, Vec<u8>)>,
-    pub input: Port,
-    pub output: Port,
-    /// Programs: start of a list, after a stop, the stop itself.
-    pub start: u32,
-    pub next: u32,
-    pub stop: u32,
-    /// 12 words that must be 0 when a list starts.
-    pub flags: u32,
-    /// The list of records for a picture.
-    pub list: u32,
-    /// Every stop of the list.
-    pub steps: Vec<Stop>,
-    pub softmax: bool,
-    /// What the memory is used for, for the reader.
-    pub memory: String,
 }
 
 /// A piece of memory that holds a tensor (or several, side by side in the channels), or some of its rows.
@@ -604,8 +558,7 @@ pub fn compile(net: &Net, ranges: &Ranges, kernels: &Program, o: &Options) -> R<
             flags,
             list,
             steps: names,
-            softmax: net.softmax,
-            memory,
+            notes: vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), memory)],
         });
     }
     Err("not reached".into())

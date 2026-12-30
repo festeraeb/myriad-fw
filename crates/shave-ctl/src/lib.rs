@@ -29,7 +29,7 @@ pub const PWR: u32 = 0x20EF_0000;
 pub const SHAVES: u32 = 12;
 pub const CMX: u32 = 0x7000_0000;
 pub const SLICE: u32 = 0x2_0000;
-/// End of the slices of the 12 SHAVEs. Our monitor lives above this.
+/// End of the slices of the 12 SHAVEs.
 pub const SLICES_END: u32 = CMX + SHAVES * SLICE;
 
 /// Offsets in the register block of one SHAVE.
@@ -63,13 +63,19 @@ pub const fn island(n: u32) -> u32 {
     8 << n
 }
 
-// ---- scratch window of the monitor (0x701E0000..0x701F0000)
-pub const PAYLOAD: u32 = 0x701E_0000;
-pub const PARAM: u32 = 0x701E_8000;
-pub const RESULT: u32 = 0x701E_8800;
-pub const STAGING: u32 = 0x701E_A000;
-/// Stack of the LEON program, growing down.
-pub const STACK_TOP: u32 = 0x701E_F000;
+// ---- memory of the LEON: the monitor (code, data, trap table) and what it calls. The same numbers are in usb/usbmon.s.
+/// Everything from here to the end of the memory belongs to the LEON; what lies below is free for networks. With the
+/// feature `top` these are the last 48 KB, without it (as in the first bring-up) the 512 KB above the SHAVEs' slices.
+pub const LEON: u32 = if cfg!(feature = "top") { 0x701F_4000 } else { SLICES_END };
+/// Window in which the monitor loads and calls.
+pub const SCRATCH: (u32, u32) = if cfg!(feature = "top") { (LEON + 0x5000, 0x7020_0000) } else { (0x701E_0000, 0x701F_0000) };
+pub const PAYLOAD: u32 = if cfg!(feature = "top") { 0x701F_A000 } else { 0x701E_0000 };
+pub const PARAM: u32 = if cfg!(feature = "top") { SCRATCH.0 } else { 0x701E_8000 };
+pub const RESULT: u32 = PARAM + if cfg!(feature = "top") { 0x400 } else { 0x800 };
+pub const STAGING: u32 = if cfg!(feature = "top") { PARAM + 0x800 } else { 0x701E_A000 };
+pub const STAGING_WORDS: u32 = if cfg!(feature = "top") { 512 } else { 2048 };
+/// Stack of the LEON program, growing down; it keeps registers of the monitor in the 28 bytes above.
+pub const STACK_TOP: u32 = if cfg!(feature = "top") { 0x701F_FF80 } else { 0x701E_F000 };
 
 // ---- operations
 pub const OP_HELLO: u32 = 0;
@@ -94,6 +100,14 @@ pub const OP_GET_BLOCK: u32 = 8;
 pub const OP_SET_BLOCK: u32 = 9;
 /// Largest block of the two operations above.
 pub const BLOCK_WORDS: u32 = 128;
+/// arg = number of stops to run through; PARAM = list of records (0: go on behind the last stop), then the addresses of
+/// the driver's `start`, `next` and `stop`, of the 12 counters, the wait limit and the address of a running counter (0:
+/// none). RESULT = stops done, SHAVEs that did not stop (one bit each), then the count at every stop since the start.
+pub const OP_NET: u32 = 10;
+pub const NET_WORDS: u32 = 7;
+pub const NET_HEAD: u32 = 2;
+/// Most stops of one call.
+pub const NET_STOPS: u32 = 250;
 
 pub const HELLO: u32 = 0x5348_5631;
 /// The host passes this only when it was started with --power-on.
@@ -126,6 +140,11 @@ const SWITCH_US: u32 = 130;
 
 fn in_slices(addr: u32, words: u32) -> bool {
     addr & 3 == 0 && (CMX..SLICES_END).contains(&addr) && words <= (SLICES_END - addr) / 4
+}
+
+/// In the memory that is not the LEON's.
+fn is_free(addr: u32, words: u32) -> bool {
+    addr & 3 == 0 && (CMX..LEON).contains(&addr) && words <= (LEON - addr) / 4
 }
 
 /// Power (only with the key), clock, reset and a register-file check of SHAVE `n`; leaves it halted.
@@ -325,6 +344,68 @@ fn run(b: &mut impl Bus, rounds: u32) -> u32 {
     if failed == count { OK } else { E_TIMEOUT }
 }
 
+/// Let all 12 SHAVEs work through a list of records (spec section 19), `stops` times until they all stop.
+fn net(b: &mut impl Bus, stops: u32) -> u32 {
+    let [list, start, next, stop, flags, limit, timer] = core::array::from_fn(|k| b.rd(PARAM + 4 * k as u32));
+    let known = in_slices(start & !3, 1) && in_slices(next & !3, 1) && in_slices(stop, 1) && stop & 15 == 0;
+    if stops == 0 || stops > NET_STOPS || !known || !is_free(flags, SHAVES) || (list != 0 && !is_free(list, 4)) {
+        return E_ARG;
+    }
+    for n in 0..SHAVES {
+        let s = shave(n);
+        b.wr(s + sreg::CTRL, CTRL_HALT);
+        if list != 0 {
+            b.wr(flags + 4 * n, 0);
+            b.wr(s + sreg::ICACHE_CTRL, 0x20);
+            b.wr(s + sreg::I0 + 4 * 17, 8 * n);
+            b.wr(s + sreg::I0 + 4 * 18, list);
+            b.wr(s + sreg::I0 + 4 * 30, stop);
+        }
+    }
+    let begin = if timer != 0 { b.rd(timer) } else { 0 };
+    let mut count = 0u32;
+    for k in 0..stops {
+        for n in 0..SHAVES {
+            b.wr(shave(n) + sreg::CLEAR_STATUS, 0xFFFF_FFFF);
+            b.wr(shave(n) + sreg::PC, if k == 0 && list != 0 { start } else { next });
+        }
+        for n in 0..SHAVES {
+            b.wr(shave(n) + sreg::CTRL, CTRL_RUN);
+        }
+        // one after another: all have to come anyway
+        let mut left = limit;
+        for n in 0..SHAVES {
+            let s = shave(n);
+            // the reason alone may still be the one of the stop before; the program counter was set since
+            while b.rd(s + sreg::PC) & !15 != stop || b.rd(s + sreg::HALT_REASON) & HALT_SWIH_1F != HALT_SWIH_1F {
+                if left == 0 {
+                    return late(b, k, stop);
+                }
+                left -= 1;
+            }
+        }
+        count = if timer != 0 { b.rd(timer).wrapping_sub(begin) } else { count.wrapping_add(limit - left) };
+        b.wr(RESULT + 4 * (NET_HEAD + k), count);
+    }
+    b.wr(RESULT, stops);
+    b.wr(RESULT + 4, 0);
+    OK
+}
+
+/// Halt all SHAVEs and say which ones had not stopped.
+fn late(b: &mut impl Bus, done: u32, stop: u32) -> u32 {
+    let mut open = 0;
+    for n in 0..SHAVES {
+        if b.rd(shave(n) + sreg::PC) & !15 != stop {
+            open |= 1 << n;
+        }
+        b.wr(shave(n) + sreg::CTRL, CTRL_HALT);
+    }
+    b.wr(RESULT, done);
+    b.wr(RESULT + 4, open);
+    E_TIMEOUT
+}
+
 /// Next number of the test data (xorshift32; never 0 for a seed that is not 0).
 pub const fn next_random(mut x: u32) -> u32 {
     x ^= x << 13;
@@ -343,7 +424,7 @@ pub fn dispatch(b: &mut impl Bus, op: u32, arg: u32) -> u32 {
         OP_COPY | OP_FILL | OP_GEN => {
             let (dst, x, y) = (b.rd(PARAM), b.rd(PARAM + 4), b.rd(PARAM + 8));
             let words = if op == OP_COPY { y } else { x };
-            if !in_slices(dst, words) || (op == OP_COPY && x & 3 != 0) {
+            if !is_free(dst, words) || (op == OP_COPY && x & 3 != 0) {
                 return E_ARG;
             }
             let mut v = y;
@@ -386,6 +467,7 @@ pub fn dispatch(b: &mut impl Bus, op: u32, arg: u32) -> u32 {
             OK
         }
         OP_RUN => run(b, arg),
+        OP_NET => net(b, arg),
         _ => E_OP,
     }
 }

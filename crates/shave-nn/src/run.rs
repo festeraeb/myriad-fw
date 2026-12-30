@@ -1,6 +1,6 @@
 //! Runs a compiled network on anything that has the chip's memory and its 12 SHAVEs: the stick, or the model of it.
 
-use crate::compile::Image;
+use crate::image::Image;
 use crate::plan::{R, SHAVES};
 use shave_asm::sim::Machine;
 
@@ -48,6 +48,33 @@ pub fn compare(chip: &mut dyn Chip, image: &Image, picture: &[u8], want: &[Vec<f
         out.push((s.name.clone(), far, want[*t].iter().fold(0.0f32, |m, x| m.max(x.abs()))));
     }
     Ok(out)
+}
+
+/// The same picture on two chips: stop by stop the name, the bytes of the finished tensor and how many of them differ,
+/// and the cycles of both.
+pub struct Same {
+    pub name: String,
+    pub bytes: usize,
+    pub different: usize,
+    pub cycles: [u64; 2],
+}
+
+pub fn same(a: &mut dyn Chip, b: &mut dyn Chip, image: &Image, picture: &[u8]) -> R<Vec<Same>> {
+    let (at, p) = image.input.picture(picture)?;
+    a.write(at, &p)?;
+    b.write(at, &p)?;
+    image.steps.iter().enumerate().map(|(k, s)| {
+        let list = (k == 0).then_some(image.list);
+        let cycles = [a.go(image, list)?, b.go(image, list)?];
+        let (bytes, different) = match &s.tensor {
+            None => (0, 0),
+            Some((_, port)) => {
+                let (x, y) = (a.read(port.view.at, port.span())?, b.read(port.view.at, port.span())?);
+                (x.len(), x.iter().zip(&y).filter(|(x, y)| x != y).count())
+            }
+        };
+        Ok(Same { name: s.name.clone(), bytes, different, cycles })
+    }).collect()
 }
 
 impl Chip for Machine {

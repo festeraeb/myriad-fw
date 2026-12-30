@@ -7,6 +7,14 @@ use std::time::Duration;
 /// One request and its reply.
 pub trait Link {
     fn ask(&mut self, request: &[u8]) -> R<Vec<u8>>;
+    /// A request with one long transfer behind it.
+    fn ask_with(&mut self, _request: &[u8], _data: &[u8]) -> R<Vec<u8>> {
+        Err("this link has no streams".into())
+    }
+    /// A request whose reply is one long transfer of `n` bytes.
+    fn ask_for(&mut self, _request: &[u8], _n: usize) -> R<Vec<u8>> {
+        Err("this link has no streams".into())
+    }
     /// True for the model chip: nothing it says is a measurement.
     fn model(&self) -> bool {
         false
@@ -18,13 +26,24 @@ impl Link for Usb {
         self.send(request)?;
         self.receive(Duration::from_secs(5))
     }
+    fn ask_with(&mut self, request: &[u8], data: &[u8]) -> R<Vec<u8>> {
+        self.send(request)?;
+        self.send(data)?;
+        self.receive(Duration::from_secs(5))
+    }
+    fn ask_for(&mut self, request: &[u8], n: usize) -> R<Vec<u8>> {
+        self.send(request)?;
+        self.receive_long(n, Duration::from_secs(5))
+    }
 }
 
 /// Bytes of code or data in one load command.
 const LOAD: usize = 496;
 const DUMP: u32 = 512;
 /// Words one copy from the staging area may move.
-const STAGE_WORDS: usize = 2048;
+const STAGE_WORDS: usize = STAGING_WORDS as usize;
+/// The monitor receives streams in whole packets of this size.
+const PACKET: usize = 512;
 
 pub struct Job {
     pub shave: u32,
@@ -147,6 +166,49 @@ impl<L: Link> Monitor<L> {
             }
         }
         Ok(())
+    }
+
+    /// Any number of bytes to an address below the LEON's memory, in one transfer.
+    pub fn stream_in(&mut self, at: u32, data: &[u8]) -> R<()> {
+        // the monitor wants room for whole packets; what would reach into its own memory goes the slow way
+        let mut n = data.len();
+        if at as usize + n.next_multiple_of(PACKET) > LEON as usize {
+            n -= n % PACKET;
+        }
+        if n > 0 {
+            let got = self.link.ask_with(&request(b'S', &[at, n as u32]), &data[..n])?;
+            match to_words(&got)[..] {
+                [m] if m as usize == n => {}
+                [m] => return Err(format!("stream of {n} bytes to {at:#010x}: {}", if m == 0xBAD0_BAD0 { name(m) } else { format!("{m} arrived") })),
+                _ => return Err(format!("stream: reply of {} bytes", got.len())),
+            }
+        }
+        match &data[n..] {
+            [] => Ok(()),
+            rest if rest.len() % 4 == 0 => self.place(at + n as u32, &to_words(rest)),
+            _ => Err("the end of the memory can only be written in words".into()),
+        }
+    }
+
+    pub fn stream_out(&mut self, at: u32, n: usize) -> R<Vec<u8>> {
+        let b = self.link.ask_for(&request(b'G', &[at, n as u32]), n)?;
+        if b.len() == n { Ok(b) } else { Err(format!("stream from {at:#010x}: {} bytes instead of {n}", b.len())) }
+    }
+
+    /// Run a network from the start of `list`, or on from its last stop, through `stops` stops: the count at each of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn net(&mut self, list: u32, [start, next, stop]: [u32; 3], flags: u32, stops: u32, limit: u32, timer: u32) -> R<Vec<u32>> {
+        self.load(PARAM, &[list, start, next, stop, flags, limit, timer])?;
+        let code = self.call(OP_NET, stops)?;
+        if code == E_TIMEOUT {
+            let r = self.dump(RESULT, NET_HEAD)?;
+            let open: Vec<String> = (0..SHAVES).filter(|n| r[1] >> n & 1 != 0).map(|n| n.to_string()).collect();
+            return Err(format!("the network did not stop in time after stop {}; still running: SHAVE {}", r[0], open.join(", ")));
+        }
+        if code != OK {
+            return Err(format!("running the network: {}", name(code)));
+        }
+        Ok(self.dump(RESULT, NET_HEAD + stops)?.split_off(NET_HEAD as usize))
     }
 
     pub fn fill(&mut self, at: u32, words: u32, value: u32) -> R<()> {

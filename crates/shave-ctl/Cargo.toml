@@ -5,3 +5,7 @@ edition = "2021"
 publish = false
 license = "Apache-2.0"
 description = "SHAVE bring-up sequences for the Myriad 2 LEON; no_std, runs on the chip and against a model on the host"
+
+[features]
+# monitor and LEON program in the last 48 KB of the memory instead of the last 512
+top = []

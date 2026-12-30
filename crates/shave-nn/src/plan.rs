@@ -452,7 +452,6 @@ pub fn join(mut parts: Vec<(u32, Vec<u8>)>) -> R<Vec<(u32, Vec<u8>)>> {
 mod tests {
     use super::*;
     use crate::kernels;
-    use shave_asm::asm::assemble;
     use shave_asm::sim::{Machine, CMX};
 
     pub struct Random(pub u64);
@@ -470,8 +469,7 @@ mod tests {
     }
 
     pub fn programs() -> Program {
-        let text: String = kernels::all().into_iter().map(|k| k.1).collect();
-        assemble(&text, CMX).unwrap()
+        kernels::programs().unwrap()
     }
 
     /// Run the records of `w` on 12 cores; the cycles it took.

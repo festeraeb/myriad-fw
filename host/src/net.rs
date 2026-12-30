@@ -1,0 +1,116 @@
+//! `shave12 net`: neural networks on the stick, compared with the answers another program gave and with the model of the
+//! chip.
+//!
+//!   shave12 net STREAM PAYLOAD FOLDER [N] [--power-on] [options]    N pictures on the stick
+//!   shave12 net model - FOLDER [N] [options]                        the same without a stick
+//!
+//! FOLDER is a test network (`shave_nn::folder`). Options: those of the compiler (`shave_nn::compile::Options`),
+//! `exact` compares every tensor with the model byte by byte, `calibrate=N`.
+
+use crate::board::Board;
+use crate::monitor::{name, Link, Monitor};
+use crate::usb::R;
+use shave_ctl::{LEON, OK, SHAVES, SLICES_END};
+use shave_nn::folder::{top, Folder, Score};
+use shave_nn::image::Image;
+use shave_nn::run::{self, Chip};
+use shave_nn::{compile, kernels};
+use std::time::Instant;
+
+/// Low word of the running counter; 0 as long as we do not know it.
+pub const TIMER: u32 = 0x10F2_00E8;
+/// Wait loops of the LEON per stop, about half a second.
+const LIMIT: u32 = 1_000_000;
+
+impl<L: Link> Chip for Monitor<L> {
+    fn write(&mut self, at: u32, bytes: &[u8]) -> R<()> {
+        self.stream_in(at, bytes)
+    }
+    fn read(&mut self, at: u32, n: usize) -> R<Vec<u8>> {
+        self.stream_out(at, n)
+    }
+    fn go(&mut self, image: &Image, list: Option<u32>) -> R<u64> {
+        let r = self.net(list.unwrap_or(0), [image.start, image.next, image.stop], image.flags, 1, LIMIT, TIMER)?;
+        Ok(r[0] as u64)
+    }
+    fn list(&mut self, image: &Image, list: u32, stops: usize) -> R<Vec<u64>> {
+        let r = self.net(list, [image.start, image.next, image.stop], image.flags, stops as u32, LIMIT, TIMER)?;
+        Ok(r.into_iter().map(u64::from).collect())
+    }
+}
+
+pub struct Job {
+    folder: Folder,
+    image: Image,
+    pictures: usize,
+    exact: bool,
+}
+
+impl Job {
+    pub fn new(args: &[&str]) -> R<Job> {
+        let folder = Folder::open(*args.first().ok_or("which folder?")?)?;
+        let pictures = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1);
+        let mut o = compile::Options::from_words(args[1..].iter().copied())?;
+        if LEON > SLICES_END {
+            o.more.push((SLICES_END, LEON));
+        }
+        let n = args.iter().find_map(|a| a.strip_prefix("calibrate=")).map(|n| n.parse().map_err(|_| "calibrate")).transpose()?;
+        let image = compile::compile(&folder.net, &folder.ranges(n)?, &kernels::programs()?, &o)?;
+        println!("network: {} bytes; {}", image.parts.iter().map(|p| p.1.len()).sum::<usize>(), image.note("memory").unwrap_or(""));
+        Ok(Job { folder, image, pictures, exact: args.contains(&"exact") })
+    }
+
+    pub fn run<L: Link>(&self, m: &mut Monitor<L>, power: bool) -> R<()> {
+        for n in 0..SHAVES {
+            match m.bring_up(n, power)? {
+                OK => {}
+                code => return Err(format!("SHAVE {n}: {}", name(code))),
+            }
+        }
+        let t = Instant::now();
+        run::load(m, &self.image)?;
+        println!("12 SHAVEs up, network loaded in {:.1} ms", 1e3 * t.elapsed().as_secs_f64());
+        for (at, b) in &self.image.parts {
+            let back = m.stream_out(*at, b.len())?;
+            if let Some(k) = (0..b.len()).find(|&k| back[k] != b[k]) {
+                return Err(format!("memory at {:#010x} reads {:#04x}, written {:#04x}", at + k as u32, back[k], b[k]));
+            }
+        }
+        println!("all of it reads back as written");
+        let f = &self.folder;
+        if self.exact {
+            let mut model = Board::new().machine;
+            run::load(&mut model, &self.image)?;
+            let mut wrong = 0;
+            for s in run::same(m, &mut model, &self.image, &f.picture(0)?)? {
+                println!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
+                wrong += s.different;
+            }
+            println!("{}", if wrong == 0 { "every tensor is exactly what the model computes" } else { "NOT what the model computes" });
+        }
+        let (mut score, mut whole, mut cycles) = (Score::default(), 0.0, vec![]);
+        for k in 0..self.pictures {
+            let picture = f.picture(k)?;
+            let t = Instant::now();
+            let (y, c) = run::run(m, &self.image, &picture)?;
+            whole += t.elapsed().as_secs_f64();
+            cycles = c;
+            let want = f.output(k)?;
+            score.add(&y, &want, f.labels.get(k).copied());
+            if k == 0 {
+                let class = |x: &[f32]| f.classes.get(top(x)).cloned().unwrap_or_default();
+                println!("picture 0: {} {} ({:.3}), expected {} {} ({:.3})", top(&y), class(&y), y[top(&y)], top(&want), class(&want), want[top(&want)]);
+            }
+        }
+        println!("{score:?}");
+        println!("{:.2} ms per picture with both transfers; the last one ran for a count of {}", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
+        if self.image.steps.len() > 1 {
+            let mut before = 0;
+            for (s, t) in self.image.steps.iter().zip(&cycles) {
+                println!("{:9}  {:6.1} multiply-adds per count  {}", t - before, s.work as f64 / (t - before).max(1) as f64, s.name);
+                before = *t;
+            }
+        }
+        Ok(())
+    }
+}

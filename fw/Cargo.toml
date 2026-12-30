@@ -12,6 +12,9 @@ path = "src/lib.rs"
 [dependencies]
 shave-ctl = { path = "../crates/shave-ctl" }
 
+[features]
+top = ["shave-ctl/top"]
+
 [profile.release]
 opt-level = "s"
 lto = "fat"

@@ -9,3 +9,7 @@ description = "Boots our firmware on the Movidius stick over USB and brings up i
 [dependencies]
 shave-asm = { path = "../crates/shave-asm" }
 shave-ctl = { path = "../crates/shave-ctl" }
+shave-nn = { path = "../crates/shave-nn" }
+
+[features]
+top = ["shave-ctl/top"]

@@ -1,19 +1,25 @@
 #!/bin/bash
-# build.sh : monitor, LEON program and host tool -> out/ (usbmon.mvcmd, leon.bin, shave12). Needs llvm-mc and cargo +nightly.
+# build.sh [top] : monitor, LEON program and host tool -> out/ (usbmon.mvcmd, leon.bin, shave12). Needs llvm-mc and
+# cargo +nightly. With `top` the monitor and the LEON program live in the last 48 KB of the memory -> out/top/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p out
+OUT=out LEON=0x701E0000 FEATURES=() DEFS=()
+if [ "${1:-}" = top ]; then
+    OUT=out/top LEON=0x701FA000 FEATURES=(--features top) DEFS=(--defsym TOP=1)
+fi
+mkdir -p "$OUT"
 MC=$(command -v llvm-mc || command -v llvm-mc-18)
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-CARGO_TARGET_DIR=$PWD/out/target cargo build -q --release -p shave12
-cp out/target/release/shave12 out/shave12
+TARGET=$PWD/$OUT/target
+CARGO_TARGET_DIR=$TARGET cargo build -q --release -p shave12 "${FEATURES[@]}"
+cp "$TARGET/release/shave12" "$OUT/shave12"
 # run-time cap of the monitor about 60 s instead of 20 (0x03000000 polls), so a whole run fits; 0x5A000000 is 10 minutes
-"$MC" --triple=sparcel -filetype=obj --defsym ABS_POLLS="${ABS_POLLS:-0x09000000}" usb/usbmon.s -o out/usbmon.o
-out/shave12 link out/usbmon.o 0x70180000 .text out/usbmon.bin
-out/shave12 stream out/usbmon.bin 0x70180000 out/usbmon.mvcmd
-rm -rf out/target-leon/sparcel-myriad/release/build/myriad-fw
-(cd fw && CARGO_TARGET_DIR=../out/target-leon cargo +nightly rustc -q --release -- --emit=obj)
-mapfile -t OBJ < <(find out/target-leon/sparcel-myriad -name 'myriad_fw-*.o')
+"$MC" --triple=sparcel -filetype=obj --defsym ABS_POLLS="${ABS_POLLS:-0x09000000}" "${DEFS[@]}" usb/usbmon.s -o "$OUT/usbmon.o"
+"$OUT/shave12" link "$OUT/usbmon.o" 0x70180000 .text "$OUT/usbmon.bin"
+"$OUT/shave12" stream "$OUT/usbmon.bin" 0x70180000 "$OUT/usbmon.mvcmd"
+rm -rf "$TARGET-leon/sparcel-myriad/release/build/myriad-fw"
+(cd fw && CARGO_TARGET_DIR=$TARGET-leon cargo +nightly rustc -q --release "${FEATURES[@]}" -- --emit=obj)
+mapfile -t OBJ < <(find "$TARGET-leon/sparcel-myriad" -name 'myriad_fw-*.o')
 [ "${#OBJ[@]}" = 1 ] || { echo "expected one LEON object, found ${#OBJ[@]}"; exit 1; }
-cp "${OBJ[0]}" out/leon.o
-out/shave12 link out/leon.o 0x701E0000 .text.entry out/leon.bin
+cp "${OBJ[0]}" "$OUT/leon.o"
+"$OUT/shave12" link "$OUT/leon.o" "$LEON" .text.entry "$OUT/leon.bin"

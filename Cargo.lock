@@ -23,4 +23,5 @@ version = "0.1.0"
 dependencies = [
  "shave-asm",
  "shave-ctl",
+ "shave-nn",
 ]

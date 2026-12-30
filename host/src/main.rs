@@ -6,11 +6,14 @@
 //!   shave12 model [--power-on] [--islands-on] [--until a..e]    the same stages against the model, no stick
 //!   shave12 socket PATH PAYLOAD [..]                   the same against an emulator on a socket (tools/check_leon.py)
 //!   shave12 lab STREAM PAYLOAD [--power-on]            run pieces of machine code from standard input (host/src/lab.rs)
+//!   shave12 net STREAM PAYLOAD FOLDER [N] [..]         neural networks (host/src/net.rs)
 
+mod board;
 mod chip;
 mod lab;
 mod link;
 mod monitor;
+mod net;
 mod stages;
 mod usb;
 
@@ -88,7 +91,7 @@ fn main() -> ExitCode {
             None => return usage(),
         }
     }
-    let known = |a: &&str| matches!(*a, "--power-on" | "--islands-on" | "--until");
+    let known = |a: &&str| matches!(*a, "-" | "--power-on" | "--islands-on" | "--until");
     if args.iter().any(|a| a.starts_with('-') && !known(a)) {
         return usage();
     }
@@ -99,6 +102,19 @@ fn main() -> ExitCode {
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)))(),
         ["run", stream, payload, ..] => on_the_stick(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => on_the_stick(stream, payload, |m| lab::run(m, o.power)),
+        ["net", "model", "-", ref rest @ ..] => {
+            println!("MODEL ONLY: no stick is used.\n");
+            net::Job::new(rest).and_then(|job| {
+                let mut m = Monitor { link: board::Board::new() };
+                job.run(&mut m, false).and_then(|()| match m.link.faults[..] {
+                    [] => Ok(()),
+                    _ => Err(m.link.faults.join("; ")),
+                })
+            })
+        }
+        ["net", stream, payload, ref rest @ ..] => {
+            net::Job::new(rest).and_then(|job| on_the_stick(stream, payload, |m| job.run(m, o.power)))
+        }
         ["socket", path, payload, ..] => {
             println!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));
@@ -129,6 +145,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | socket .. | link .. | stream ..");
+    eprintln!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | net .. | lab .. | socket .. | link .. | stream ..");
     ExitCode::from(64)
 }
