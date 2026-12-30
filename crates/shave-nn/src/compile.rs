@@ -634,11 +634,14 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
     }
     w.parts.push((l.list.from, std::mem::take(&mut w.records)));
     let port = |t: &Store| Port { view: t.view, shape: t.shape, factor: t.factor, memory: (t.begin(), t.size) };
+    let parts = join(w.parts)?;
+    let tensors = stores.iter().filter(|t| t.life.0 != usize::MAX).map(|t| t.begin() + t.size);
+    let end = parts.iter().map(|(at, b)| at + b.len() as u32).chain(tensors).max().ok_or("the network computes nothing")?;
     let mut notes = vec![("softmax".into(), if net.softmax { "yes" } else { "no" }.into()), ("memory".into(), l.note)];
     notes.extend(o.strips.iter().map(|(a, b, n)| ("strips".into(), format!("{a} to {b}: {n}"))));
     notes.extend(o.bytes.iter().map(|t| ("bytes".into(), t.clone())));
     Ok(Image {
-        parts: join(w.parts)?,
+        parts,
         input: port(&stores[0]),
         output: port(&stores[output]),
         code: std::array::from_fn(|n| l.code.base(n)),
@@ -647,6 +650,7 @@ pub fn compile(net: &Net, ranges: &Ranges, o: &Options) -> R<Image> {
         stop: l.code.label("stop")?,
         flags: l.flags,
         list: l.list.from,
+        end,
         steps: stops,
         notes,
     })
@@ -750,6 +754,8 @@ mod tests {
                 for k in order {
                     y[k] = run(&mut m, &image, &pictures[k])?.0;
                 }
+                // what lies above belongs to the monitor and the program of the LEON
+                assert!(m.bytes(image.end, (CMX + 16 * SLICE - image.end) as usize).iter().all(|b| *b == 0), "network {seed} writes above its end");
                 Ok((image.notes.into_iter().filter(|n| n.0 == "strips" || n.0 == "bytes").collect(), y))
             };
             let whole = Options { small: false, ..Options::default() };

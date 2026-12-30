@@ -31,9 +31,17 @@ impl Board {
 
     /// The LEON looks after the SHAVEs: they have had all the time they needed.
     pub fn finish(&mut self) {
+        if self.machine.cores.iter().all(|c| c.stopped.is_some()) {
+            return;
+        }
+        let mine = |m: &Machine| m.bytes(LEON, (CMX + CMX_BYTES as u32 - LEON) as usize).to_vec();
+        let before = mine(&self.machine);
         if let Err(e) = self.machine.run(300_000_000) {
             self.faults.push(e);
             self.machine.cores.iter_mut().for_each(|c| c.stopped = c.stopped.or(Some(0)));
+        }
+        if let Some(k) = mine(&self.machine).iter().zip(&before).position(|(a, b)| a != b) {
+            self.faults.push(format!("a SHAVE wrote into the monitor or the program of the LEON, at {:#010x}", LEON + k as u32));
         }
     }
 }

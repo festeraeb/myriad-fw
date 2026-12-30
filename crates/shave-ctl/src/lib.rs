@@ -28,6 +28,7 @@ pub const PWR: u32 = 0x20EF_0000;
 
 pub const SHAVES: u32 = 12;
 pub const CMX: u32 = 0x7000_0000;
+pub const CMX_BYTES: u32 = 0x20_0000;
 pub const SLICE: u32 = 0x2_0000;
 /// End of the slices of the 12 SHAVEs.
 pub const SLICES_END: u32 = CMX + SHAVES * SLICE;

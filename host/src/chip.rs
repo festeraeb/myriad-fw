@@ -8,8 +8,6 @@ use shave_asm::model::{self, Mem};
 use shave_ctl::*;
 use std::collections::HashMap;
 
-const CMX_BYTES: u32 = 0x20_0000;
-
 /// Things that can be wrong with a chip, to see the stages notice.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]

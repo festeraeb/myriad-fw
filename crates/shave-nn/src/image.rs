@@ -1,7 +1,7 @@
 //! A network ready for the chip: everything that goes into its memory once, and where the picture and the answer lie.
 //! Kept in a file, so that whoever runs it needs no compiler.
 //!
-//! The file is made of 32-bit words, low byte first: "SHVN", version, `start`, `next`, `stop`, `flags`, `list`; where the
+//! The file is made of 32-bit words, low byte first: "SHVN", version, `start`, `next`, `stop`, `flags`, `list`, `end`; where the
 //! programs of the 12 SHAVEs begin (12 words); the input and the output with 10 words each (address, bytes per pixel, bytes per row, 1 for bytes or 0 for 16-bit floats,
 //! channels, rows, columns, factor as a 32-bit float, address and size of its memory); number of parts, number of stops,
 //! bytes of text. Then address and size of every part, the multiply-adds of every stop (low word, high word), the bytes
@@ -86,6 +86,8 @@ pub struct Image {
     pub flags: u32,
     /// The list of records for a picture.
     pub list: u32,
+    /// End of the memory it uses, that of its tensors too.
+    pub end: u32,
     /// Every stop of the list.
     pub steps: Vec<Stop>,
     /// What else is good to know: ("softmax", "yes"), and what `found` needs, such as ("class", "cat") for every class.
@@ -97,9 +99,9 @@ const END: u32 = CMX + 0x20_0000;
 /// Most stops of one run, as in the program of the LEON.
 const STOPS: usize = 250;
 const MAGIC: u32 = u32::from_le_bytes(*b"SHVN");
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Words before the lists of parts and stops.
-const HEAD: usize = 7 + SHAVES + 20 + 3;
+const HEAD: usize = 8 + SHAVES + 20 + 3;
 
 impl Port {
     fn words(&self) -> [u32; 10] {
@@ -121,7 +123,7 @@ impl Port {
         let size = v.size() as u64;
         let last = v.at as u64 + (s.h as u64 - 1) * v.row as u64 + (s.w as u64 - 1) * v.pixel as u64 + s.c as u64 * size;
         small && inside(self.memory.0, self.memory.1, end) && v.at >= self.memory.0 && last <= self.memory.0 as u64 + self.memory.1 as u64
-            && s.c as u64 * size <= v.pixel as u64 && self.factor.is_normal() && self.factor > 0.0
+            && s.c as u64 * size <= v.pixel as u64 && s.w as u64 * v.pixel as u64 <= v.row as u64 && self.factor.is_normal() && self.factor > 0.0
     }
 }
 
@@ -140,14 +142,9 @@ impl Image {
         self.notes.iter().find(|n| n.0 == key).map(|n| n.1.as_str())
     }
 
-    /// The end of the memory it uses.
-    pub fn end(&self) -> u32 {
-        let ports = [&self.input, &self.output].map(|p| p.memory.0.saturating_add(p.memory.1));
-        self.parts.iter().map(|p| p.0.saturating_add(p.1.len() as u32)).chain(ports).max().unwrap_or(0)
-    }
-
-    /// Whatever is written, started or read lies in the memory below `end`. A damaged file must not get as far as the chip.
-    pub fn check(&self, end: u32) -> R<()> {
+    /// Whatever is written, started or read lies in the memory below `most`. A damaged file must not get as far as the chip.
+    pub fn check(&self, most: u32) -> R<()> {
+        let end = self.end.min(most);
         let whole = |at: u32, bytes: u32, step: u32| at % step == 0 && inside(at, bytes, end);
         // instructions begin at any byte; only the stop is looked for by its 16 bytes
         let code = |c: &u32| whole(*c, 16, 16) && [(self.start, 1), (self.next, 1), (self.stop, 16)].iter().all(|&(d, step)| d < 1 << 17 && whole(c.wrapping_add(d), 16, step));
@@ -156,7 +153,7 @@ impl Image {
             return wrong(&format!("{} bytes at {at:#x}", b.len()));
         }
         for (good, what) in [
-            (self.input.check(end), "the picture"), (self.output.check(end), "the answer"), (self.code.iter().all(code), "the programs"),
+            (self.end <= most, "its memory"), (self.input.check(end) && self.input.view.bytes, "the picture"), (self.output.check(end), "the answer"), (self.code.iter().all(code), "the programs"),
             (whole(self.flags, 4 * SHAVES as u32, 4), "the counters"), (whole(self.list, 16, 16), "the list"), ((1..=STOPS).contains(&self.steps.len()), "the stops"),
         ] {
             if !good {
@@ -168,7 +165,7 @@ impl Image {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let text: String = self.steps.iter().map(|s| format!("{}\n", s.name)).chain(self.notes.iter().map(|(k, v)| format!("{k} {v}\n"))).collect();
-        let mut w = vec![MAGIC, VERSION, self.start, self.next, self.stop, self.flags, self.list];
+        let mut w = vec![MAGIC, VERSION, self.start, self.next, self.stop, self.flags, self.list, self.end];
         w.extend(self.code);
         w.extend(self.input.words());
         w.extend(self.output.words());
@@ -196,7 +193,7 @@ impl Image {
             return Err("the file of the network is damaged: its checksum is wrong".into());
         }
         let head: Vec<u32> = (0..HEAD).map(word).collect::<R<_>>()?;
-        let ports = 7 + SHAVES;
+        let ports = 8 + SHAVES;
         let [parts, stops, text] = std::array::from_fn(|k| head[ports + 20 + k] as usize);
         if parts > b.len() / 8 || stops > STOPS || text > b.len() {
             return Err(short());
@@ -218,12 +215,13 @@ impl Image {
             parts: list,
             input: Port::from_words(&head[ports..ports + 10]),
             output: Port::from_words(&head[ports + 10..ports + 20]),
-            code: std::array::from_fn(|n| head[7 + n]),
+            code: std::array::from_fn(|n| head[8 + n]),
             start: head[2],
             next: head[3],
             stop: head[4],
             flags: head[5],
             list: head[6],
+            end: head[7],
             steps,
             notes: lines.filter_map(|l| l.split_once(' ')).map(|(k, v)| (k.into(), v.into())).collect(),
         };
@@ -253,6 +251,7 @@ mod tests {
             stop: 32,
             flags: CMX + 0x400,
             list: CMX + 0x500,
+            end: CMX + 0x1000,
             steps: vec![Stop { name: "all of it".into(), work: 5 << 33, made: None }],
             notes: vec![("class".into(), "a cat, or \"two\"".into())],
         }

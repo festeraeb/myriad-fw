@@ -213,6 +213,10 @@ impl<L: Link> Monitor<L> {
 
     /// Any number of bytes to an address below the LEON's memory, in one transfer.
     pub fn stream_in(&mut self, at: u32, data: &[u8]) -> R<()> {
+        // the monitor refuses other addresses, but would then take the data for its next requests
+        if at < CMX || at as usize + data.len() > LEON as usize {
+            return Err(format!("{} bytes at {at:#010x} are not in the memory for networks", data.len()));
+        }
         // the monitor wants room for whole packets; what would reach into its own memory goes the slow way
         let mut n = data.len();
         if at as usize + n.next_multiple_of(PACKET) > LEON as usize {
@@ -234,6 +238,9 @@ impl<L: Link> Monitor<L> {
     }
 
     pub fn stream_out(&mut self, at: u32, n: usize) -> R<Vec<u8>> {
+        if n == 0 || at < CMX || at as usize + n > (CMX + CMX_BYTES) as usize {
+            return Err(format!("{n} bytes from {at:#010x} are not in the memory"));
+        }
         let b = self.link.ask_for(&request(b'G', &[at, n as u32]), n)?;
         if b.len() == n { Ok(b) } else { Err(format!("stream from {at:#010x}: {} bytes instead of {n}", b.len())) }
     }
