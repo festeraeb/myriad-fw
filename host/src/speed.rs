@@ -67,6 +67,33 @@ impl<L: Link> Meter<'_, L> {
     }
 }
 
+/// The memory outside the slices, as the kernels read it: 8 bytes after 8 bytes. The model takes `FAR_WAIT` for a load, from
+/// somebody else's measurement; this is where our own number comes from.
+fn outside<L: Link>(s: &mut Meter<L>) -> R<()> {
+    if !s.m.far()? {
+        return Ok(());
+    }
+    // what one SHAVE reads in one run
+    let part = TURNS * PACKETS * 8;
+    s.m.stream_in(FAR, &vec![0; (part * SHAVES) as usize])?;
+    say!("\nmemory outside the slices, cycles for a packet with one load of 8 bytes, by number of SHAVEs, and MB/s for all together at 600 MHz");
+    for (what, op, apart) in [
+        ("one unit, each its own 512 KB", "lsu0.ldi.64.l v0 i1", part),
+        ("both units in turn", "", part),
+        ("one unit, all the same 512 KB", "lsu0.ldi.64.l v0 i1", 0),
+    ] {
+        let body: String = (0..PACKETS).map(|k| if op.is_empty() { format!("lsu{}.ldi.64.l v{} i1\n", k % 2, k % 8) } else { format!("{op}\n") }).collect();
+        let mut line = format!("{what:40}");
+        for n in [1u32, 2, 4, 6, 8, 12] {
+            let at: Vec<[u32; 2]> = (0..n).map(|k| [FAR + apart * k; 2]).collect();
+            let c = s.cycles(&body, &at)?;
+            line += &format!(" {c:6.1} ({:4.0})", (n * 8) as f64 / c * 600.0);
+        }
+        say!("{line}");
+    }
+    Ok(())
+}
+
 fn up<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
     (0..SHAVES).try_for_each(|n| match m.bring_up(n, power)? {
         OK => Ok(()),
@@ -144,6 +171,7 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
         }
         say!("{line}");
     }
+    outside(&mut s)?;
     let at: Vec<[u32; 2]> = (0..SHAVES).map(|k| [slice(k) + 0x4000; 2]).collect();
     let packets = |t: &str| packets(&|_| t.to_string());
     let long = [

@@ -25,6 +25,8 @@
 ! transfers would have to be ended before the device could be configured again.
 !
 ! With --defsym TOP=1 everything lies in the last 48 KB of the memory, so that networks can use the rest.
+! With --defsym FAR=1 'S' and 'G' also take addresses in the 512 MB at 0x80000000. Only for a boot stream that starts that
+! memory first (shave12 withmemory): without it the USB controller waits for ever for an answer. NOT TRIED ON THE CHIP.
 !
 ! Data (D = 0x701C0000, CMX, outside the image; D-cache off so DMA needs no flushing):
 !   +0x000 TRB ep0 OUT, +0x010 TRB ep0 IN, +0x020 TRB ep1 OUT, +0x030 TRB ep1 IN
@@ -188,10 +190,24 @@ _start:
 	.ifndef NO_CLK
 	! System clock to 600 MHz on PLL0 (see probe/pd.s); the USB suspend clock below is derived from it.
 	set 0x10F00000, %l1		! CPR
+	.ifdef FAR			! the start-up of the memory has just set this PLL and put it back: do not wait for ever
+	set 0x100000, %g3
+1:	ld [%l1 + 0x54], %g1
+	andcc %g1, 2, %g0
+	bne 2f
+	nop
+	subcc %g3, 1, %g3
+	bne 1b
+	nop
+	ba fail
+	mov 7, %o0
+2:
+	.else
 1:	ld [%l1 + 0x54], %g1
 	andcc %g1, 2, %g0
 	be 1b
 	nop
+	.endif
 	set 0x18810, %g1
 	st %g1, [%l1 + 0x50]
 	set 0x100000, %g3
@@ -228,6 +244,15 @@ _start:
 	ld [%l1 + 0x04], %g1
 	or %g1, 0xc4, %g1
 	st %g1, [%l1 + 0x04]
+
+	.ifdef FAR
+	! Clocks on the way to the memory at 0x80000000, all on. ZeroMips/aiy-myriad, kit/cdma.py: without them the chip's own
+	! copying unit hangs when it reads there and loses what it writes.
+	set 0x30F1003C, %g2
+	mov -1, %g1
+	st %g1, [%g2]
+	st %g1, [%g2 + 4]
+	.endif
 
 	! Aux clocks: config word (source << 28 | numerator << 16 | denominator) at 0x10F00070 + 4n,
 	! enable bit n in 0x10F000F0. Aux 15 = 600 MHz * 1/30 = 20 MHz USB suspend clock; aux 29 = source 2 * 1/10.
@@ -1107,6 +1132,12 @@ not_dump:
 	nop
 	ld [%g3 + 4], %o2
 	ld [%g3 + 8], %o3
+	.ifdef FAR
+	set 0x80000000, %g1
+	cmp %o2, %g1
+	bgeu far_in
+	nop
+	.endif
 	set 0x70000000, %g1
 	cmp %o2, %g1
 	blu cmd_bad
@@ -1115,6 +1146,7 @@ not_dump:
 	cmp %o2, %g1
 	bgeu cmd_bad
 	nop
+in_below:				! ends at %g1
 	sub %g1, %o2, %g1
 	add %o3, 511, %o3		! the core wants whole packets of room
 	andn %o3, 511, %o3
@@ -1152,17 +1184,24 @@ not_in:
 	nop
 	ld [%g3 + 4], %o2
 	ld [%g3 + 8], %o3
+	cmp %o3, 0
+	be cmd_bad
+	nop
+	.ifdef FAR
+	set 0x80000000, %g1
+	cmp %o2, %g1
+	bgeu far_out
+	nop
+	.endif
 	set 0x70000000, %g1
 	cmp %o2, %g1
 	blu cmd_bad
-	nop
-	cmp %o3, 0
-	be cmd_bad
 	nop
 	set 0x70200000, %g1		! up to the end of the memory
 	cmp %o2, %g1
 	bgeu cmd_bad
 	nop
+out_below:				! ends at %g1
 	sub %g1, %o2, %g1
 	cmp %o3, %g1
 	bgu cmd_bad
@@ -1198,6 +1237,30 @@ cmd_bad:
 	st %g1, [%g5 + 0x600]
 	ba bulk_send
 	mov 4, %o3
+	.ifdef FAR
+far_in:					! %o3 bytes at %o2 in the memory outside the slices: 512 MB, 24 bits of length
+	set 0xFFFE00, %g1
+	cmp %o3, %g1
+	bgu cmd_bad
+	nop
+	set 0xA0000000, %g1
+	cmp %o2, %g1
+	bgeu cmd_bad
+	nop
+	ba in_below
+	nop
+far_out:
+	set 0xFFFE00, %g1
+	cmp %o3, %g1
+	bgu cmd_bad
+	nop
+	set 0xA0000000, %g1
+	cmp %o2, %g1
+	bgeu cmd_bad
+	nop
+	ba out_below
+	nop
+	.endif
 1:	cmp %g1, 0x57			! 'W' poke
 	bne 2f
 	nop

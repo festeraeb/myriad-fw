@@ -77,6 +77,11 @@ const DUMP: u32 = 512;
 const STAGE_WORDS: usize = STAGING_WORDS as usize;
 /// The monitor receives streams in whole packets of this size.
 const PACKET: usize = 512;
+/// Bytes of one stream to or from the memory outside the slices: 0.1 s at the 40 MB/s USB 2 can do, so that no wait of the
+/// monitor or of this program comes near its end.
+const FAR_PIECE: usize = 0x40_0000;
+const _: () = assert!(FAR_PIECE <= FAR_STREAM as usize && FAR_PIECE % PACKET == 0);
+const NO_FAR: &str = "that memory is there only for a firmware built with `far` and started with its memory (docs/NETWORKS.md, 7)";
 
 pub struct Job {
     pub shave: u32,
@@ -214,6 +219,15 @@ impl<L: Link> Monitor<L> {
     /// Any number of bytes to an address below the LEON's memory, in one transfer.
     pub fn stream_in(&mut self, at: u32, data: &[u8]) -> R<()> {
         // the monitor refuses other addresses, but would then take the data for its next requests
+        if at >= FAR {
+            if (at - FAR) as usize + data.len().next_multiple_of(PACKET) > FAR_BYTES as usize || !self.far()? {
+                return Err(format!("{} bytes to {at:#010x}: {NO_FAR}", data.len()));
+            }
+            for (k, piece) in data.chunks(FAR_PIECE).enumerate() {
+                self.stream(at + (k * FAR_PIECE) as u32, piece)?;
+            }
+            return Ok(());
+        }
         if at < CMX || at as usize + data.len() > LEON as usize {
             return Err(format!("{} bytes at {at:#010x} are not in the memory for networks", data.len()));
         }
@@ -223,12 +237,7 @@ impl<L: Link> Monitor<L> {
             n -= n % PACKET;
         }
         if n > 0 {
-            let got = self.link.ask_with(&request(b'S', &[at, n as u32]), &data[..n])?;
-            match to_words(&got)[..] {
-                [m] if m as usize == n => {}
-                [m] => return Err(format!("stream of {n} bytes to {at:#010x}: {}", if m == 0xBAD0_BAD0 { name(m) } else { format!("{m} arrived") })),
-                _ => return Err(format!("stream: reply of {} bytes", got.len())),
-            }
+            self.stream(at, &data[..n])?;
         }
         match &data[n..] {
             [] => Ok(()),
@@ -237,7 +246,38 @@ impl<L: Link> Monitor<L> {
         }
     }
 
+    fn stream(&mut self, at: u32, data: &[u8]) -> R<()> {
+        let n = data.len();
+        let got = self.link.ask_with(&request(b'S', &[at, n as u32]), data)?;
+        match to_words(&got)[..] {
+            [m] if m as usize == n => Ok(()),
+            [m] => Err(format!("stream of {n} bytes to {at:#010x}: {}", if m == 0xBAD0_BAD0 { name(m) } else { format!("{m} arrived") })),
+            _ => Err(format!("stream: reply of {} bytes", got.len())),
+        }
+    }
+
+    /// Does this monitor stream to and from the memory outside the slices? One that does not refuses with 4 bytes instead of
+    /// 8. (One that does, in a boot stream without that memory's start-up, hangs here, and resets itself.)
+    pub fn far(&mut self) -> R<bool> {
+        Ok(self.link.ask(&request(b'G', &[FAR, 8]))?.len() == 8)
+    }
+
     pub fn stream_out(&mut self, at: u32, n: usize) -> R<Vec<u8>> {
+        if at >= FAR {
+            if n == 0 || (at - FAR) as usize + n > FAR_BYTES as usize || !self.far()? {
+                return Err(format!("{n} bytes from {at:#010x}: {NO_FAR}"));
+            }
+            let mut all = Vec::with_capacity(n);
+            while all.len() < n {
+                let (from, m) = (at + all.len() as u32, (n - all.len()).min(FAR_PIECE));
+                let b = self.link.ask_for(&request(b'G', &[from, m as u32]), m)?;
+                if b.len() != m {
+                    return Err(format!("stream from {from:#010x}: {} bytes instead of {m}", b.len()));
+                }
+                all.extend(b);
+            }
+            return Ok(all);
+        }
         if n == 0 || at < CMX || at as usize + n > (CMX + CMX_BYTES) as usize {
             return Err(format!("{n} bytes from {at:#010x} are not in the memory"));
         }

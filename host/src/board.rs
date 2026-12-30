@@ -22,11 +22,23 @@ impl Board {
     }
 
     fn in_memory(&mut self, a: u32, n: usize) -> bool {
+        if a & 3 == 0 && a >= FAR && (a - FAR) as usize + n <= FAR_BYTES as usize {
+            self.touch(a, n);
+            return true;
+        }
         let good = a & 3 == 0 && a >= CMX && (a - CMX) as usize + n <= CMX_BYTES;
         if !good {
             self.faults.push(format!("{n} bytes at {a:#010x}"));
         }
         good
+    }
+
+    /// The model keeps the memory outside the slices only as far as it was used.
+    pub fn touch(&mut self, a: u32, n: usize) {
+        let end = (a - FAR) as usize + n;
+        if self.machine.far.len() < end {
+            self.machine.far.resize(end, 0);
+        }
     }
 
     /// The LEON looks after the SHAVEs: they have had all the time they needed.
@@ -122,6 +134,10 @@ impl Link for Board {
                 4 * (w.len() - 4) as u32
             }
             b'C' if w[1] == PAYLOAD => dispatch(self, w[2], w[3]),
+            b'G' if w[1] == FAR && w[2] == 8 => {
+                self.touch(FAR, 8);
+                return Ok(self.machine.bytes(FAR, 8).to_vec());
+            }
             b'D' if w[2] % 4 == 0 && (4..=512).contains(&w[2]) && self.in_memory(w[1], w[2] as usize) => {
                 return Ok(self.machine.bytes(w[1], w[2] as usize).to_vec());
             }
@@ -132,7 +148,9 @@ impl Link for Board {
     fn ask_with(&mut self, q: &[u8], data: &[u8]) -> R<Vec<u8>> {
         let w = to_words(q);
         let room = data.len().next_multiple_of(512);
-        let good = q[0] == b'S' && w[2] as usize == data.len() && w[1] >= CMX && w[1] as usize + room <= LEON as usize;
+        let near = w[1] >= CMX && w[1] as usize + room <= LEON as usize;
+        let far = w[1] >= FAR && (w[1] - FAR) as usize + room <= FAR_BYTES as usize && w[2] <= FAR_STREAM;
+        let good = q[0] == b'S' && w[2] as usize == data.len() && (near || far);
         if good {
             self.machine.put(w[1], data);
         }
@@ -140,7 +158,7 @@ impl Link for Board {
     }
     fn ask_for(&mut self, q: &[u8], n: usize) -> R<Vec<u8>> {
         let w = to_words(q);
-        if q[0] == b'G' && w[2] as usize == n && self.in_memory(w[1] & !3, n + 3) {
+        if q[0] == b'G' && w[2] as usize == n && self.in_memory(w[1] & !3, n + (w[1] % 4) as usize) {
             return Ok(self.machine.bytes(w[1], n).to_vec());
         }
         Err("refused by the model".into())

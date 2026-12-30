@@ -610,3 +610,27 @@ Four weights lie 8 bits apart in a word, so shift, and, or make four bytes at on
 not earn that back: then the compiler keeps 1 byte per weight.
 
 Checked in the model of the chip only: every number the same as computed with the plain weights. Not yet on the stick.
+
+### 19.7 Weights in the memory outside the slices
+
+512 MB at 0x80000000. Facts from ZeroMips/aiy-myriad (docs/lab-notes.md, host/withddr.py, kit/cdma.py; the same chip, 512 MB written and checked there without a wrong word):
+
+- The boot ROM can call a program while it loads (record 0xBA, address). The vendor's boot streams begin with one that starts this memory. What stands in front of the vendor's main program, then our stream
+  without its first 4 bytes, is one valid boot stream (`shave12 withmemory`; the data of every load command stays at an address that is a multiple of 8). The file of the NCS kit has the same form as that of
+  Google's kit: call at byte 22048, next program at 32296.
+- The clocks at 0x30F1003C and 0x30F10040 have to be on for the way from the slices' copying unit to that memory. The monitor sets all of them.
+- 12 cores reading: about 1000 MB/s. Writing: 57 MB/s. We only read with the cores.
+
+We ran the start-up program in an emulator to see what it touches: clocks (PLL 0 is changed and put back, PLL 1 is started), the memory controller at 0x20E80000, its PHY at 0x20EE0000, a timer. It sets no
+voltage. That is a start for a program of our own.
+
+What we built on it, checked in the model only:
+
+- A monitor with `FAR=1` takes stream addresses up to 0xA0000000, at most 0xFFFE00 bytes at a time. Other monitors refuse them, and the host asks first (8 bytes from 0x80000000: a refusal has 4).
+- A kernel `conv_..f` copies the block of weights it starts on to the end of its core's room, 8 bytes at a time, and unpacks it from there if it has fewer than 8 bits. Its loop is the same as before. The
+  one-channel (depthwise) layers read their few weights straight from outside.
+- The model lets a core stand still for 57 cycles per load from there. It knows nothing of 12 cores waiting for one another.
+
+First on the stick, in this order: `trial .. weights kernels` with the firmware `top`, then `trial .. far` and `speed` with the firmware `far`. A wrong step here can hang the stick; then only unplugging
+helps.
+

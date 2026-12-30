@@ -30,6 +30,12 @@ pub const SHAVES: u32 = 12;
 pub const CMX: u32 = 0x7000_0000;
 pub const CMX_BYTES: u32 = 0x20_0000;
 pub const SLICE: u32 = 0x2_0000;
+/// The 512 MB outside the slices. They answer only after their start-up (`shave12 withmemory`), and only a monitor built for
+/// them (`tools/build.sh .. far`) streams there.
+pub const FAR: u32 = 0x8000_0000;
+pub const FAR_BYTES: u32 = 0x2000_0000;
+/// Most bytes of one stream there: a transfer block counts up to 24 bits, in whole packets.
+pub const FAR_STREAM: u32 = 0xFF_FE00;
 /// End of the slices of the 12 SHAVEs.
 pub const SLICES_END: u32 = CMX + SHAVES * SLICE;
 

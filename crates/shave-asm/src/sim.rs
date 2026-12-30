@@ -389,6 +389,9 @@ impl Machine {
     }
 
     pub fn bytes(&self, at: u32, n: usize) -> &[u8] {
+        if at >= FAR {
+            return &self.far[(at - FAR) as usize..][..n];
+        }
         &self.mem[(at - CMX) as usize..][..n]
     }
 

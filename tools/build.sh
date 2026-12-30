@@ -1,11 +1,19 @@
 #!/bin/bash
-# build.sh [top] : monitor, LEON program and host tool -> out/ (usbmon.mvcmd, leon.bin, shave12). Needs llvm-mc and
+# build.sh [top [far]] : monitor, LEON program and host tool -> out/ (usbmon.mvcmd, leon.bin, shave12). Needs llvm-mc and
 # cargo +nightly. With `top` the monitor and the LEON program live in the last 48 KB of the memory -> out/top/.
+# With `top far` the monitor also streams to and from the 512 MB outside the slices -> out/far/. MEMORY=FILE is then a boot
+# stream of the chip's vendor that starts that memory (docs/NETWORKS.md, 7); the usbmon.mvcmd has a piece of it in it and must
+# stay on this machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=out LEON=0x701E0000 FEATURES=() DEFS=()
 if [ "${1:-}" = top ]; then
     OUT=out/top LEON=0x701FA000 FEATURES=(--features top) DEFS=(--defsym TOP=1)
+fi
+if [ "${2:-}" = far ]; then
+    [ "$OUT" = out/top ] || { echo "far goes with top"; exit 64; }
+    OUT=out/far
+    DEFS+=(--defsym FAR=1)
 fi
 mkdir -p "$OUT"
 MC=$(command -v llvm-mc || command -v llvm-mc-18)
@@ -21,6 +29,14 @@ cp "$TARGET/release/shave12" "$OUT/shave12"
 "$MC" --triple=sparcel -filetype=obj --defsym ABS_POLLS="${ABS_POLLS:-0xF0000000}" "${DEFS[@]}" usb/usbmon.s -o "$OUT/usbmon.o"
 "$OUT/shave12" link "$OUT/usbmon.o" 0x70180000 .text "$OUT/usbmon.bin"
 "$OUT/shave12" stream "$OUT/usbmon.bin" 0x70180000 "$OUT/usbmon.mvcmd"
+if [ -n "${MEMORY:-}" ] && [ "${2:-}" = far ]; then
+    mv "$OUT/usbmon.mvcmd" "$OUT/usbmon-alone.mvcmd"
+    "$OUT/shave12" withmemory "$MEMORY" "$OUT/usbmon-alone.mvcmd" "$OUT/usbmon.mvcmd"
+elif [ "${2:-}" = far ]; then
+    # without the start-up of that memory this one only hangs
+    mv "$OUT/usbmon.mvcmd" "$OUT/usbmon-alone.mvcmd"
+    echo "no MEMORY=FILE: out/far/usbmon-alone.mvcmd is not for the stick"
+fi
 rm -rf "$TARGET-leon/sparcel-myriad/release/build/myriad-fw"
 (cd fw && CARGO_TARGET_DIR=$TARGET-leon cargo +nightly rustc -q --release "${FEATURES[@]}" -- --emit=obj)
 mapfile -t OBJ < <(find "$TARGET-leon/sparcel-myriad" -name 'myriad_fw-*.o')

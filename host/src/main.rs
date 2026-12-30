@@ -2,6 +2,7 @@
 //!
 //!   shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE    object -> flat image
 //!   shave12 stream IMAGE ADDRESS STREAM                flat image -> boot stream
+//!   shave12 withmemory VENDOR STREAM BOTH              our boot stream behind the vendor's start-up of the 512 MB (host/src/link.rs)
 //!   shave12 run STREAM PAYLOAD [--power-on] [--until a..e]
 //!   shave12 model [--power-on] [--islands-on] [--until a..e]    the same stages against the model, no stick
 //!   shave12 socket PATH PAYLOAD [..]                   the same against an emulator on a socket (tools/check_leon.py)
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
             (|| write(image, &link::link(&read(object)?, number(base)?, first)?))()
         }
         ["stream", image, base, stream] => (|| write(stream, &link::boot_stream(&read(image)?, number(base)?)?))(),
+        ["withmemory", vendor, stream, both] => (|| write(both, &link::with_memory(&read(vendor)?, &read(stream)?)?))(),
         ["run", stream, payload, ..] => connected(stream, payload, |m| stages::run(m, &o)),
         ["lab", stream, payload, ..] => connected(stream, payload, |m| lab::run(m, o.power)),
         ["speed", stream, payload, ..] => connected(stream, payload, |m| speed::run(m, o.power)),
@@ -115,6 +117,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    tell!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | raw .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream ..");
+    tell!("usage: shave12 run STREAM PAYLOAD [--power-on] [--until a..e] | model [--power-on] [--islands-on] [--until a..e] | look .. | net .. | raw .. | trial .. | fuzz .. | speed .. | manners .. | lab .. | socket .. | link .. | stream .. | withmemory ..");
     ExitCode::from(64)
 }

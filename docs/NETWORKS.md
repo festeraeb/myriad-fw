@@ -86,3 +86,32 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 - Networks trained with 4-bit, three-valued or 1-bit weights: the compiler sees it and stores 4, 2 or 1 bits per weight. Rounding a finished network to so few values does not work; it has to be trained that way.
 - Largest difference from ONNX Runtime in the model of the chip, over all test pictures: digits 0.22 (scores up to 34), person detection 0.11, SqueezeNet 1.1 1.24 (scores up to 53).
 - The best class stays the same on 1000 of 1000 digits, 993 of 1000 person pictures and 38 of 38 photos. `half` as an option of `model` keeps 16-bit weights.
+
+## 7. Networks larger than the memory of the cores
+
+The cores have 2 MB between them. The stick has 512 MB more beside them. With the option `ddr` the weights go there, and every core fetches the block of weights it is about to use. Pictures and everything
+between the layers stay in the 2 MB, so what has to fit there is the widest pair of layers, not the network.
+
+**Only in our model of the chip so far. Not on the stick yet.**
+
+```
+out/target/release/examples/model FOLDER 1 ddr more=70180000,701f4000 save=NAME.shvn
+MEMORY=VENDOR.mvcmd tools/build.sh top far                                             # firmware for it: out/far/
+out/far/shave12 trial out/far/usbmon.mvcmd out/far/leon.bin - far --power-on           # first: is the memory there, and do the cores read it right
+out/far/shave12 speed out/far/usbmon.mvcmd out/far/leon.bin --power-on                 # how fast
+out/far/shave12 net out/far/usbmon.mvcmd out/far/leon.bin FOLDER 1 ddr --power-on
+```
+
+- The memory has to be started before it answers. We have no program of our own for that yet. `MEMORY` is a firmware file of the vendor's kit you have (`MvNCAPI-ma2450.mvcmd`, or the one of Google's vision
+  kit); its first part, which starts the memory, runs in front of our monitor. `out/far/usbmon.mvcmd` then has a piece of the vendor's firmware in it. It is for your own machine: do not pass it on.
+- In the model (600 MHz, one picture, without the transfers over USB):
+
+| Network | Weights | Without `ddr` | With `ddr` |
+|---|---|---|---|
+| SqueezeNet 1.1, 8 bits | 1.2 MB | 9.56 ms | 11.78 ms |
+| SqueezeNet 1.1, rounded to 4 bits | 0.6 MB | | 10.85 ms |
+| MobileNet v1, 128x128 (made-up weights) | 4.3 MB | does not fit | 10.26 ms |
+| MobileNet v1, 224x224 (made-up weights) | 4.3 MB | does not fit | 21.27 ms |
+
+- These times rest on about 1000 MB/s for all 12 cores together, measured by [aiy-myriad](https://github.com/ZeroMips/aiy-myriad) on the same chip. `speed` measures it on yours.
+- Fewer bits per weight help twice here: less to fetch, and less to keep.

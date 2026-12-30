@@ -106,6 +106,49 @@ pub fn link(obj: &[u8], base: u32, first: &str) -> R<Vec<u8>> {
     Ok(image)
 }
 
+/// Our boot stream behind the program of a vendor's one that starts the memory at 0x80000000: everything in front of the
+/// vendor's own program, whose place the monitor takes. The boot ROM runs such a program while it loads (record 0xBA: call),
+/// goes on, and starts ours as before. Found by ZeroMips/aiy-myriad (host/withddr.py). The result has a piece of the vendor's
+/// firmware in it: for this machine only, never to be passed on.
+pub fn with_memory(vendor: &[u8], ours: &[u8]) -> R<Vec<u8>> {
+    const MAGIC: &[u8] = b"MA2x";
+    let word = |at: usize| vendor.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("the vendor's boot stream is cut off");
+    if !vendor.starts_with(MAGIC) || !ours.starts_with(MAGIC) {
+        return Err("not a boot stream".into());
+    }
+    let (mut at, mut call, mut loads) = (4, None, vec![]);
+    let cut = loop {
+        let length = match vendor.get(at).ok_or("no program that is called while loading, with another one behind it")? {
+            0 => 1,
+            // a label; behind the call it is the name of the next program
+            0xA8 if call.is_some() && vendor[at..].len() > 4 => break at,
+            0xA8 => 3 + (word(at)? >> 8) as usize,
+            0x9A => 9,
+            0x8A => {
+                let words = word(at + 3)? >> 16;
+                loads.push((word(at + 1)?, words * 4));
+                7 + 4 * words as usize
+            }
+            0xBA => {
+                call = Some(word(at + 1)?);
+                5
+            }
+            // a second call or a start: not a stream as we know it
+            other => return Err(format!("unknown record {other:#04x} at {at} of the vendor's boot stream")),
+        };
+        at += length;
+    };
+    let entry = call.unwrap_or(0);
+    if !loads.iter().any(|(a, n)| (*a..a + n).contains(&entry)) {
+        return Err(format!("the program called at {entry:#010x} is not in the vendor's boot stream"));
+    }
+    // ours was laid out from byte 4 on, and its data has to stay where a bus of 8 bytes wants it
+    let mut out = vendor[..cut].to_vec();
+    out.resize(out.len() + (4 + 8 - cut % 8) % 8, 0);
+    out.extend(&ours[MAGIC.len()..]);
+    Ok(out)
+}
+
 /// Boot stream for the boot ROM: load one image and start it (formats: docs/HISTORY.md, `tools/mkmvcmd.py`).
 pub fn boot_stream(image: &[u8], base: u32) -> R<Vec<u8>> {
     let words = u16::try_from(image.len() / 4).map_err(|_| format!("{} bytes are too many for one load command", image.len()))?;
@@ -163,6 +206,25 @@ mod tests {
         want.extend(code);
         want.extend(b"\xa4\x00\x00\x18\x70\x00");
         assert_eq!(s, want);
+    }
+
+    /// A made-up stream in the vendor's form: a program that is called, and the main one behind it.
+    #[test]
+    fn our_program_takes_the_place_of_the_main_one() {
+        let load = |at: u32, n: u16| [&[0x8A][..], &at.to_le_bytes(), &n.to_le_bytes(), &vec![0xA8; 4 * n as usize]].concat();
+        let label = |t: &str| [&[0xA8, t.len() as u8 + 2, 0, 0][..], t.as_bytes(), &[0]].concat();
+        let start = [&b"MA2x"[..], &label("memory.elf"), &[0x9A, 1, 2, 3, 4, 5, 6, 7, 8], &label(".text"), &[0, 0], &load(0x7018_0000, 40), &[0xBA, 0x10, 0, 0x18, 0x70]].concat();
+        let vendor = [&start[..], &label("main.elf"), &load(0x7000_0000, 9), &[0xA4, 0, 0, 0, 0x70, 0]].concat();
+        let ours = boot_stream(&[9; 16], 0x7018_0000).unwrap();
+        let both = with_memory(&vendor, &ours).unwrap();
+        assert!(both.starts_with(&start) && both.ends_with(&ours[4..]));
+        let pad = both.len() - start.len() - (ours.len() - 4);
+        assert!(pad < 8 && both[start.len()..][..pad].iter().all(|b| *b == 0) && (start.len() + pad) % 8 == 4);
+        // no call, a call into nowhere, cut off, something else
+        for bad in [ours.clone(), [&start[..start.len() - 4], &[0, 0, 0, 0x71], &label("main.elf")[..]].concat(), start[..start.len() - 20].to_vec(), start.clone(), vec![7; 100], vec![]] {
+            assert!(with_memory(&bad, &ours).is_err());
+        }
+        assert!(with_memory(&vendor, &vendor[1..]).is_err());
     }
 
     #[test]

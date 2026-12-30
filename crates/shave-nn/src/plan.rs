@@ -81,7 +81,7 @@ fn steps(weights: &[f32], bits: u32) -> Option<f32> {
 }
 
 /// Number under which the rooms for unpacked weights are kept among the weights.
-const ROOMS: usize = usize::MAX;
+pub const ROOMS: usize = usize::MAX;
 
 /// The memory outside the slices, 512 MB. It answers only after it was started.
 pub const FAR: u32 = 0x8000_0000;

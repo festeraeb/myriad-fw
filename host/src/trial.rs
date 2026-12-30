@@ -7,7 +7,8 @@
 //!
 //! With `model -` instead of STREAM PAYLOAD both sides are the model. FILE: programs for the assembler, each after a line
 //! `== NAME`; `-` stands for the ones in here, in groups: numbers, addresses, packets without cmu, packets with cmu, jumps,
-//! branches, conditions, loops, kernels, edges, and at last long transfers (streams). NAME: only this group, or the programs
+//! branches, conditions, loops, weights, kernels, far, edges, and at last long transfers (streams). `far` is the memory outside
+//! the slices, for a firmware that was started with it. NAME: only this group, or the programs
 //! with this text in their names. A group builds on those before it: after a difference the later ones are not run (edges
 //! may differ), and nothing more is run once a program went somewhere else. `loose` leaves 16 cycles after every packet
 //! (then latencies do not matter), `plain` uses no running sums, `without` leaves out instructions whose names contain the
@@ -169,11 +170,13 @@ pub struct Program {
     pub bytes: Vec<u8>,
     pub entry: u32,
     pub data: u32,
+    /// What it reads in the memory outside the slices.
+    pub far: Vec<(u32, Vec<u8>)>,
 }
 
 impl Program {
     fn text(source: &str) -> R<Program> {
-        Ok(Program { at: CODE, bytes: finished(source)?, entry: CODE, data: DATA })
+        Ok(Program { at: CODE, bytes: finished(source)?, entry: CODE, data: DATA, far: vec![] })
     }
 }
 
@@ -187,6 +190,7 @@ fn run_model(p: &Program, s: &State) -> R<End> {
     m.cores[0].home = None;
     m.put(p.at, &p.bytes);
     m.put(p.data, &bytes(&s.mem));
+    p.far.iter().for_each(|(at, b)| m.put(*at, b));
     m.cores[0].i = s.i;
     let all = bytes(&s.v);
     for k in 0..32 {
@@ -230,6 +234,7 @@ impl<L: Link> Bench<'_, L> {
         let want = run_model(p, s)?;
         self.m.place(p.at, &words(&p.bytes))?;
         self.m.place(p.data, &s.mem)?;
+        p.far.iter().try_for_each(|(at, b)| self.m.stream_in(*at, b))?;
         self.m.set_block(N, sreg::V0, &s.v)?;
         self.m.set_regs(N, &s.i)?;
         let r = self.m.run(&[Job { shave: N, entry: p.entry, stub: want.stop, mark: None, arg: None }], false)?;
@@ -584,7 +589,82 @@ pub fn built_in() -> Vec<(&'static str, String)> {
     }).collect::<Vec<_>>().join("\n");
     t.add("loop of 3, a sum in each turn", &["lsu0.ldil i23 3", "nop 3", &body, "bru.bra loop | peu.pc1c neq", "lsu0.ldi.64.l v24 i16 | lsu1.ldi.64.h v24 i17", "vau.add.f16 v22 v22 v23", "nop 4"]);
 
+    // ---- what the kernels for packed weights use besides: parts of numbers side by side in one word
+    t.group("weights");
+    for (what, op) in [("and", "iau.and"), ("or", "iau.or")] {
+        t.add(format!("{what} of two numbers"), &[&format!("{op} i3 i1 i2"), &format!("{op} i4 i2 i12"), &format!("{op} i5 i3 i4")]);
+    }
+    for bits in [4u32, 2, 1] {
+        let (keep, add) = shave_nn::kernels::unpacked(bits);
+        let four = |b: u8| u32::from_le_bytes([b; 4]);
+        let last = 8 - bits;
+        t.add(format!("weights of {bits} bits out of a word, stored at once"), &[&number(4, four(keep)), &number(5, four(add)), "nop 2", "lsu0.ldi.32 i8 i22", "lsu1.ldi.32 i9 i22", "nop 6",
+            "iau.and i1 i8 i4", "iau.or i1 i1 i5", "lsu0.sti.32 i1 i28", &format!("iau.shli i2 i8 {bits}"), "iau.and i2 i2 i4", "iau.or i2 i2 i5", "lsu0.sti.32 i2 i28",
+            &format!("iau.shli i3 i9 {last}"), "iau.and i3 i3 i4", "lsu1.sti.32 i3 i28"]);
+    }
+    t.add("8 bytes each: four loads in a row, four stores in a row", &[
+        &(0..4).map(|k| format!("lsu0.ldi.64.l v{k} i16")).collect::<Vec<_>>().join("\n"), "nop 6", &(0..4).map(|k| format!("lsu0.sti.64.l v{k} i24")).collect::<Vec<_>>().join("\n")]);
+
     t.groups
+}
+
+/// Numbers in the memory outside the slices, near its first, a middle and its last byte, and what a program does with them
+/// while they take their time to come. One program per way to load.
+fn far_loads() -> R<Vec<(String, Program, State)>> {
+    let mut out = vec![];
+    let mut r = Random(4242);
+    let places = [FAR, FAR + 0x0123_4560, FAR + FAR_BYTES / 2 - 32, FAR + FAR_BYTES - 1024];
+    let far: Vec<(u32, Vec<u8>)> = places.iter().map(|at| (*at, (0..512).map(|_| r.next() as u8).collect())).collect();
+    // so that the vectors are numbers when a program calculates with them
+    let ones: Vec<u8> = (0..256).flat_map(|_| r.half().to_le_bytes()).collect();
+    let set = (0..4).map(|k| number(1 + k, places[k])).collect::<Vec<_>>().join("\n") + "\nnop 2";
+    for (what, lines) in [
+        ("words, used after 7", "lsu0.ldo.32 i5 i1 0\nnop 6\niau.add i6 i5 i7\nlsu1.ldo.32 i12 i4 508\nnop 6\niau.add i13 i12 i5"),
+        ("a word, stored at once", "lsu0.ldi.32 i5 i2\nnop 6\nlsu1.st.32 i5 i28\nlsu0.ldi.32 i5 i2\nnop 6\nlsu0.sto.32 i5 i28 4"),
+        ("8 bytes, into both halves", "lsu0.ldo.64.l v1 i3 0\nlsu0.ldo.64.h v1 i3 8\nlsu0.ldo.64.l v2 i3 40\nlsu0.ldo.64.h v2 i3 48\nnop 6\nlsu0.sti.64.l v1 i24\nlsu0.sti.64.h v1 i24\nlsu0.sti.64.l v2 i24\nlsu0.sti.64.h v2 i24"),
+        ("8 bytes by both units at once", "lsu0.ldo.64.l v1 i1 0 | lsu1.ldo.64.h v1 i4 8\nnop 6\nlsu0.sti.64.l v1 i24\nlsu0.sti.64.h v1 i24"),
+        ("while the slices are read and written", "lsu0.ldo.64.l v1 i1 16 | lsu1.ldo.64.l v2 i16 0\nlsu0.ldo.64.h v1 i2 16 | lsu1.st.64.l v3 i24\nlsu0.ldo.32 i5 i16 4\nnop 6\nlsu0.sto.64.l v1 i24 16\nlsu0.sto.64.h v1 i24 24\nlsu0.sto.64.l v2 i24 32"),
+    ] {
+        let p = Program { far: far.clone(), ..Program::text(&format!("{set}\n{lines}"))? };
+        out.push((format!("far, {what}"), p, State::random(&mut r, false, false).normal()));
+    }
+    let many: Vec<String> = (0..8).map(|k| format!("lsu0.ldi.64.l v{k} i3")).chain((0..8).map(|k| format!("lsu0.sti.64.l v{k} i24"))).collect();
+    for (what, wait) in [("used after 7", 0), ("used much later", 200)] {
+        let wait = (0..wait / 10).map(|_| "nop 10\n").collect::<String>();
+        let p = Program { far: far.clone(), ..Program::text(&format!("{set}\n{}\n{wait}", many.join("\n")))? };
+        out.push((format!("far, 8 loads in a row, {what}"), p, State::random(&mut r, false, false).normal()));
+    }
+    let p = Program { far: vec![(places[1], ones)], ..Program::text(&format!("{set}\nlsu0.ldo.64.l v1 i2 0\nlsu0.ldo.64.h v1 i2 8\nnop 6\nvau.mul.f16 v2 v1 v1\nnop 2\nvau.add.f16 v3 v2 v1"))? };
+    out.push(("far, floats into the arithmetic".into(), p, State::random(&mut r, false, false).normal()));
+    Ok(out)
+}
+
+/// Every address line of the memory outside the slices, then long transfers at its start, middle and end.
+fn far_streams<L: Link>(m: &mut Monitor<L>) -> R<()> {
+    let places = || std::iter::once(0).chain((2..29).map(|k| 1u32 << k)).filter(|a| a + 4 <= FAR_BYTES);
+    let mark = |a: u32| (a ^ 0x5A3C_96E1).wrapping_mul(0x9E37_79B1);
+    // written from the last one down: a line that does not work brings the wrong mark to the lower address
+    for a in places().collect::<Vec<_>>().into_iter().rev() {
+        m.stream_in(FAR + a, &mark(a).to_le_bytes())?;
+    }
+    for a in places() {
+        let got = m.stream_out(FAR + a, 4)?;
+        if got != mark(a).to_le_bytes() {
+            return Err(format!("the word at {:#010x} reads {got:02x?}, written {:02x?}", FAR + a, mark(a).to_le_bytes()));
+        }
+    }
+    let mut r = Random(78);
+    for (from, n) in [(0, 9_000_004), (FAR_BYTES as usize / 2 - 1_000_000, 2_000_000), (FAR_BYTES as usize - 3_000_320, 3_000_320)] {
+        let data: Vec<u8> = (0..n / 4 + 1).flat_map(|_| (r.next() as u32).to_le_bytes()).take(n).collect();
+        let at = FAR + from as u32;
+        m.stream_in(at, &data)?;
+        let back = m.stream_out(at, n)?;
+        if let Some(k) = (0..n).find(|&k| back[k] != data[k]) {
+            return Err(format!("the byte at {:#010x} reads {:#04x}, written {:#04x}", at + k as u32, back[k], data[k]));
+        }
+    }
+    say!("{:40} same", "streams to the memory outside the slices");
+    Ok(())
 }
 
 /// Numbers at the edges of what the kernels compute: no answer of a network hangs on them, but a comparison to the last bit does.
@@ -630,12 +710,16 @@ pub fn edges() -> Vec<(&'static str, String)> {
 /// The kernels as they are, each with a small job of its own that lies in the slice of this SHAVE, and all units of it for this
 /// SHAVE.
 fn kernels() -> R<Vec<(String, Program, State)>> {
-    use shave_nn::plan::{join, Room, View, Weights, Windows, Writer};
+    use shave_nn::plan::{ROOMS, join, Room, View, Weights, Windows, Writer};
     let programs = shave_nn::kernels::Programs::default();
     let mut out = vec![];
     // inputs of a convolution: 1, 2, 3 blocks of 16
+    let packed = ["conv_h4", "conv_h2", "conv_h1", "conv_b4", "conv_b2", "conv_b1", "conv_h8f", "conv_h4f", "conv_h2f", "conv_h1f", "conv_b8f", "conv_b4f", "conv_b2f", "conv_b1f"];
     let jobs = [("conv_hh", 16), ("conv_hh", 32), ("conv_hh", 48), ("conv_hb", 16), ("conv_hb", 48), ("conv_bh", 16), ("conv_bh", 48), ("conv_bb", 16), ("conv_bb", 48), ("dw9", 0), ("max9", 0), ("max9b", 0), ("mean", 0), ("fill", 0), ("wait", 0)];
-    for (name, ins) in jobs {
+    for (name, ins) in jobs.into_iter().chain(packed.into_iter().flat_map(|k| [(k, 16), (k, 48)])) {
+        // bits of a weight, in the memory outside the slices or not
+        let bits = name.as_bytes().get(6).filter(|b| b.is_ascii_digit()).map(|b| (b - b'0') as u32);
+        let outside = name.ends_with('f') && bits.is_some();
         let code = programs.code(&[name.to_string()].into())?;
         let mut r = Random(1000 + out.len() as u64);
         (0..5).for_each(|_| { r.next(); });
@@ -643,7 +727,7 @@ fn kernels() -> R<Vec<(String, Program, State)>> {
         // 8 KB: input from the start, output, weights, then tables and records
         let place = |at: u32| DATA + at;
         let mut mem: Vec<u8> = (0..0x2000).map(|_| 0).collect();
-        let bytes_in = matches!(name, "conv_bh" | "conv_bb");
+        let bytes_in = name.starts_with("conv_b");
         let (channels, edge) = if ins > 0 { (ins, 0) } else { (16, 1) };
         let pixel = (channels * if bytes_in { 1 } else { 2 }) as u32;
         let (h, w) = (3, 3);
@@ -658,24 +742,32 @@ fn kernels() -> R<Vec<(String, Program, State)>> {
         let dst = View { at: place(0x800), pixel: 48, row: 48 * w as u32 + 32, bytes: bytes_out };
         let win = if ins > 0 { Windows { kh: 1, kw: 1, sh: 1, sw: 1, top: 0, left: 0 } } else { Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 } };
         let outs = 16;
-        let numbers: Vec<f32> = (0..outs * ins.max(9) + outs).map(|_| 0.3 * shave_asm::f16::to_f32(r.half())).collect();
+        let mut numbers: Vec<f32> = (0..outs * ins.max(9) + outs).map(|_| 0.3 * shave_asm::f16::to_f32(r.half())).collect();
+        if let Some(b) = bits.filter(|b| *b < 8) {
+            let few = |x: usize| match b { 4 => x as f32 - 8.0, 2 => (x % 3) as f32 - 1.0, _ => (x % 2) as f32 * 2.0 - 1.0 };
+            (0..outs * ins).for_each(|k| numbers[k] = (1 + k / ins) as f32 * 0.02 * few(r.below(16)));
+        }
         let at = |o: usize, i: usize, y: usize, x: usize| numbers[if ins > 0 { o * ins + i } else { 9 * o + 3 * y + x }];
         let weights = Weights { ins: ins.max(1), outs, at: &at, bias: &numbers[numbers.len() - outs..], scale: (1.0, 0.5), lo: -1.5, hi: 1.0 };
-        let small = matches!(name, "conv_hb" | "conv_bb");
+        let small = matches!(name, "conv_hb" | "conv_bb") || bits.is_some();
+        let pack = bits.is_some_and(|b| b < 8);
         let tables = Room { from: place(0x1400), to: place(0x2000) };
         // all the work for this SHAVE: the others have more than enough already
         let load = std::array::from_fn(|n| if n == N as usize { 0 } else { u64::MAX / 2 });
         let mut wr = Writer::new(None, tables);
         wr.load = load;
         if ins > 0 {
-            wr.conv(0, &src, &dst, h, w, &win, &weights, small)?;
-            wr.place_weights(vec![(place(0xC00), place(0x1400))])?;
+            wr.conv(0, &src, &dst, h, w, &win, &weights, small, pack, outside)?;
+            // the only room for unpacked weights that anyone uses is that of this SHAVE
+            wr.sizes.remove(&ROOMS);
+            wr.place_weights(vec![(place(0xC00), place(0x1200))])?;
+            wr.placed.insert(ROOMS, vec![place(0x1200); SHAVES as usize]);
         }
         let placed = wr.placed;
         wr = Writer::new(Some(&code), tables);
         (wr.placed, wr.load) = (placed, load);
         match name {
-            "dw9" => wr.depthwise(&src, &dst, h, w, &win, &weights)?,
+            "dw9" => wr.depthwise(&src, &dst, h, w, &win, &weights, false)?,
             "max9" | "max9b" => wr.largest(&src, &dst, channels, h, w, &win)?,
             "mean" => wr.mean(&src, &dst, channels, h, w, 0.5)?,
             "fill" => wr.fill(place(0x40), 0x50, 0x20, 5)?,
@@ -685,11 +777,15 @@ fn kernels() -> R<Vec<(String, Program, State)>> {
                 mem[0xC00 + 4 * N as usize..][..4].fill(0);
                 wr.wait(place(0xC00))?
             }
-            _ => wr.conv(0, &src, &dst, h, w, &win, &weights, small)?,
+            _ => wr.conv(0, &src, &dst, h, w, &win, &weights, small, pack, outside)?,
         }
         wr.halt()?;
         let records = wr.tables.take(wr.records.len(), 16, "records")?;
-        for (at, b) in join(wr.parts)?.into_iter().chain([(records, wr.records)]) {
+        if ins > 0 && !wr.programs.contains(name) {
+            return Err(format!("{name} is not what the planner takes: {:?}", wr.programs));
+        }
+        let (far, near): (Vec<_>, Vec<_>) = join(wr.parts)?.into_iter().partition(|p| p.0 >= FAR);
+        for (at, b) in near.into_iter().chain([(records, wr.records)]) {
             mem[(at - DATA) as usize..][..b.len()].copy_from_slice(&b);
         }
         let (base, code_bytes) = code.copies()?.swap_remove(N as usize);
@@ -698,7 +794,7 @@ fn kernels() -> R<Vec<(String, Program, State)>> {
         let title = if ins > 0 { format!("kernel {name}, {ins} inputs") } else { format!("kernel {name}") };
         let mut b = code_bytes;
         b.resize(b.len().next_multiple_of(4), 0);
-        out.push((title, Program { at: base, bytes: b, entry: base + code.label("start")?, data: DATA }, s));
+        out.push((title, Program { at: base, bytes: b, entry: base + code.label("start")?, data: DATA, far }, s));
     }
     Ok(out)
 }
@@ -730,9 +826,13 @@ fn ran_away(differences: &[String]) -> bool {
 
 pub fn trial<L: Link>(m: &mut Monitor<L>, power: bool, file: &str, names: &[&str]) -> R<()> {
     let own = file == "-";
+    let bench_far = own && m.far()?;
     let mut groups = if own { built_in() } else { vec![("programs", "\n".to_string() + &std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?)] };
     if own {
         groups.push(("kernels", String::new()));
+        if bench_far {
+            groups.push(("far", String::new()));
+        }
         groups.extend(edges());
     }
     // whole groups are run in their order, each one only when nothing was different in those before it
@@ -748,7 +848,14 @@ pub fn trial<L: Link>(m: &mut Monitor<L>, power: bool, file: &str, names: &[&str
             tests.push((title.into(), Program::text(source).map_err(|e| format!("{title}: {e}"))?, None));
         }
         if *group == "kernels" {
-            tests = kernels()?.into_iter().map(|(t, p, s)| (t, p, Some(s))).collect();
+            tests = kernels()?.into_iter().filter(|t| t.1.far.is_empty()).map(|(t, p, s)| (t, p, Some(s))).collect();
+        }
+        if *group == "far" {
+            // the memory itself first, then loads by hand, then the kernels that use it
+            if names.is_empty() || names.contains(group) {
+                far_streams(bench.m)?;
+            }
+            tests = far_loads()?.into_iter().chain(kernels()?.into_iter().filter(|t| !t.1.far.is_empty())).map(|(t, p, s)| (t, p, Some(s))).collect();
         }
         for (title, program, state) in tests {
             if !names.is_empty() && !names.iter().any(|n| title.contains(n) || group == n) {
@@ -1071,7 +1178,9 @@ mod tests {
     /// Every small job writes all of its output: 9 pixels of 16 channels, one of the mean, 5 runs of zeros, one counter.
     #[test]
     fn kernels_do_their_work() {
-        for (title, p, s) in kernels().unwrap() {
+        let all = kernels().unwrap();
+        assert_eq!(all.len(), 15 + 28);
+        for (title, p, s) in all {
             let end = run_model(&p, &s).unwrap();
             let changed = |from: usize, to: usize| (from / 4..to / 4).filter(|&k| s.mem[k] != end.state.mem[k]).count();
             let output = if title.contains("wait") { changed(0xC00, 0xC30) } else if title.contains("fill") { changed(0x40, 0x40 + 5 * 0x50) } else { changed(0x800, 0xC00) };

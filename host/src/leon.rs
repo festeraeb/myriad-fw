@@ -5,7 +5,7 @@
 use crate::board::Board;
 use crate::monitor::{request, to_words, Link};
 use crate::usb::R;
-use shave_ctl::{Bus, CMX, LEON, SLICES_END};
+use shave_ctl::{Bus, CMX, FAR, FAR_BYTES, FAR_STREAM, LEON, SLICES_END};
 
 /// Where the boot ROM puts the monitor and starts it.
 const LOADED: u32 = 0x7018_0000;
@@ -175,7 +175,9 @@ impl Whole {
             return Err(format!("endpoint {ep}: transfer block {w:08x?}, wanted kind {kind}"));
         }
         let n = w[2] & 0xFF_FFFF;
-        if w[0] < CMX || w[0] as u64 + n as u64 > CMX as u64 + 0x20_0000 {
+        if w[0] >= FAR && (w[0] - FAR) as u64 + n as u64 <= FAR_BYTES as u64 {
+            self.board.touch(w[0], n as usize);
+        } else if w[0] < CMX || w[0] as u64 + n as u64 > CMX as u64 + 0x20_0000 {
             return Err(format!("endpoint {ep}: {n} bytes at {:#010x}", w[0]));
         }
         Ok((at, w[0], n))
@@ -293,10 +295,29 @@ impl Whole {
         self.echoes()?;
         let end = CMX + 0x20_0000;
         let refused = [
-            (b'G', end, 4), (b'G', end - 4, 8), (b'G', CMX + 4, 0x20_0000), (b'G', CMX - 4, 4), (b'G', 0x8000_0000, 4), (b'G', CMX, 0),
+            (b'G', end, 4), (b'G', end - 4, 8), (b'G', CMX + 4, 0x20_0000), (b'G', CMX - 4, 4), (b'G', FAR - 4, 4), (b'G', CMX, 0),
             (b'S', LEON, 512), (b'S', LEON - 512, 513), (b'S', CMX - 512, 512), (b'S', CMX, 0), (b'S', CMX, u32::MAX), (b'S', CMX, 0x20_0000),
         ];
-        for (op, at, n) in refused {
+        let far = self.ask(&request(b'G', &[FAR, 8]))?.len() == 8;
+        let far_end = FAR + FAR_BYTES;
+        let refused_far = [
+            (b'G', far_end, 4), (b'G', far_end - 4, 8), (b'G', FAR, 0), (b'G', FAR, FAR_STREAM + 1), (b'G', u32::MAX, 4),
+            (b'S', far_end, 512), (b'S', far_end - 512, 513), (b'S', FAR, 0), (b'S', FAR, FAR_STREAM + 1), (b'S', FAR, u32::MAX), (b'S', FAR - 512, 512),
+        ];
+        if far {
+            // it is told apart from an address in the slices, and arrives where it should
+            let data: Vec<u8> = (0..1536u32).map(|k| (k * 31 >> 3) as u8).collect();
+            for (at, n) in [(FAR, 512), (FAR + 0x12_3450, 1001), (FAR + 0x40_0000, 1536)] {
+                let got = self.ask_with(&request(b'S', &[at, n as u32]), &data[..n])?;
+                if got != (n as u32).to_le_bytes() || self.ask_for(&request(b'G', &[at, n as u32]), n)? != data[..n] {
+                    return Err(format!("{n} bytes to {at:#010x} and back: {got:02x?}"));
+                }
+            }
+            if self.board.rd(0x30F1_003C) != u32::MAX || self.board.rd(0x30F1_0040) != u32::MAX {
+                return Err("the clocks on the way to the memory outside the slices are off".into());
+            }
+        }
+        for (op, at, n) in refused.into_iter().chain(refused_far) {
             if self.ask(&request(op, &[at, n]))? != 0xBAD0_BAD0u32.to_le_bytes() {
                 return Err(format!("the monitor does not refuse {} {at:#010x} {n:#x}", op as char));
             }
