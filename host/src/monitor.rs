@@ -244,7 +244,7 @@ impl<L: Link> Monitor<L> {
             for (k, piece) in data.chunks(FAR_PIECE).enumerate() {
                 self.stream(at + (k * FAR_PIECE) as u32, piece)?;
             }
-            return Ok(());
+            return self.forget_cache();
         }
         if at < CMX || at as usize + data.len() > LEON as usize {
             return Err(format!("{} bytes at {at:#010x} are not in the memory for networks", data.len()));
@@ -272,6 +272,24 @@ impl<L: Link> Monitor<L> {
             [m] => Err(format!("stream of {n} bytes to {at:#010x}: {}", if m == 0xBAD0_BAD0 { name(m) } else { format!("{m} arrived") })),
             _ => Err(format!("stream: reply of {} bytes", got.len())),
         }
+    }
+
+    /// The SHAVEs would go on reading what they read there before, even before the last reset. They must be at rest, their clocks on.
+    fn forget_cache(&mut self) -> R<()> {
+        self.poke(CACHE_HOLD, 1)?;
+        self.cache_ready(1)?;
+        self.poke(CACHE_DO, CACHE_FORGET)?;
+        self.cache_ready(2)?;
+        self.poke(CACHE_HOLD, 0)
+    }
+
+    fn cache_ready(&mut self, bit: u32) -> R<()> {
+        for _ in 0..1000 {
+            if self.peek(CACHE_BUSY)? & bit == 0 {
+                return Ok(());
+            }
+        }
+        Err("the cache in front of the memory outside the slices does not get ready".into())
     }
 
     /// Does this monitor stream to and from the memory outside the slices? One that does not refuses with 4 bytes instead of

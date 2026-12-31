@@ -196,7 +196,7 @@ impl Whole {
         if data.len() > room as usize || (ep == EP[2] && room % 512 != 0) {
             return Err(format!("endpoint {ep}: {} bytes for a buffer of {room}", data.len()));
         }
-        self.board.machine.put(buffer, data);
+        self.board.arrive(buffer, data);
         self.done(block, room - data.len() as u32);
         Ok(())
     }

@@ -9,6 +9,10 @@ const LARGEST_FACTOR: f32 = 16.0
 pub struct Options {
     /// Weights of 1 byte for convolutions.
     pub small: bool = true
+    /// Weights of 4, 2 or 1 bits where the numbers of a layer allow it without a change.
+    pub pack: bool = true
+    /// Weights of ordinary convolutions in the 512 MB outside the slices; every SHAVE fetches the block it works on.
+    pub far: bool = false
     /// Slices that hold weights, from slice 0 on: how many. Without a number as few as possible; the last of them is then
     /// shared with tensors.
     pub weights: Option<u64> = .None
@@ -25,7 +29,7 @@ pub struct Options {
     room: u64 = 0xFFFF_FFFF
 }
 
-/// From words like `half`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
+/// From words like `half`, `unpacked`, `ddr`, `timing`, `weights=SLICES`, `strips=LAYER,LAYER,N`, `bytes=TENSOR`, `more=FROM,TO`; what is
 /// something else is left alone.
 pub fn Options.from_words(words: [str]) -> Options fails { text.Trouble } {
     let o = Options {}
@@ -36,12 +40,14 @@ pub fn Options.from_words(words: [str]) -> Options fails { text.Trouble } {
         let list = value.split(",")
         match w[..at] {
             "half" if value == "" => { o.small = false }
+            "unpacked" if value == "" => { o.pack = false }
+            "ddr" if value == "" => { o.far = true }
             "timing" if value == "" => { o.timing = true }
             "weights" => { o.weights = .Some(std.num.parse_u64(value) ?? fail bad) }
             "bytes" => o.bytes.push(value)
             "strips" if list.len() == 3 => o.strips.push((list[0].clone(), list[1].clone(), std.num.parse_u64(list[2]) ?? fail bad))
             "more" if list.len() == 2 => o.more.push((address(list[0]) ?? fail bad, address(list[1]) ?? fail bad))
-            "strips" | "more" | "half" | "timing" => fail bad
+            "strips" | "more" | "half" | "unpacked" | "ddr" | "timing" => fail bad
             _ => {}
         }
     }
@@ -510,18 +516,18 @@ pub struct Layout {
 }
 
 /// The records of one step. An average over a small window is a depthwise convolution with equal weights.
-fn write_step(mut w: plan.Writer, n: net.Net, s: Step, src: Store, dst: Store, small: bool) fails { text.Trouble } {
+fn write_step(mut w: plan.Writer, n: net.Net, s: Step, src: Store, dst: Store, form: plan.Form) fails { text.Trouble } {
     let (a, b) = (src.part(s.from, 0), dst.part(s.to.0, s.to.1))
     let scale = plan.Scale { input: src.factor, output: dst.factor }
     let (c, h, width) = (s.out.c, s.out.h, s.out.w)
     match n.layers[s.layer].op {
-        .Conv(k) if k.depthwise => w.depthwise(a, b, h, width, s.win, k, scale)?
-        .Conv(k) => w.conv(s.layer, a, b, h, width, s.win, k, scale, small)?
+        .Conv(k) if k.depthwise => w.depthwise(a, b, h, width, s.win, k, scale, form.far)?
+        .Conv(k) => w.conv(s.layer, a, b, h, width, s.win, k, scale, form)?
         .MaxPool(_) => w.largest(a, b, c, h, width, s.win)?
         .AvgPool(p) if p.kh <= 3 && p.kw <= 3 => {
             let equal = Vec.filled(c * p.kh * p.kw, 1.0 / (p.kh * p.kw).to_f32())
             let k = net.Conv { win: p, depthwise: true, weights: equal, bias: Vec.filled(c, 0.0f32) }
-            w.depthwise(a, b, h, width, s.win, k, scale)?
+            w.depthwise(a, b, h, width, s.win, k, scale, form.far)?
         }
         .AvgPool(_) if h == 1 && width == 1 && s.win.top == 0 && s.win.left == 0 => {
             w.mean(a, b, c, s.win.kh, s.win.kw, dst.factor / src.factor)?
@@ -566,7 +572,7 @@ fn pass(n: net.Net, o: Options, stores: [Store], steps: [Step], mut w: plan.Writ
         open.push((s.dst, true))
         if dst.life.first == k && shared[s.dst] && dst.border.any() { write_border(mut w, dst)? }
         let l = n.layers[s.layer]
-        try { write_step(mut w, n, s, stores[s.src], dst, o.small)? } catch {
+        try { write_step(mut w, n, s, stores[s.src], dst, plan.Form { small: o.small, pack: o.pack, far: o.far })? } catch {
             text.Trouble { text } => fail text.Trouble { text: "${l.name}: $text" }
         }
         let work = work(n, s)
@@ -648,7 +654,13 @@ fn layout(n: net.Net, o: Options, mut programs: kernels.Programs, stores: [Store
     rooms.retain({ r => r.1 > r.0 })
     let note = ["$what $size" for (what, size) in w.used.entries()]
     note.sort()
+    if w.far.from > plan.FAR { note.push("weights outside the slices ${w.far.from - plan.FAR}") }
     note.push("code 12 x ${code.size}, work list $bytes, weights ${w.all_weights()} up to ${text.hex(end)}")
+    if !w.packed.is_empty() {
+        let list = [(layer, bits) for (layer, bits) in w.packed.entries()]
+        list.sort_by({ a, b => a.0.cmp(b.0) })
+        note.push("bits per weight: ${std.text.join(["${n.layers[l.0].name} ${l.1}" for l in list], " ")}")
+    }
     Layout { code, flags, tables, list, placed: w.placed, rooms, note: std.text.join(note, ", ") }
 }
 
@@ -690,6 +702,19 @@ fn within(slices: [(u64, u64)], n: u64) -> Vec<(u64, u64)> { [s for s in slices 
 /// A network laid out: the options with what was chosen, stores and steps, and where everything else lies.
 pub struct Plan { options: Options, stores: Vec<Store>, steps: Vec<Step>, layout: Layout }
 
+/// Whether weights of 4, 2 and 1 bits take less memory in all than weights of 1 byte: every SHAVE needs a room to unpack
+/// them, which a small network does not earn back.
+fn packing_saves(n: net.Net, ranges: Ranges, o: Options, mut programs: kernels.Programs) -> bool fails { text.Trouble } {
+    let (stores, steps) = arrange(n, ranges, o)?
+    let bytes: Vec<u64> = []
+    for pack in [true, false] {
+        let w = plan.Writer.new(.None, plan.Room { from: plan.CMX, to: plan.CMX + plan.SHAVES * plan.SLICE })
+        let _ = pass(n, Options { pack, ..o.clone() }, stores, steps, mut w, plan.CMX, false)?
+        bytes.push(w.all_weights() + plan.SHAVES * programs.code(w.programs.items_view())?.size)
+    }
+    bytes[0] < bytes[1]
+}
+
 /// Without strips in the options they are chosen here, where a network needs them.
 pub fn compile(n: net.Net, ranges: Ranges, o: Options) -> image.Image fails { text.Trouble } {
     if ranges.tensors.len() != n.tensors.len() || ranges.sums.len() != n.layers.len() {
@@ -711,6 +736,7 @@ pub fn compile(n: net.Net, ranges: Ranges, o: Options) -> image.Image fails { te
         fail text.Trouble { text: "more=[${std.text.join(all, ", ")}]: the memory ends at ${text.hex(image.END)}" }
     }
     let programs = kernels.Programs {}
+    let o = Options { pack: o.pack && (o.far || packing_saves(n, ranges, o, mut programs)?), ..o.clone() }
     let p = if o.strips.is_empty() && o.bytes.is_empty() { strips.choose(n, ranges, mut programs, o)? } else {
         let (stores, steps) = arrange(n, ranges, o)?
         let l = layout(n, o, mut programs, stores, steps)?
@@ -726,7 +752,7 @@ pub fn compile(n: net.Net, ranges: Ranges, o: Options) -> image.Image fails { te
     w.parts.push((l.list.from, w.records.clone()))
     let parts = plan.join(w.parts)?
     let end: u64 = 0
-    for (at, b) in parts { end = std.num.max(end, at + b.len()) }
+    for (at, b) in parts { if at < plan.FAR { end = std.num.max(end, at + b.len()) } }
     for t in p.stores { if t.life.used() { end = std.num.max(end, t.end()) } }
     let notes: Vec<(str, str)> = [("softmax", if n.softmax { "yes" } else { "no" }), ("memory", l.note.clone())]
     for (a, b, count) in p.options.strips { notes.push(("strips", "$a to $b: $count")) }

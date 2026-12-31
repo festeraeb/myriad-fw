@@ -14,11 +14,13 @@ pub struct Board {
     regs: HashMap<u32, u32>,
     /// What a real chip would have done wrong with our programs.
     pub faults: Vec<String>,
+    /// The memory outside the slices was written, and the cache in front of it still holds what was there.
+    stale: bool,
 }
 
 impl Board {
     pub fn new() -> Board {
-        Board { machine: Machine::new(SHAVES as usize), regs: HashMap::from([(PWR + 0x24, 0xF_FFFF), (PWR + 0x28, 0xF_FFFF), (CPR, CPR_UPA), (CPR + 0x10, CPR_UPA), (SCK + 0x48, 0xFFF), (SCK + 0x50, 0xFFFF_FFFF)]), faults: vec![] }
+        Board { machine: Machine::new(SHAVES as usize), regs: HashMap::from([(PWR + 0x24, 0xF_FFFF), (PWR + 0x28, 0xF_FFFF), (CPR, CPR_UPA), (CPR + 0x10, CPR_UPA), (SCK + 0x48, 0xFFF), (SCK + 0x50, 0xFFFF_FFFF)]), faults: vec![], stale: false }
     }
 
     fn in_memory(&mut self, a: u32, n: usize) -> bool {
@@ -39,6 +41,12 @@ impl Board {
         if self.machine.far.len() < end {
             self.machine.far.resize(end, 0);
         }
+    }
+
+    /// Bytes from the host.
+    pub fn arrive(&mut self, a: u32, data: &[u8]) {
+        self.stale |= a >= FAR;
+        self.machine.put(a, data);
     }
 
     /// The LEON looks after the SHAVEs: they have had all the time they needed.
@@ -98,6 +106,9 @@ impl Bus for Board {
         match shave_of(a) {
             Some((n, sreg::PC)) => self.machine.cores[n].pc = v,
             Some((n, sreg::CTRL)) if v == CTRL_RUN => {
+                if self.stale || self.regs.get(&CACHE_HOLD).is_some_and(|v| *v != 0) {
+                    self.faults.push("a SHAVE starts, but the cache in front of the memory outside the slices holds old numbers or is on hold".into());
+                }
                 let pc = self.machine.cores[n].pc;
                 self.machine.start(n, pc);
             }
@@ -111,6 +122,9 @@ impl Bus for Board {
                 self.machine.cores[n].v[o / 16][o % 16..][..4].copy_from_slice(&v.to_le_bytes());
             }
             _ => {
+                if a == CACHE_DO && v == CACHE_FORGET && self.regs.get(&CACHE_HOLD) == Some(&1) {
+                    self.stale = false;
+                }
                 self.regs.insert(a, v);
             }
         }
@@ -153,7 +167,7 @@ impl Link for Board {
         let far = w[1] >= FAR && (w[1] - FAR) as usize + room <= FAR_BYTES as usize && w[2] <= FAR_STREAM;
         let good = q[0] == b'S' && w[2] as usize == data.len() && (near || far);
         if good {
-            self.machine.put(w[1], data);
+            self.arrive(w[1], data);
         }
         Ok((if good { w[2] } else { 0xBAD0_BAD0 }).to_le_bytes().to_vec())
     }

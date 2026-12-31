@@ -51,6 +51,40 @@ test "weights lie by input, those of 8 outputs together, halves rounded to even"
     assert floats == [2.5, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 127.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 }
 
+test "weights on a grid of few steps are seen as such" {
+    assert grid([0.5, -0.5], 1) == .Some(0.5)
+    assert grid([0.5, 0.0, -0.5], 1).is_none() && grid([0.5, 0.0, -0.5], 2) == .Some(0.5)
+    assert grid([-0.8, 0.7, 0.3], 2).is_none() && grid([-1.0, 0.875, 0.375], 4) == .Some(0.125)
+    // 8 steps up do not fit into 4 bits; a step of 0.3 is none
+    assert grid([1.0, 0.875], 4).is_none() && grid([1.0, 0.3], 4).is_none()
+    // nothing but zeros: any step will do, but 1 bit has no zero
+    assert grid([0.0, 0.0], 1).is_none() && grid([0.0, 0.0], 2) == .Some(1.0) && grid([0.0], 4) == .Some(1.0)
+}
+
+/// What the kernel does with a word: shift, keep the upper bits, add a bit.
+test "small weights come out of their words as the bytes they were" {
+    for (bits, add, values) in [(4u64, 0u8, [-128i8, -16, 0, 112, 48]), (2, 0, [64, -64, 0, 64, 0]), (1, 0x40, [64, -64, -64, 64, 64])] {
+        let bytes = [values[k * k % 5].to_u8() for k in 0u64..64]
+        let small = packed(bytes, bits)
+        assert small.len() == 8 * bits
+        let keep: u8 = match bits { 4 => 0xF0, 2 => 0xC0, _ => 0x80 }
+        let out: Vec<u8> = []
+        for w in 0..small.len() / 4 {
+            for j in 0..8 / bits { for l in 0u64..4 { out.push((small[4 * w + l] << (bits * j).to_u8()) & keep | add) } }
+        }
+        assert out == bytes
+    }
+}
+
+test "only weights that lose nothing are written small, and a large bias forbids it" {
+    let win = net.Window { kh: 1, kw: 1, sh: 1, sw: 1 }
+    let k = net.Conv { win, depthwise: false, weights: [0.5, -0.5, 0.25, 0.25], bias: [0.0, 0.0] }
+    assert on_grid(k, 0.0, true) == .Some((1, [0.5 / 64.0, 0.25 / 64.0])) && on_grid(k, 0.0, false) == .Some((2, [0.5 / 64.0, 0.25 / 64.0]))
+    // too small a unit: 4 bits have a larger one
+    assert on_grid(k, 0.01, true) == .Some((4, [0.5 / 16.0, 0.25 / 16.0])) && on_grid(k, 1.0, true).is_none()
+    assert on_grid(net.Conv { bias: [0.0, 30000.0], ..k }, 0.0, true).is_none()
+}
+
 test "units go to the SHAVE with the least work, the first of equal ones" {
     let w = room()
     let a = w.share("x", 14, 10)?
@@ -129,7 +163,7 @@ test "a factor above the largest 16-bit float becomes that" {
     let scale = Scale { input: 1.0 / 1048576.0, output: 1.0 }
     // 2^20 times the weights; the table with them comes before that with the limits
     let w = room()
-    w.depthwise(v, v, 1, 1, one, net.Conv { win, depthwise: true, weights: [1.0, -1.0, 0.0078125], bias: [0.0, 0.0, 0.0] }, scale)?
+    w.depthwise(v, v, 1, 1, one, net.Conv { win, depthwise: true, weights: [1.0, -1.0, 0.0078125], bias: [0.0, 0.0, 0.0] }, scale, false)?
     assert three(w, 0) == [65504.0, -65504.0, 8192.0]
     // the third vector of the limits is the number of the program
     let w = room()

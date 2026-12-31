@@ -155,10 +155,35 @@ test "a stream goes out in one piece; what would reach into the memory of the LE
     provide { Replay([]) } {
         assert why(try stream_in(LOW.leon - 3, [1, 2, 3])) == "the end of the memory can only be written in words"
         // what the monitor would refuse is not sent at all
-        for at in [0u32, CMX - 1, LOW.leon - 2, 0xFFFF_FFFF] { assert why(try stream_in(at, [1, 2, 3])) == "3 bytes at ${hex8(at)} are not in the memory for networks" }
+        for at in [0u32, CMX - 1, LOW.leon - 2, FAR - 1] { assert why(try stream_in(at, [1, 2, 3])) == "3 bytes at ${hex8(at)} are not in the memory for networks" }
         for (at, n) in [(CMX, 0u64), (CMX - 1, 4), (CMX + 4, 0x20_0000), (CMX + CMX_BYTES - 4, 8)] {
             assert why(try stream_out(at, n)) == "$n bytes from ${hex8(at)} are not in the memory"
         }
+    }
+}
+
+test "the memory outside the slices is asked for first, and its streams come in pieces of 4 MB" {
+    let data = [(k * 7 % 251).to_u8() for k in 0u32..0x40_0003]
+    let first = data.view_of()[..0x40_0000]
+    let yes = said('G', [FAR, 8], [0, 0])
+    provide { Replay([
+        yes.clone(), streamed(FAR + 16, first, [0x40_0000]), streamed(FAR + 0x40_0010, data.view_of()[0x40_0000..], [3]),
+        // then the SHAVEs' cache forgets what was there; the first answers say that it is still at work
+        said('W', [CACHE_HOLD, 1], [1]), said('P', [CACHE_BUSY], [1]), said('P', [CACHE_BUSY], [2]),
+        said('W', [CACHE_DO, 2], [2]), said('P', [CACHE_BUSY], [2]), said('P', [CACHE_BUSY], [0]), said('W', [CACHE_HOLD, 0], [0]),
+        yes.clone(), said('G', [FAR + 16, 0x40_0000], to_words(first)), said('G', [FAR + 0x40_0010, 4], [9]),
+    ]) } {
+        stream_in(FAR + 16, data)?
+        let back = stream_out(FAR + 16, 0x40_0004)?
+        assert back.view_of()[..0x40_0000] == first && back.view_of()[0x40_0000..] == [9, 0, 0, 0]
+        assert Told.verdict() == ""
+    }
+    provide { Replay([said('G', [FAR, 8], [REFUSED])]) } { assert why(try stream_in(FAR, [1])) == "1 bytes to 0x80000000: $NO_FAR" }
+    provide { Replay([said('G', [FAR, 8], [REFUSED])]) } { assert why(try stream_out(FAR, 4)) == "4 bytes from 0x80000000: $NO_FAR" }
+    provide { Replay([]) } {
+        // the monitor wants room for whole packets
+        for at in [FAR + FAR_BYTES, FAR + FAR_BYTES - 511, 0xFFFF_FFFF] { assert why(try stream_in(at, [1])) == "1 bytes to ${hex8(at)}: $NO_FAR" }
+        for (at, n) in [(FAR, 0u64), (FAR + FAR_BYTES - 4, 5), (0xFFFF_FFFF, 1)] { assert why(try stream_out(at, n)) == "$n bytes from ${hex8(at)}: $NO_FAR" }
     }
 }
 

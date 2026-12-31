@@ -3,6 +3,7 @@ namespace shave12
 
 const USAGE: str = "usage: shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE    object -> flat image
        shave12 stream IMAGE ADDRESS STREAM                flat image -> boot stream
+       shave12 withmemory VENDOR STREAM BOTH              our boot stream behind the vendor's start-up of the 512 MB
        shave12 run STREAM PAYLOAD [--power-on] [--top] [--until a..e]    the five test stages on the stick
        shave12 lab STREAM PAYLOAD [--power-on] [--top]    pieces of machine code from standard input
        shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--top]
@@ -77,6 +78,7 @@ fn act(args: [str]) needs { World } fails { Trouble, Usage } {
     match (if words.is_empty() { "" } else { words[0] }, words.len()) {
         ("link", 5) => write_file(words[4], link_object(read_file(words[1])?, parse_hex(words[2])?, words[3])?)?
         ("stream", 4) => write_file(words[3], boot_stream(read_file(words[1])?, parse_hex(words[2])?)?)?
+        ("withmemory", 4) => write_file(words[3], with_memory(read_file(words[1])?, read_file(words[2])?)?)?
         ("run", 3) => on_the_stick(words[1], words[2], layout, power_off, .Stages { power: power, until: until })?
         ("lab", 3) => on_the_stick(words[1], words[2], layout, power_off, .Lab { power: power })?
         ("look", n) if n >= 3 => on_the_stick(words[1], words[2], layout, power_off, .Look { job: Look.new(words.view_of()[3..])?, power: power })?

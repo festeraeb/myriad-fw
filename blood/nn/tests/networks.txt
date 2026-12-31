@@ -12,15 +12,15 @@ input 2x3x2
 10 = conv 1x1 step 1x1 pad 0 0 0 0 weights 264 clamp -inf inf of 9 -> 11x6x5
 output 10
 
-9 0: 93545 bytes 06236a8bf9ad7e56, read back the same
-9 1: 86364 bytes 28bbe39a23aff363, read back the same
-9 2: 93545 bytes 06236a8bf9ad7e56, read back the same
-9 3: 86120 bytes ad5d0c162f48d731, read back the same
-9 4: 106021 bytes 8d6fbb49fc19ed59, read back the same
+9 0: 93593 bytes ef75ade2792e2de3, read back the same
+9 1: 86412 bytes 40f50a68332ff5e6, read back the same
+9 2: 93593 bytes ef75ade2792e2de3, read back the same
+9 3: 86168 bytes ac203ebce13bbc48, read back the same
+9 4: 106069 bytes 6d58e9f064f56792, read back the same
 9 5: the network does not fit: no strips help, layer7 to layer9: 3520 bytes of tensors, 2768 bytes of memory, 2768 of them in one piece
-9 6: 86120 bytes 55bcb6d3998cd9cb, read back the same
-9 7: 86120 bytes ad5d0c162f48d731, read back the same
-9 8: 94100 bytes 855fd5fd28f6d401, read back the same
+9 6: 86168 bytes 7ef3c2654782277e, read back the same
+9 7: 86168 bytes ac203ebce13bbc48, read back the same
+9 8: 94148 bytes bc679ebe22cfbaf3, read back the same
 9 9: no tensor tensor 4
 network 14
 input 4x48x26
@@ -30,15 +30,15 @@ input 4x48x26
 4 = conv 1x1 step 1x1 pad 0 0 0 0 weights 208 clamp -inf inf of 3 -> 13x26x10
 output 4
 
-14 0: 76745 bytes b60ed727f9f03974, read back the same
-14 1: 81001 bytes 36fecc1c2a374657, read back the same
-14 2: 83208 bytes 91f15a5d94d3df94, read back the same
-14 3: 86484 bytes 82553365068360f8, read back the same
-14 4: 112342 bytes ce548865346707ff, read back the same
+14 0: 76793 bytes 840ba2018f16e5df, read back the same
+14 1: 81049 bytes 8f2a85d2241119fa, read back the same
+14 2: 83256 bytes 75a49331088f20f3, read back the same
+14 3: 86532 bytes 8e3eacafe1db12a1, read back the same
+14 4: 112390 bytes af313d7600e96536, read back the same
 14 5: the network does not fit: no strips help, layer0 to layer3: 14512 bytes of tensors, 13248 bytes of memory, 13248 of them in one piece
-14 6: 76657 bytes 704bcc4e9ad9db87, read back the same
-14 7: 82132 bytes e21ac4b796e2fa25, read back the same
-14 8: 78924 bytes 58941504f86442e9, read back the same
+14 6: 76705 bytes d45834a11e0e3d63, read back the same
+14 7: 82180 bytes 0143d9b9ed198cd3, read back the same
+14 8: 78972 bytes 0be1bec40358bb68, read back the same
 14 9: tensor 3 may hold numbers below zero, bytes cannot
 network 26
 input 4x42x30
@@ -49,15 +49,15 @@ input 4x42x30
 5 = conv 1x1 step 1x1 pad 0 0 0 0 weights 56 clamp -inf inf of 4 -> 7x23x18
 output 5
 
-26 0: 97197 bytes 6ebaabd1311fce23, read back the same
-26 1: 104071 bytes 4f585187b5d9fdfd, read back the same
-26 2: 105525 bytes 6c1b67dc977d3fc0, read back the same
-26 3: 134505 bytes b32843ad6536d15f, read back the same
+26 0: 97245 bytes c978ebc79ffaa7c9, read back the same
+26 1: 104119 bytes 0d72a53a96de627c, read back the same
+26 2: 105573 bytes 9dfcee683f35481c, read back the same
+26 3: 134553 bytes 32a72e589e162b56, read back the same
 26 4: the network does not fit: no strips help, layer0 to layer4: 18352 bytes of tensors, 16320 bytes of memory, 16320 of them in one piece
 26 5: the network does not fit: no strips help, layer0 to layer4: 13632 bytes of tensors, 13056 bytes of memory, 13056 of them in one piece
-26 6: 97237 bytes c8ae074955b0986d, read back the same
-26 7: 107672 bytes 5284a9765e096871, read back the same
-26 8: 103270 bytes 3a22bd6f891e8c41, read back the same
+26 6: 97285 bytes c2119b2b5b8be0e2, read back the same
+26 7: 107720 bytes ed393dafc9df3bc4, read back the same
+26 8: 103318 bytes ce95d6d06c3c068f, read back the same
 26 9: tensor 0 may hold numbers below zero, bytes cannot
 network 108
 input 8x37x24
@@ -73,13 +73,13 @@ input 8x37x24
 10 = conv 1x1 step 1x1 pad 0 0 0 0 weights 88 clamp -inf inf of 9 -> 11x18x12
 output 10
 
-108 0: 105843 bytes 9e8c158fb2c26f3b, read back the same
-108 1: 108910 bytes b2d29b292fe54d3f, read back the same
-108 2: 115343 bytes a4d27103cb75451a, read back the same
-108 3: 111287 bytes 4085208b5b4dc7af, read back the same
-108 4: 126436 bytes f4f6cc592357a916, read back the same
-108 5: 158547 bytes 10aedfa0b07b74d4, read back the same
-108 6: 105875 bytes be50342373885ad5, read back the same
-108 7: 113250 bytes cb321d153417fade, read back the same
+108 0: 105891 bytes e6d48e2fc959c86b, read back the same
+108 1: 108958 bytes d7da6c22dee68d43, read back the same
+108 2: 115391 bytes f6db2f468950bd47, read back the same
+108 3: 111335 bytes de7dccbe1c622f56, read back the same
+108 4: 126484 bytes c56e1c6e63c2877a, read back the same
+108 5: 158595 bytes fe9829ab88d99577, read back the same
+108 6: 105923 bytes 209b6ccb73758fe0, read back the same
+108 7: 113298 bytes a30b2310ad133c7d, read back the same
 108 8: a tensor inside the strips is read behind them, or a part of it is computed before or behind them
 108 9: tensor 0 is not made by max pools alone, and only they write bytes

@@ -6,7 +6,9 @@ const USAGE: str = "compile FOLDER OUT.shvn [options]   the network in a folder 
     more=70180000,701f4000          also use the memory above the slices; the firmware variant for large networks has it free
     timing                          stop after every step, to measure it
     calibrate=N                     measure the ranges of all tensors with N pictures instead of reading ranges.txt
+    ddr                             weights in the 512 MB outside the slices; needs the firmware variant that starts them
     only to try something else than what is chosen: weights=SLICES strips=LAYER,LAYER,N bytes=TENSOR half (16-bit weights)
+                                    unpacked (no weights of 4, 2 or 1 bits)
 net FILE.onnx                       the layers of a network
 net FILE.onnx INPUT.f32             its answer on the CPU, one number per line
 ranges FOLDER [N]                   largest values of all tensors and sums as in ranges.txt; with N measured with the first
@@ -58,7 +60,7 @@ fn compile_folder(dir: str, out: str, words: [str]) needs { std.sys.Fs, std.sys.
     for w in words {
         let name = w.split("=")[0]
         if name == "calibrate" { measure = .Some(std.num.parse_u64(w[name.len() + 1..]) ?? fail text.Trouble { text: w.clone() }) }
-        else if !["half", "timing", "weights", "strips", "bytes", "more"].any({ o => o == name }) {
+        else if !["half", "unpacked", "ddr", "timing", "weights", "strips", "bytes", "more"].any({ o => o == name }) {
             fail text.Trouble { text: "unknown option $w" }
         }
     }

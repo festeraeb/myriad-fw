@@ -52,6 +52,43 @@ pub fn unit(weights: [f32], bias: f32) -> f32 {
     if u > 0.0 { u } else { 1.0 }
 }
 
+/// Weights of one output channel that lie on a grid of few steps: the step, of which each weight is a whole number. 1 bit: two
+/// values, one the negative of the other. 2 bits: these and zero. 4 bits: -8 to 7 steps. Networks trained for such weights
+/// need no mark in their file: the numbers show it.
+pub fn grid(weights: [f32], bits: u64) -> Option<f32> {
+    let most: f32 = 0.0
+    for w in weights { most = net.larger(most, w.abs()) }
+    if most == 0.0 { return if bits > 1 { .Some(1.0) } else { .None } }
+    for n in 1u64..if bits == 4 { 9 } else { 2 } {
+        let u = most / n.to_f32()
+        if weights.all({ w =>
+            let x = w / u
+            let n = x.round_ties_even()
+            (x - n).abs() < 0.001 && if bits == 4 { n >= -8.0 && n <= 7.0 } else { n.abs() <= 1.0 && (n != 0.0 || bits == 2) }
+        }) { return .Some(u) }
+    }
+    .None
+}
+
+/// Number under which the rooms for unpacked weights are kept among the weights.
+const ROOMS: u64 = std.u64.MAX
+
+/// The memory outside the slices, 512 MB. It answers only after it was started. Weights from its start, tables from the middle.
+pub const FAR: u64 = 0x8000_0000
+pub const FAR_END: u64 = 0xA000_0000
+const FAR_TABLES: u64 = 0x9000_0000
+
+/// Which weights a convolution gets.
+@derive(Copy)
+pub struct Form {
+    /// 1 byte each, not a 16-bit float.
+    pub small: bool = true
+    /// 4, 2 or 1 bits if all of a layer can be written so without a change.
+    pub pack: bool = true
+    /// They lie in the memory outside the slices.
+    pub far: bool = false
+}
+
 /// Largest 16-bit float. A factor that would be larger belongs to a layer whose output is cut off long before.
 const LARGEST_HALF: f32 = 65504.0
 
@@ -92,6 +129,11 @@ pub struct Writer {
     /// Cycles of work given to every SHAVE since the last wait.
     load: Vec<u64> = Vec.filled(12, 0u64)
     waits: u64 = 0
+    /// Where the next weights go in the memory outside the slices, and the tables there, which a kernel reads for every block.
+    pub far: Room = Room { from: FAR, to: FAR_TABLES }
+    far_tables: Room = Room { from: FAR_TABLES, to: FAR_END }
+    /// Layers with weights of 4, 2 or 1 bits: how many bits.
+    pub packed: Map<u64, u64> = Map.new()
 }
 
 /// Rows of the output that share one list of positions: `pieces` times `rows` rows from row `first` on.
@@ -124,6 +166,17 @@ pub fn Writer.new(move code: Option<kernels.Code>, tables: Room) -> Writer { Wri
 fn Writer.table(mut w: Writer, move bytes: Vec<u8>, what: str) -> u64 fails { text.Trouble } {
     if w.known.lookup(bytes) is .Some(at) { return at }
     let at = w.tables.take(bytes.len(), 16, what)?
+    w.keep(at, bytes, what)
+}
+
+/// The same in the memory outside the slices.
+fn Writer.far_table(mut w: Writer, move bytes: Vec<u8>, what: str) -> u64 fails { text.Trouble } {
+    if w.known.lookup(bytes) is .Some(at) { return at }
+    let at = w.far_tables.take(bytes.len(), 16, what)?
+    w.keep(at, bytes, what)
+}
+
+fn Writer.keep(mut w: Writer, at: u64, move bytes: Vec<u8>, what: str) -> u64 {
     w.used.insert(what.clone(), (w.used.lookup(what) ?? 0) + bytes.len())
     w.known.insert(bytes.clone(), at)
     w.parts.push((at, bytes))
@@ -286,10 +339,9 @@ fn inputs(src: View, win: Windows, ins: u64) -> Inputs {
     all
 }
 
-/// One convolution over `h` x `width` output pixels. `layer`: number under which its weights are kept; `small`: weights of
-/// 1 byte.
+/// One convolution over `h` x `width` output pixels. `layer`: number under which its weights are kept.
 pub fn Writer.conv(mut w: Writer, layer: u64, src: View, dst: View, h: u64, width: u64, win: Windows, k: net.Conv, scale: Scale,
-    small: bool) fails { text.Trouble } {
+    form: Form) fails { text.Trouble } {
     let count = k.bias.len()
     let per = k.weights.len() / count
     let all = inputs(src, win, per / win.kh / win.kw)
@@ -305,6 +357,13 @@ pub fn Writer.conv(mut w: Writer, layer: u64, src: View, dst: View, h: u64, widt
     // the factor from sums to outputs, unit * output / input, must stay a normal 16-bit float (above 2^-14)
     let least = scale.input / scale.output / 8192.0
     let unit = [net.larger(unit(k.weights.view_of()[o * per..(o + 1) * per], k.bias[o]), least) for o in 0..count]
+    // 0: 16-bit floats, or bytes the kernel reads where they lie; else every SHAVE first brings a block into a room of its own
+    let bits: u64 = if form.far && form.small { 8 } else { 0 }
+    if form.small && form.pack && on_grid(k, least, all.lanes.all({ l => l.is_some() })) is .Some(g) {
+        bits = g.0
+        unit = g.1
+    }
+    let far = form.far && bits > 0
     let outs = (count + 7) / 8
     let constants: Vec<u8> = []
     for b in 0..outs {
@@ -314,27 +373,74 @@ pub fn Writer.conv(mut w: Writer, layer: u64, src: View, dst: View, h: u64, widt
     let constants = w.table(constants, "bias and scale")?
     let limits = w.limits(k.lo * scale.output, k.hi * scale.output, 1.0)?
 
-    let bytes = blocks * if small { 128 } else { 256 }
+    let bytes = blocks * if bits > 0 { 16 * bits } else if form.small { 128 } else { 256 }
+    let rooms: u64 = 0
+    if bits > 0 {
+        if bits < 8 { w.packed.insert(layer, bits) }
+        let most = if w.sizes.lookup(ROOMS) is .Some(s) { s.1 } else { 0 }
+        w.sizes.insert(ROOMS, (SHAVES, std.num.max(most, 128 * blocks)))
+        let t: Vec<u8> = []
+        put_words(mut t, w.placed.lookup(ROOMS).clone() ?? [0xC000_0000 + n for n in 0..SHAVES])
+        rooms = w.table(t, "rooms for unpacked weights")?
+    }
     // the first time only the size is of interest: the place is chosen when all sizes are known. Until then numbers that
     // no other table can hold, so that the tables take the same room both times.
-    w.sizes.insert(layer, (outs, bytes))
-    let known = w.placed.lookup(layer)
-    let places = known.clone() ?? [0x8000_0000 + layer * 1024 + o for o in 0..outs]
-    if known.is_some() && w.written.insert(layer) {
-        for b in 0..outs { w.parts.push((places[b], block(all.lanes, k, unit, b, small))) }
+    if !far { w.sizes.insert(layer, (outs, bytes)) } else if w.placed.lookup(layer).is_none() {
+        let at: Vec<u64> = []
+        for _ in 0..outs { at.push(w.far.take(bytes, 16, "weights outside the slices")?) }
+        w.placed.insert(layer, at)
+    }
+    let known = w.placed.lookup(layer).clone()
+    let places = known.clone() ?? [0x4000_0000 + layer * 1024 + o for o in 0..outs]
+    if w.code.is_some() && known.is_some() && w.written.insert(layer) {
+        for b in 0..outs {
+            let whole = block(all.lanes, k, unit, b, form.small)
+            w.parts.push((places[b], if bits > 0 && bits < 8 { packed(whole, bits) } else { whole }))
+        }
     }
     let t: Vec<u8> = []
     put_words(mut t, places)
     let places = w.table(t, "addresses of weights")?
 
-    let program = match (src.bytes, small) {
-        (false, false) => "conv_hh"
-        (false, true) => "conv_hb"
-        (true, false) => "conv_bh"
-        (true, true) => "conv_bb"
-    }
+    let kind = if bits > 0 { "$bits${if far { "f" } else { "" }}" } else if form.small { "b" } else { "h" }
+    let program = "conv_${if src.bytes { "b" } else { "h" }}$kind"
     w.records_for(program, src, dst, h, width, win, 4, 4, outs, 92 * blocks,
-        [places, 0, 128 * blocks, table, blocks, constants, 32, 16, limits])?
+        [places, 0, 128 * blocks, table, blocks, constants, 32, 16, limits, rooms])?
+}
+
+/// Bits and units with which all weights can be written in 1, 2 or 4 bits without a change, the fewest. The unit is that of
+/// the byte a weight is unpacked to, its upper bits; it keeps to the limits of `unit` and to `least`. `full`: every place of a
+/// block has an input; 1 bit has no zero for the others.
+fn on_grid(k: net.Conv, least: f32, full: bool) -> Option<(u64, Vec<f32>)> {
+    let per = k.weights.len() / k.bias.len()
+    for bits in [1u64, 2, 4] {
+        if bits == 1 && !full { continue }
+        let units: Vec<f32> = []
+        for o in 0..k.bias.len() {
+            let u = grid(k.weights.view_of()[o * per..(o + 1) * per], bits) ?? break
+            units.push(u / if bits == 4 { 16.0 } else { 64.0 })
+        }
+        if units.len() < k.bias.len() { continue }
+        let fits = true
+        for o in 0..k.bias.len() { fits = fits && units[o] >= k.bias[o].abs() / 32768.0 && units[o] >= least }
+        if fits { return .Some((bits, units)) }
+    }
+    .None
+}
+
+/// Weights of 1 byte in `bits` bits each, the upper ones of their bytes. The four bytes of a word come out at once, so four
+/// weights 8 bits apart lie beside each other: first those that need no shift.
+fn packed(bytes: [u8], bits: u64) -> Vec<u8> {
+    let keep: u8 = match bits { 4 => 0xF0, 2 => 0xC0, _ => 0x80 }
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len() * bits / 8)
+    for word in 0..bytes.len() * bits / 32 {
+        for l in 0u64..4 {
+            let b: u8 = 0
+            for j in 0..8 / bits { b |= (bytes[32 / bits * word + 4 * j + l] & keep) >> (bits * j).to_u8() }
+            out.push(b)
+        }
+    }
+    out
 }
 
 /// The weights of block `b` of 8 output channels in the order the kernel wants them: for every input lane those of the 8
@@ -376,9 +482,9 @@ fn Writer.limits(mut w: Writer, lo: f32, hi: f32, number: f32) -> u64 fails { te
     w.table(t, "limits")?
 }
 
-/// Depthwise convolution up to 3x3.
-pub fn Writer.depthwise(mut w: Writer, src: View, dst: View, h: u64, width: u64, win: Windows, k: net.Conv, scale: Scale)
-    fails { text.Trouble } {
+/// Depthwise convolution up to 3x3. `far`: its weights lie in the memory outside the slices.
+pub fn Writer.depthwise(mut w: Writer, src: View, dst: View, h: u64, width: u64, win: Windows, k: net.Conv, scale: Scale,
+    far: bool) fails { text.Trouble } {
     let count = k.bias.len()
     let t: Vec<u8> = []
     for b in 0..(count + 7) / 8 {
@@ -392,7 +498,9 @@ pub fn Writer.depthwise(mut w: Writer, src: View, dst: View, h: u64, width: u64,
         }
         put_vector(mut t, { l => if 8 * b + l < count { k.bias[8 * b + l] * scale.output } else { 0.0 } })
     }
-    let constants = w.table(t, "weights of a depthwise layer")?
+    let constants = if far { w.far_table(t, "weights of depthwise layers outside the slices")? } else {
+        w.table(t, "weights of a depthwise layer")?
+    }
     let limits = w.limits(k.lo * scale.output, k.hi * scale.output, 1.0)?
     w.pixels("dw9", 17, src, dst, count, h, width, win, (constants, 160), limits)?
 }

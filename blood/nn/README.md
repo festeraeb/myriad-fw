@@ -7,7 +7,7 @@ in that memory and writes the list of work for the 12 cores.
 It is a port of the Rust crates `shave-asm` and `shave-nn` of this repository as of commit 897d774; [docs/NETWORKS.md](../../docs/NETWORKS.md)
 is the guide for the whole. It uses [Blood](https://github.com/anomalyco/blood) 0.0.26, its standard library and one function of the C
 maths library. The measure: for the same input the same bytes. State of 2026-12-30: wherever both
-programs wrote a file it was the same, byte for byte ([Proof](#proof)); some options and networks are refused only here (below). What it compiles runs on the stick (2026-12-30: digits, person or not); the comparisons use the model of the chip.
+programs wrote a file it was the same, byte for byte ([Proof](#proof)); some options and networks are refused only here (below). What it compiles runs on the stick (2026-12-31: also weights of 4, 2 and 1 bits, and weights in the 512 MB); the comparisons use the model of the chip.
 
 ## Commands
 
@@ -16,7 +16,8 @@ programs wrote a file it was the same, byte for byte ([Proof](#proof)); some opt
         more=70180000,701f4000                  also use the memory above the slices (needs the `top` firmware)
         timing                                  stop after every step, to measure it
         calibrate=N                             measure the largest values with N pictures instead of reading ranges.txt
-        weights=N strips=LAYER,LAYER,N bytes=TENSOR half        only to try something else than what is chosen
+        ddr                                         weights in the 512 MB outside the slices (needs the `far` firmware)
+        weights=N strips=LAYER,LAYER,N bytes=TENSOR half unpacked        only to try something else than what is chosen
     out/shave-nn net FILE.onnx [INPUT.f32]      its layers, or its answer on the CPU
     out/shave-nn ranges FOLDER [N]              what belongs into ranges.txt; with N measured with N pictures
     out/shave-nn asm FILE.shv [ADDRESS] [OUT.bin]       a program for the SHAVEs as bytes, with labels and cycles
@@ -60,7 +61,7 @@ the Rust program makes; the comparisons write them anew.
 
 ## Proof
 
-`blood test`: 95 tests, no Rust needed. When there were 89 we put 43 mistakes into the compiler, one at a time. The tests noticed 40; of the
+`blood test`: 99 tests, no Rust needed. When there were 89 we put 43 mistakes into the compiler, one at a time. The tests noticed 40; of the
 other three two change nothing in the result and one only a tie with one cycle between. Of 11 mistakes in the lines that are new since 359e35f
 they notice all. The Rust test of the very different channels runs in the model of the chip; here the test looks at the factors, and
 `faults.py` at the answers.

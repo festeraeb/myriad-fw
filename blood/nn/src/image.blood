@@ -102,7 +102,10 @@ pub fn Image.check(i: Image, most: u64) fails { text.Trouble } {
 /// What does not lie in the memory below `most`.
 pub fn Image.flaw(i: Image, most: u64) -> Option<str> {
     let end = std.num.min(i.end, most)
-    for (at, b) in i.parts { if at % 4 != 0 || !inside(at, b.len(), end) { return .Some("${b.len()} bytes at ${text.hex(at)}") } }
+    for (at, b) in i.parts {
+        let far = at >= plan.FAR && at + b.len() <= plan.FAR_END
+        if at % 4 != 0 || !far && !inside(at, b.len(), end) { return .Some("${b.len()} bytes at ${text.hex(at)}") }
+    }
     for (good, what) in [
         (i.end <= most, "its memory"), (i.input.check(end) && i.input.view.bytes, "the picture"), (i.output.check(end), "the answer")
         (i.code.all({ c => i.runs(c, end) }), "the programs"), (i.flags % 4 == 0 && inside(i.flags, 4 * plan.SHAVES, end), "the counters")

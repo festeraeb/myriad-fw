@@ -127,6 +127,53 @@ fn put_label(mut out: Vec<u8>, text: str) {
 /// How every boot stream begins.
 pub const STREAM_MARK: [u8; 4] = ['M', 'A', '2', 'x']
 
+fn vendor_word(b: [u8], at: u64) -> u64 fails { Trouble } {
+    if at + 4 > b.len() { fail Trouble { text: "the vendor's boot stream is cut off" } }
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+
+/// Our boot stream behind the program of a vendor's one that starts the memory at 0x80000000: everything in front of the vendor's
+/// own program, whose place the monitor takes. The boot ROM runs such a program while it loads (record 0xBA: call), goes on, and
+/// starts ours as before. Found by ZeroMips/aiy-myriad (host/withddr.py). The result has a piece of the vendor's firmware in it:
+/// for this machine only, never to be passed on.
+pub fn with_memory(vendor: [u8], ours: [u8]) -> Vec<u8> fails { Trouble } {
+    if !std.bytes.starts_with(vendor, STREAM_MARK) || !std.bytes.starts_with(ours, STREAM_MARK) { fail Trouble { text: "not a boot stream" } }
+    let at: u64 = 4
+    let call: Option<u64> = .None
+    // address and size of what is loaded
+    let loads: Vec<(u64, u64)> = []
+    loop {
+        if at >= vendor.len() { fail Trouble { text: "no program that is called while loading, with another one behind it" } }
+        at += match vendor[at] {
+            0 => 1
+            // a label; behind the call it is the name of the next program
+            0xA8 if call.is_some() && vendor.len() - at > 4 => break
+            0xA8 => 3 + (vendor_word(vendor, at)? >> 8)
+            0x9A => 9
+            0x8A => {
+                let words = vendor_word(vendor, at + 3)? >> 16
+                loads.push((vendor_word(vendor, at + 1)?, 4 * words))
+                7 + 4 * words
+            }
+            0xBA => {
+                call = .Some(vendor_word(vendor, at + 1)?)
+                5
+            }
+            // a second call or a start: not a stream as we know it
+            other => fail Trouble { text: "unknown record ${hex(other.to_u32())} at $at of the vendor's boot stream" }
+        }
+    }
+    let entry = call ?? 0
+    if !loads.any({ l => entry >= l.0 && entry < l.0 + l.1 }) {
+        fail Trouble { text: "the program called at ${hex8(entry.to_u32())} is not in the vendor's boot stream" }
+    }
+    // ours was laid out from byte 4 on, and its data has to stay where a bus of 8 bytes wants it
+    let out = vendor[..at].to_vec()
+    while out.len() % 8 != 4 { out.push(0) }
+    out.push_bytes(ours[STREAM_MARK.len()..])
+    out
+}
+
 /// Boot stream for the boot ROM: loads one image and starts it.
 pub fn boot_stream(image: [u8], base: u32) -> Vec<u8> fails { Trouble } {
     // the load command counts words; bytes left over would be taken for the next command

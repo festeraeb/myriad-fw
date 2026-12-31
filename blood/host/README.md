@@ -5,7 +5,7 @@ The host tool of myriad-fw (in Rust: `host/`, `crates/shave-asm`, and of `crates
 stick over USB, runs the test stages of the 12 SHAVE cores and lets a network look at pictures and films. Same commands, same traffic to
 the stick. No packages, only the standard library.
 
-It has `link`, `stream`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
+It has `link`, `stream`, `withmemory`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
 networks, `net`, `trial`, `fuzz`, `speed` and `manners`, and what runs in a model of the chip (`model`, `socket`).
 
 **It runs on the stick** (2026-12-30): the stages, `look` and `raw`, also together with the LEON program and the compiler in Blood. 1000 digits: 984 right, the same answers as all in Rust, byte for byte.
@@ -21,6 +21,7 @@ The tool wants a processor with AVX2. `BLOOD_CPU=generic ./build.sh` makes one t
 
     out/shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE     SPARC object -> flat image for one address
     out/shave12 stream IMAGE ADDRESS STREAM                 flat image -> boot stream
+    out/shave12 withmemory VENDOR STREAM BOTH                our boot stream behind the vendor's start-up of the 512 MB
     out/shave12 run STREAM PAYLOAD [--power-on] [--stay-powered] [--top] [--until a..e]     the five stages
     out/shave12 lab STREAM PAYLOAD [--power-on] [--stay-powered] [--top]     pieces of machine code from standard input
     out/shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--stay-powered] [--top]     what a network sees

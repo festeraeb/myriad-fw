@@ -106,7 +106,7 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 The cores have 2 MB between them. The stick has 512 MB more beside them. With the option `ddr` the weights go there, and every core fetches the block of weights it is about to use. Pictures and everything
 between the layers stay in the 2 MB, so what has to fit there is the widest pair of layers, not the network.
 
-**Only in our model of the chip so far. Not on the stick yet.**
+**It runs on the stick** (2026-12-31): every byte of every layer is what our model of the chip computes, from Rust and from Blood.
 
 ```
 out/target/release/examples/model FOLDER 1 ddr more=70180000,701f4000 save=NAME.shvn
@@ -118,7 +118,8 @@ out/far/shave12 net out/far/usbmon.mvcmd out/far/leon.bin FOLDER 1 ddr --power-o
 
 - The memory has to be started before it answers. We have no program of our own for that yet. `MEMORY` is a firmware file of the vendor's kit you have (`MvNCAPI-ma2450.mvcmd`, or the one of Google's vision
   kit); its first part, which starts the memory, runs in front of our monitor. `out/far/usbmon.mvcmd` then has a piece of the vendor's firmware in it. It is for your own machine: do not pass it on.
-- In the model (600 MHz, one picture, without the transfers over USB):
+- On the stick, one picture with both transfers: MobileNet v1 128x128 14.6 ms (without `ddr` it does not fit), SqueezeNet 1.1 29.6 ms (23 ms with its weights in the slices).
+- In the model (600 MHz, one picture, without the transfers; it knows no waiting between the cores):
 
 | Network | Weights | Without `ddr` | With `ddr` |
 |---|---|---|---|
@@ -127,5 +128,6 @@ out/far/shave12 net out/far/usbmon.mvcmd out/far/leon.bin FOLDER 1 ddr --power-o
 | MobileNet v1, 128x128 (made-up weights) | 4.3 MB | does not fit | 10.26 ms |
 | MobileNet v1, 224x224 (made-up weights) | 4.3 MB | does not fit | 21.27 ms |
 
-- These times rest on about 1000 MB/s for all 12 cores together, measured by [aiy-myriad](https://github.com/ZeroMips/aiy-myriad) on the same chip. `speed` measures it on yours.
+- 12 cores together read 1150 MB/s with one load unit each, 1880 MB/s with both in turn (`speed`, 2026-12-31). The kernels use one so far. [aiy-myriad](https://github.com/ZeroMips/aiy-myriad) measured about 1000 MB/s on the same chip.
+- Between the cores and this memory is a cache that does not see what the host writes, and it keeps its contents through a reset of the chip. The host tool empties it after every write (spec 19.7).
 - Fewer bits per weight help twice here: less to fetch, and less to keep.

@@ -105,6 +105,28 @@ test "the boot stream is the one that booted" {
     assert boot_stream([1, 0, 0, 0, 2, 0, 0, 0], 0x7018_0000)? == want
 }
 
+/// A made-up stream in the vendor's form: a program that is called, and the main one behind it.
+test "our program takes the place of the main one" {
+    let start = b"MA2x\xa8\x0c\0\0memory.elf\0\x9a\x01\x02\x03\x04\x05\x06\x07\x08\0\0\x8a\x00\x00\x18\x70\x28\x00".to_vec()
+    // data that looks like a label
+    start.append_move(Vec.filled<u8>(160, 0xA8))
+    let loaded = start.len()
+    start.push_bytes(b"\xba\x10\x00\x18\x70")
+    let vendor = start.clone()
+    vendor.push_bytes(b"\xa8\x0a\0\0main.elf\0\x8a\x00\x00\x00\x70\x01\x00\x01\x02\x03\x04\xa4\x00\x00\x00\x70\0")
+    let ours = boot_stream(Vec.filled<u8>(16, 9), 0x7018_0000)?
+    let both = with_memory(vendor, ours)?
+    let pad = both.len() - start.len() - (ours.len() - 4)
+    assert std.bytes.starts_with(both, start) && both.view_of()[both.len() + 4 - ours.len()..] == ours.view_of()[4..]
+    assert pad < 8 && (start.len() + pad) % 8 == 4 && both.view_of()[start.len()..start.len() + pad].all({ b => b == 0 })
+    // no call, a call into nowhere, cut off, something else
+    let nowhere = start.view_of()[..loaded].to_vec()
+    nowhere.push_bytes(b"\xba\x00\x00\x00\x71\xa8\x0a\0\0main.elf\0")
+    let bad: Vec<Vec<u8>> = [ours.clone(), nowhere, start.view_of()[..loaded - 20].to_vec(), start.clone(), Vec.filled<u8>(100, 7), []]
+    for b in bad { assert (try with_memory(b, ours)).is_err() }
+    assert why(try with_memory(vendor, vendor.view_of()[1..])) == "not a boot stream"
+}
+
 /// The bytes left over would stand where the boot ROM expects the start command.
 test "an image that is empty, no whole number of words or too long for one load command is refused" {
     // the length in words stands before the data

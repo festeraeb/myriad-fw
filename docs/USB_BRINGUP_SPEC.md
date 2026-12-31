@@ -629,7 +629,7 @@ Four weights lie 8 bits apart in a word, so shift, and, or make four bytes at on
 64 or -64; the scale of the channel takes the factor back. The rooms cost 12 times 128 bytes for every 16 inputs of the widest packed layer. A small network does
 not earn that back: then the compiler keeps 1 byte per weight.
 
-Checked in the model of the chip only: every number the same as computed with the plain weights. Not yet on the stick.
+On the stick (2026-12-31) the kernels and whole networks give the same bytes as the model: SqueezeNet with weights rounded to 4, 2 and 1 bits, all 5.9 MB of all its layers.
 
 ### 19.7 Weights in the memory outside the slices
 
@@ -644,13 +644,18 @@ Checked in the model of the chip only: every number the same as computed with th
 We ran the start-up program in an emulator to see what it touches: clocks (PLL 0 is changed and put back, PLL 1 is started), the memory controller at 0x20E80000, its PHY at 0x20EE0000, a timer. It sets no
 voltage. That is a start for a program of our own.
 
-What we built on it, checked in the model only:
+What we built on it, on the stick since 2026-12-31 (`trial .. far`: 24 programs, none different):
 
 - A monitor with `FAR=1` takes stream addresses up to 0xA0000000, at most 0xFFFE00 bytes at a time. Other monitors refuse them, and the host asks first (8 bytes from 0x80000000: a refusal has 4).
 - A kernel `conv_..f` copies the block of weights it starts on to the end of its core's room, 8 bytes at a time, and unpacks it from there if it has fewer than 8 bits. Its loop is the same as before. The
   one-channel (depthwise) layers read their few weights straight from outside.
 - The model lets a core stand still for 57 cycles per load from there. It knows nothing of 12 cores waiting for one another.
+- **The cache.** The SHAVEs read this memory through a cache (256 KB). It does not see what USB or the LEON writes, and it keeps what it has through a reset of the chip: in the first tests every program that read new numbers
+  where another one had read before got the old ones, also after a restart. The address 0xC0000000 is a second view of the same memory, cached too. To empty it, with the SHAVEs at rest: 1 to 0x20FD008C (hold), wait until bit
+  0 of 0x20FD0084 is 0, 2 to 0x20FD0024 (bits 3 and up: which part of the cache, ours is 0), wait until bit 1 of 0x20FD0084 is 0, 0 to 0x20FD008C. While it is on hold a load waits for ever. Of the operations 1, 2 and 4, 1 and 2
+  make the SHAVEs see the new numbers, 4 does not. The registers and their order are those the vendor's firmware uses. The host does this after every write there; the model refuses to start a SHAVE without it.
+- Cycles for a load of 8 bytes, each core its own 512 KB: 11 with 1 core, 24 with 4, 50 with 12 (1150 MB/s). With both load units in turn 31 (1880 MB/s). All 12 the same 512 KB: 20 (2920 MB/s).
 
-First on the stick, in this order: `trial .. weights kernels` with the firmware `top`, then `trial .. far` and `speed` with the firmware `far`. A wrong step here can hang the stick; then only unplugging
+For another stick, in this order: `trial .. weights kernels` with the firmware `top`, then `trial .. far` and `speed` with the firmware `far`. A wrong step here can hang the stick; then only unplugging
 helps.
 

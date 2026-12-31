@@ -53,6 +53,11 @@ class Wide(Network):
             w[...] = 0
         if rng.random() < 0.1:
             w[rng.random(w.shape) < 0.8] = 0
+        if rng.random() < 0.3:
+            # few values per weight, another step for every channel: 1, 2 or 4 bits
+            bits, step = self.one_of(1, 2, 4), np.abs(w).max(axis=(1, 2, 3), keepdims=True) / 7 + 1e-6
+            n = np.where(w < 0, -1, 1) if bits == 1 else np.clip(np.rint(w / step), *((-1, 1) if bits == 2 else (-8, 7)))
+            w = n * step.astype(np.float32)
         return w.astype(np.float32)
 
     def bias(self, outs):
@@ -245,7 +250,7 @@ def main():
             lines = [f"{kind} {k} {np.array(v, '>f4').tobytes().hex()} # {v}" for kind, count in (("tensor", n.layers + 1), ("sum", n.layers))
                      for k, v in enumerate([big() for _ in range(count)])]
             open(f"{folder}/ranges.txt", "w").write("\n".join(lines) + "\n")
-        third = "timing" if "layers" in sys.argv else str(rng.choice(["timing", "half", f"weights={rng.integers(1, 15)}", f"timing {MORE}", f"half {MORE}", f"weights={rng.integers(8, 16)} {MORE}"]))
+        third = "timing" if "layers" in sys.argv else str(rng.choice(["timing", "half", f"weights={rng.integers(1, 15)}", f"timing {MORE}", f"half {MORE}", f"weights={rng.integers(8, 16)} {MORE}", "ddr", f"ddr {MORE}", "unpacked", f"ddr unpacked {MORE}", f"timing ddr {MORE}"]))
         bad = False
         for options in ([], [MORE], third.split()):
             a, b = f"{folder}/a.shvn", f"{folder}/b.shvn"

@@ -3,7 +3,7 @@
 Our own firmware for the Intel Movidius NCS1 (Myriad 2, MA2450), and a compiler that puts neural networks on it. No Intel code, no Intel tools.
 One exception, only if you ask for it: to use the stick's 512 MB, you give the build a vendor file of your own that starts that memory ([docs/NETWORKS.md](docs/NETWORKS.md), 7).
 
-## Status (2026-12-30)
+## Status (2026-12-31)
 
 | What | On the stick | In our model of the chip |
 |---|---|---|
@@ -11,7 +11,8 @@ One exception, only if you ask for it: to use the stick's 512 MB, you give the b
 | All 12 SHAVE vector cores run our code | yes, since 2026-12-29 | yes |
 | Vector instructions: 44 of the forms our networks use | yes, 2026-12-30 | yes |
 | Whole neural networks | yes, 2026-12-30: digits 0.8 ms, person or not 2.1 ms, SqueezeNet 1.1 23 ms per picture, with both transfers | yes, the same bytes |
-| Networks larger than 2 MB, weights in the stick's 512 MB | **not yet** | yes: MobileNet v1 ([how](docs/NETWORKS.md)) |
+| Networks larger than 2 MB, weights in the stick's 512 MB | yes, 2026-12-31: MobileNet v1 at 128x128, 15 ms per picture ([how](docs/NETWORKS.md)) | yes, the same bytes |
+| Weights of 4, 2 and 1 bits | yes, 2026-12-31 | yes, the same bytes |
 
 - In the model the three networks give the class ONNX Runtime gives, on all but 7 of 2,038 test pictures (weights in 8 bits).
 - The model runs the firmware images as they are built, instruction by instruction. It does not know how long the memory lets the cores wait.

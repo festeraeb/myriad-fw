@@ -36,6 +36,13 @@ pub const FAR: u32 = 0x8000_0000;
 pub const FAR_BYTES: u32 = 0x2000_0000;
 /// Most bytes of one stream there: a transfer block counts up to 24 bits, in whole packets.
 pub const FAR_STREAM: u32 = 0xFF_FE00;
+/// The cache between the SHAVEs and that memory. It holds what they once read, through a reset of the chip too, and does not
+/// see what others write. +0x8C: 1 holds it, 0 lets it go on; +0x24: what to do, 2 forgets all; +0x84: bits 0 and 1, not done yet.
+pub const CACHE: u32 = 0x20FD_0000;
+pub const CACHE_DO: u32 = CACHE + 0x24;
+pub const CACHE_BUSY: u32 = CACHE + 0x84;
+pub const CACHE_HOLD: u32 = CACHE + 0x8C;
+pub const CACHE_FORGET: u32 = 2;
 /// End of the slices of the 12 SHAVEs.
 pub const SLICES_END: u32 = CMX + SHAVES * SLICE;
 

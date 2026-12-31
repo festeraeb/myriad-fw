@@ -153,7 +153,10 @@ fn room(at: u64, bytes: u64, step: u64, end: u64) -> bool { at % step == 0 && at
 /// All that is written, started or read lies in the memory below `most`: a damaged file must not get as far as the chip.
 pub fn Network.check(n: Network, most: u64) fails { Trouble } {
     let end = std.num.min(n.end.to_u64(), most)
-    for p in n.parts { if !room(p.at.to_u64(), p.data.len(), 4, end) { fail damaged("${p.data.len()} bytes at ${hex(p.at)}") } }
+    for p in n.parts {
+        let far = p.at >= FAR && p.at % 4 == 0 && (p.at - FAR).to_u64() + p.data.len() <= FAR_BYTES.to_u64()
+        if !far && !room(p.at.to_u64(), p.data.len(), 4, end) { fail damaged("${p.data.len()} bytes at ${hex(p.at)}") }
+    }
     if n.end.to_u64() > most { fail damaged("its memory") }
     if !n.input.check(end) || !n.input.bytes { fail damaged("the picture") }
     if !n.output.check(end) { fail damaged("the answer") }

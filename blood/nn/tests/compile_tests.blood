@@ -24,10 +24,10 @@ fn all(n: net.Net, x: f32) -> Ranges { Ranges { tensors: Vec.filled(n.tensors.le
 fn said(n: net.Net, o: Options = Options {}) -> str { if (try compile(n, all(n, 1.0), o)) is .Err(t) { t.text.clone() } else { "" } }
 
 test "options as words" {
-    let o = Options.from_words(["half", "timing", "weights=3", "strips=a,b,4", "bytes=t", "more=70180000,701f4000", "other=1"])?
-    assert !o.small && o.timing && o.weights == .Some(3) && o.strips == [("a", "b", 4)]
+    let o = Options.from_words(["half", "unpacked", "ddr", "timing", "weights=3", "strips=a,b,4", "bytes=t", "more=70180000,701f4000", "other=1"])?
+    assert !o.small && !o.pack && o.far && o.timing && o.weights == .Some(3) && o.strips == [("a", "b", 4)]
     assert o.bytes == ["t"] && o.more == [(0x7018_0000, 0x701F_4000)]
-    for w in ["weights", "weights=x", "weights=-1", "strips=a,b", "strips=a,b,c", "strips=a,b,1,2", "half=1", "timing=0", "more=1", "more=0x1,2", "more=1,100000000"] {
+    for w in ["weights", "weights=x", "weights=-1", "strips=a,b", "strips=a,b,c", "strips=a,b,1,2", "half=1", "unpacked=1", "ddr=1", "timing=0", "more=1", "more=0x1,2", "more=1,100000000"] {
         assert (try Options.from_words([w.clone()])) is .Err(t) && t.text == "cannot read $w"
     }
 }
@@ -348,6 +348,21 @@ test "weights that are no numbers and memory outside the chip are refused" {
     assert said(n, Options { weights: .Some(99999999) }) == said(n, Options { weights: .Some(16) })
     assert (try factors([(false, 8, std.f32.NAN, 0.0)])) is .Err(_)
     assert (try factors([(false, 8, 0.0, std.f32.INFINITY)])) is .Err(_)
+}
+
+fn far(i: image.Image) -> Vec<u64> { [p.1.len() for p in i.parts if p.0 >= plan.FAR] }
+
+/// Small weights in the slices, in the memory outside them, and as bytes.
+test "small weights and the memory outside the slices" {
+    let n = picture(8, 8, 8)
+    let _ = conv(mut n, 0, 512, window(3, 1, 0))
+    let bits = compile(n, all(n, 1.0), Options {})?
+    let bytes = compile(n, all(n, 1.0), Options { pack: false })?
+    assert bits.to_bytes().len() < bytes.to_bytes().len() && far(bits).is_empty() && far(bytes).is_empty()
+    assert (bits.note("memory") ?? "").ends_with("bits per weight: layer0 2") && !(bytes.note("memory") ?? "").contains("bits per")
+    // 64 blocks for 72 inputs, filled up to 80 with zeros: so not 1 bit but 2
+    assert far(compile(n, all(n, 1.0), Options { far: true })?) == [64 * 80 * 2]
+    assert far(compile(n, all(n, 1.0), Options { far: true, pack: false })?) == [64 * 80 * 8]
 }
 
 test "what is too large for the chip or for a record is said" {

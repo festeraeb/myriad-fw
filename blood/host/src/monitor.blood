@@ -33,6 +33,10 @@ const LOAD: u64 = 496
 const DUMP: u64 = 512
 /// The monitor takes streams in whole packets of this size.
 const PACKET: u64 = 512
+/// Bytes of one stream to or from the memory outside the slices: 0.1 s at the 40 MB/s USB 2 can do, so that no wait of the
+/// monitor or of this program comes near its end.
+const FAR_PIECE: u64 = 0x40_0000
+const NO_FAR: str = "that memory is there only for a firmware built with `far` and started with its memory (docs/NETWORKS.md, 7)"
 /// Loops of the LEON until it gives up a job or a stop of a network, about 0.1 to 1 s; every program here needs far less than
 /// 10 ms.
 const WAIT_LOOPS: u32 = 1_000_000
@@ -94,32 +98,78 @@ pub fn dump(at: u32, count: u32) -> Vec<u32> needs { Link } fails { Trouble } {
     to_words(out)
 }
 
-/// Any number of bytes to an address below the LEON's memory, in one transfer.
+/// Does this monitor stream to and from the memory outside the slices? One that does not refuses with 4 bytes instead of 8. (One
+/// that does, in a boot stream without that memory's start-up, hangs here, and resets itself.)
+pub fn far() -> bool needs { Link } fails { Trouble } { Link.ask(command('G', [FAR, 8]))?.len() == 8 }
+
+/// The SHAVEs would go on reading what they read there before, even before the last reset. They must be at rest, their clocks on.
+fn forget_cache() needs { Link } fails { Trouble } {
+    poke(CACHE_HOLD, 1)?
+    cache_ready(1)?
+    poke(CACHE_DO, 2)?
+    cache_ready(2)?
+    poke(CACHE_HOLD, 0)?
+}
+
+fn cache_ready(bit: u32) needs { Link } fails { Trouble } {
+    for _ in 0..1000 { if peek(CACHE_BUSY)? & bit == 0 { return } }
+    fail Trouble { text: "the cache in front of the memory outside the slices does not get ready" }
+}
+
+fn stream(at: u32, data: [u8]) needs { Link } fails { Trouble } {
+    let n = data.len()
+    let reply = Link.ask_with(command('S', [at, n.to_u32()]), data)?
+    let words = to_words(reply)
+    if words.len() != 1 { fail Trouble { text: "stream: reply of ${reply.len()} bytes" } }
+    if words[0].to_u64() != n {
+        let got = if words[0] == REFUSED { answer_text(REFUSED) } else { "${words[0]} arrived" }
+        fail Trouble { text: "stream of $n bytes to ${hex8(at)}: $got" }
+    }
+}
+
+/// Any number of bytes to an address below the LEON's memory, in one transfer, or to the memory outside the slices.
 pub fn stream_in(at: u32, data: [u8]) needs { Link } fails { Trouble } {
     let n = data.len()
     // the monitor refuses other addresses, but would then take the data for its next requests
+    if at >= FAR {
+        if (at - FAR).to_u64() + (n + PACKET - 1) / PACKET * PACKET > FAR_BYTES.to_u64() || !far()? {
+            fail Trouble { text: "$n bytes to ${hex8(at)}: $NO_FAR" }
+        }
+        let done: u64 = 0
+        while done < n {
+            let end = std.num.min(done + FAR_PIECE, n)
+            stream(at + done.to_u32(), data[done..end])?
+            done = end
+        }
+        forget_cache()?
+        return
+    }
     if at < CMX || at.to_u64() + n > Link.layout().leon.to_u64() {
         fail Trouble { text: "$n bytes at ${hex8(at)} are not in the memory for networks" }
     }
     // the monitor wants room for whole packets; what would reach into its own memory goes the slow way
     if at.to_u64() + (n + PACKET - 1) / PACKET * PACKET > Link.layout().leon.to_u64() { n -= n % PACKET }
-    if n > 0 {
-        let reply = Link.ask_with(command('S', [at, n.to_u32()]), data[..n])?
-        let words = to_words(reply)
-        if words.len() != 1 { fail Trouble { text: "stream: reply of ${reply.len()} bytes" } }
-        if words[0].to_u64() != n {
-            let got = if words[0] == REFUSED { answer_text(REFUSED) } else { "${words[0]} arrived" }
-            fail Trouble { text: "stream of $n bytes to ${hex8(at)}: $got" }
-        }
-    }
+    if n > 0 { stream(at, data[..n])? }
     if (data.len() - n) % 4 != 0 { fail Trouble { text: "the end of the memory can only be written in words" } }
     place(at + n.to_u32(), to_words(data[n..]))?
 }
 
 pub fn stream_out(at: u32, count: u64) -> Vec<u8> needs { Link } fails { Trouble } {
+    if at >= FAR {
+        if count == 0 || (at - FAR).to_u64() + count > FAR_BYTES.to_u64() || !far()? {
+            fail Trouble { text: "$count bytes from ${hex8(at)}: $NO_FAR" }
+        }
+        let all: Vec<u8> = []
+        while all.len() < count { all.append_move(stream_back(at + all.len().to_u32(), std.num.min(count - all.len(), FAR_PIECE))?) }
+        return all
+    }
     if count == 0 || at < CMX || at.to_u64() + count > CMX.to_u64() + CMX_BYTES.to_u64() {
         fail Trouble { text: "$count bytes from ${hex8(at)} are not in the memory" }
     }
+    stream_back(at, count)?
+}
+
+fn stream_back(at: u32, count: u64) -> Vec<u8> needs { Link } fails { Trouble } {
     let b = Link.ask_for(command('G', [at, count.to_u32()]), count)?
     if b.len() != count { fail Trouble { text: "stream from ${hex8(at)}: ${b.len()} bytes instead of $count" } }
     b
