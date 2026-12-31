@@ -17,6 +17,9 @@ pub enum Unit {
 }
 use Unit::*;
 
+/// Bits of the header that names every unit.
+pub const LONG_HEADER: u32 = 24;
+
 pub const UNITS: [Unit; 8] = [Vau, Cmu, Lsu0, Lsu1, Sau, Iau, Bru, Peu];
 
 impl Unit {
@@ -197,7 +200,8 @@ pub fn encode(ops: &[Op]) -> Vec<u8> {
             let code = isa().pairs.iter().find(|p| (p.1, p.2) == (a.unit, b.unit)).map_or(0, |p| p.0);
             (code as u64 | size(a) << 4 | size(b) << 6, 8)
         }
-        _ => (ops.iter().fold(0xF, |h, o| h | size(o) << (4 + 2 * o.unit as u32)), 20),
+        // a whole byte 0x0F, then two bits for every unit (measured on the stick)
+        _ => (ops.iter().fold(0xF, |h, o| h | size(o) << (8 + 2 * o.unit as u32)), LONG_HEADER),
     };
     let mut out = vec![];
     let mut put = |value: u64, at: u32, bits: u32| {
@@ -231,7 +235,7 @@ pub fn decode(code: &[u8]) -> Result<(Packet, usize), String> {
     let known = |a: Unit, b: Unit| vec![(a, s1), (b, s2)];
     let (list, mut at) = match h & 15 {
         0 if h >> 4 < 8 => return Ok((Packet::Nop((h >> 4) as u64 + 1), 1)),
-        15 => (UNITS.iter().map(|&u| (u, (w >> (4 + 2 * u as u32) & 3) as u8)).collect(), 20),
+        15 if h == 15 => (UNITS.iter().map(|&u| (u, (w >> (8 + 2 * u as u32) & 3) as u8)).collect(), LONG_HEADER),
         code => match isa().pairs.iter().find(|p| p.0 == code) {
             Some(p) => (known(p.1, p.2), 8),
             // codes met only with one unit so far
@@ -249,7 +253,7 @@ pub fn decode(code: &[u8]) -> Result<(Packet, usize), String> {
     let mut ops = vec![];
     for (u, size) in list.into_iter().filter(|&(_, s)| s != 0) {
         let bits = u.bits(size);
-        let body = (w >> at & ((1 << bits) - 1)) as u64;
+        let body = (w.checked_shr(at).unwrap_or(0) & ((1 << bits) - 1)) as u64;
         at += bits;
         let table = if u == Lsu1 { Lsu0 } else { u };
         let fits = |f: &Form| f.unit == table && f.size == size && (body << 8) & f.fixed == f.word & f.fixed & !0xFF;

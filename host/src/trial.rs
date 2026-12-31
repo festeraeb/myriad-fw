@@ -371,18 +371,23 @@ pub fn built_in() -> Vec<(&'static str, String)> {
     }).collect();
     t.add("two sums into one register, limits after 12", &[&limits, &sum(10, 20), "nop 7", &plain.join("\n")]);
     for k in 1..=7 {
-        t.add(format!("add {k} behind a sum"), &[&sum(16, 20), &waits(k - 1), "vau.add.f16 v21 v22 v23"]);
-        t.add(format!("mul {k} behind a sum"), &[&sum(16, 20), &waits(k - 1), "vau.mul.f16 v21 v22 v23"]);
+        // in the other cycles the total is still being made in the same places of the unit
+        if [3, 5, 6].contains(&k) {
+            t.add(format!("add {k} behind a sum"), &[&sum(16, 20), &waits(k - 1), "vau.add.f16 v21 v22 v23"]);
+        }
+        if ![2, 7].contains(&k) {
+            t.add(format!("mul {k} behind a sum"), &[&sum(16, 20), &waits(k - 1), "vau.mul.f16 v21 v22 v23"]);
+        }
         t.add(format!("limits {k} behind a sum"), &[&limits, &sum(16, 20), &waits(k - 1), "cmu.clampab.f16 v23 v30 v31"]);
     }
-    let end = ["vau.add.f16 v23 v23 v27", "vau.mul.f16 v22 v22 v29", "nop 1", "vau.mul.f16 v23 v23 v29", "cmu.clampab.f16 v22 v30 v31", "nop 1", "cmu.clampab.f16 v23 v30 v31"];
+    let end = ["vau.mul.f16 v22 v22 v29", "nop 1", "vau.add.f16 v23 v23 v27", "cmu.clampab.f16 v22 v30 v31", "nop 1", "vau.mul.f16 v23 v23 v29", "nop 1"];
     t.add("sum, the end of two pixels, sum", &[&[&limits[..], &sum(16, 20)], &end[..], &[&sum(16, 21)]].concat());
-    t.add("add, mul, limits, store, each at once", &[&limits, "vau.add.f16 v1 v2 v3", "nop 2", "vau.mul.f16 v1 v1 v4", "nop 2", "cmu.clampab.f16 v1 v30 v31", "nop 2", "lsu0.sti.64.l v1 i24", "lsu1.st.64.h v1 i24"]);
+    t.add("add, mul, limits, store, each at once", &[&limits, "vau.add.f16 v1 v2 v3", "nop 2", "vau.mul.f16 v1 v1 v4", "nop 2", "cmu.clampab.f16 v1 v30 v31", "nop 2", "lsu0.sti.64.l v1 i24", "lsu0.st.64.h v1 i24"]);
     t.add("max of a max of a max, store at once", &["cmu.max.f16 v1 v2 v3", "nop 2", "cmu.max.f16 v1 v1 v4", "nop 2", "cmu.max.f16 v1 v1 v5", "nop 2", "lsu0.st.64.l v1 i24"]);
     t.add("weights of 1 byte, each step at once", &["lsu0.ldi.128.i8.i16 v1 i16", "nop 6", "cmu.cpvv.i16.f16 v1 v1", "nop 2", "vau.mul.f16 v1 v1 v2"]);
     t.add("a copy into the register that is being stored", &["cmu.cpvv v1 v2 | lsu0.st.64.h v1 i24", "nop 6", "cmu.cpvv v3 v4 | lsu0.st.64.l v3 i25"]);
-    t.add("iau.mul used after 2", &[&number(1, 1234), &number(2, 567), "nop 2", "iau.mul i3 i1 i2", "nop 1", "iau.add i4 i3 i1", "iau.muli i5 i1 200", "nop 1", "iau.add i6 i5 i3"]);
-    t.add("iau.mul and iau.add arrive together", &["iau.mul i3 i1 i2", "iau.add i4 i1 i2", "nop 1", "iau.add i5 i3 i4", "iau.muli i6 i5 24", "iau.addi i7 i5 21", "nop 1", "iau.add i8 i6 i7"]);
+    t.add("iau.mul used after 2", &[&number(1, 1234), &number(2, 567), "nop 2", "iau.mul i3 i1 i2", "nop 1", "iau.add i4 i3 i1", "iau.muli i5 i1 100", "nop 1", "iau.add i6 i5 i3"]);
+    t.add("iau.mul after iau.mul, iau.add 2 after it", &["iau.mul i3 i1 i2", "iau.mul i4 i1 i1", "nop 1", "iau.add i5 i3 i4", "iau.muli i6 i5 24", "nop 1", "iau.addi i7 i5 21", "iau.add i8 i6 i7"]);
     t.add("iau.mul of large numbers", &["iau.mul i3 i1 i2", "nop 1", "iau.mul i4 i3 i3", "nop 1", "iau.mul i5 i4 i4"]);
     for n in [0, 1, 2, 3, 4, 8, 15, 16, 31] {
         t.add(format!("shift by {n}"), &[&format!("iau.shli i3 i1 {n}"), &format!("iau.shri.u32 i4 i1 {n}"), &format!("iau.shri.u32 i5 i3 {n}")]);
@@ -421,9 +426,10 @@ pub fn built_in() -> Vec<(&'static str, String)> {
     }
     for (a, b) in [("lsu0.ldi.32 i", ""), ("lsu1.ldi.32 i", ""), ("lsu0.ldi.64.l v", ""), ("lsu1.ldi.64.h v", ""), ("lsu0.ldi.128.i8.i16 v", ""), ("lsu0.ldi.64.l v", "lsu1.ldi.64.l v"), ("lsu1.ldi.32 i", "lsu0.ldi.32 i")] {
         let lines: Vec<String> = (0..10).map(|k| format!("{}{k} i17", if k % 2 == 1 && !b.is_empty() { b } else { a })).collect();
-        t.add(format!("ten steps of one address, {a} {b}"), &[&lines.join("\n")]);
+        // another unit sees the step one cycle later
+        t.add(format!("ten steps of one address, {a} {b}"), &[&lines.join(if b.is_empty() { "\n" } else { "\nnop 1\n" })]);
     }
-    t.add("steps of one address while storing", &["lsu0.sti.64.l v1 i24", "lsu0.sti.64.h v1 i24", "lsu1.sti.64.l v2 i24", "lsu0.st.64.h v2 i24", "lsu0.sti.32 i1 i28", "lsu1.sti.32 i2 i28", "lsu0.st.32 i3 i28"]);
+    t.add("steps of one address while storing", &["lsu0.sti.64.l v1 i24", "lsu0.sti.64.h v1 i24", "nop 1", "lsu1.sti.64.l v2 i24", "nop 1", "lsu0.st.64.h v2 i24", "lsu0.sti.32 i1 i28", "nop 1", "lsu1.sti.32 i2 i28", "nop 1", "lsu0.st.32 i3 i28"]);
     for (load, use_it) in [("lsu0.ld.32 i3 i28", "lsu0.ld.64.l v1 i3"), ("lsu0.ldo.32 i3 i28 0", "lsu1.ldo.64.l v1 i3 8"), ("lsu1.ldi.32 i3 i28", "lsu0.ldi.32 i5 i3"), ("lsu1.ldo.32 i3 i28 0", "lsu1.ld.128.i8.i16 v1 i3")] {
         // what stands in i3 before is another address in our memory
         t.add(format!("a loaded address at once, {}, {}", load.split(' ').next().unwrap_or(""), use_it.split(' ').next().unwrap_or("")), &["lsu0.st.32 i17 i28", "iau.addi i3 i17 64", "nop 8", load, "nop 6", use_it]);
@@ -465,7 +471,7 @@ pub fn built_in() -> Vec<(&'static str, String)> {
             t.add("six integer registers read", &[&small, "iau.addi i5 i19 8", "iau.addi i6 i19 16", "vau.add.f16 v23 v23 v27 | lsu0.ldx.64.h v17 i5 i11 | lsu1.ldx.64.l v17 i6 i10 | iau.add i7 i21 i7"]);
             t.add("both halves by both units, two addresses", &[&(0..8).map(|k| format!("lsu0.ldi.64.l v{} i16 | lsu1.ldi.64.h v{k} i17", k + 1)).collect::<Vec<_>>().join("\n")]);
             let inside: Vec<String> = sum(16, 20).lines().enumerate().map(|(k, l)| format!("{l} | lsu1.ldi.32 i{} i22{}", 1 + k % 8, if k % 2 == 0 { " | iau.addi i12 i13 7" } else { "" })).collect();
-            t.add("a sum with loads and integers in its packets", &[&inside.join("\n"), "vau.add.f16 v21 v22 v23 | lsu0.ldi.64.l v24 i16 | lsu1.ldi.64.h v24 i17", "nop 10", "cmu.cpvv v25 v20"]);
+            t.add("a sum with loads and integers in its packets", &[&inside.join("\n"), "nop 2", "vau.add.f16 v21 v22 v23 | lsu0.ldi.64.l v24 i16 | lsu1.ldi.64.h v24 i17", "nop 8", "cmu.cpvv v25 v20"]);
         } else {
             t.add("two loads and a max arrive together", &["lsu0.ld.64.l v1 i16 | lsu1.ld.64.h v2 i17", "nop 3", "cmu.max.f16 v3 v4 v5 | lsu0.ld.64.h v1 i18", "nop 2", "vau.add.f16 v6 v7 v8 | cmu.cpvv v9 v10"]);
             t.add("five vector registers read", &[&limits, &sum(6, 20), "nop 7", "vau.macpz.f16 v0 v9", "vau.macpz.f16 v1 v10", "vau.macpz.f16 v2 v11", "vau.macp.f16 v6 v14", "vau.macp.f16 v3 v12 | cmu.clampab.f16 v20 v30 v31 | lsu1.ldi.64.h v4 i17 | iau.add i10 i8 i13", "vau.macpw.f16 v21 v7 v13 | cmu.cmz.i32 i10 | lsu0.ldi.64.h v5 i16 | lsu1.ldi.64.l v5 i18"]);
@@ -536,14 +542,14 @@ pub fn built_in() -> Vec<(&'static str, String)> {
     // ---- conditions: i2 is left alone when the branch is taken. The flags outlive a program, so each test first makes them say
     // the opposite in another way: a comparison that does nothing is noticed
     t.group("conditions");
-    let says = |c: &str, sign: i32| match c { "eq" => sign == 0, "neq" => sign != 0, "lt" => sign < 0, "lte" => sign <= 0, "gt" => sign > 0, _ => sign >= 0 };
+    let says = |c: &str, sign: i32| match c { "eq" => sign == 0, "neq" => sign != 0, "lt" => sign < 0, "lte" => sign <= 0, "gt" => sign > 0, "gte" => sign >= 0, _ => false };
     for c in shave_asm::asm::CONDITIONS {
         for value in [0u32, 5, 9] {
             // 5 less than nothing, equal, more
             let number = [format!("lsu0.ldil i1 {value}"), "nop 2".into(), "iau.subi i1 i1 5".into(), "nop 2".into()].join("\n");
             let end = format!("nop 6\n{not_reached}\n{sled}\nthere: iau.or i5 i3 i3");
             let sign = value as i32 - 5;
-            let opposite = [1, 0, -1].into_iter().find(|o| says(c, *o) != says(c, sign)).unwrap_or(0);
+            let opposite = [1, 0, -1].into_iter().find(|o| says(c, *o) != says(c, sign)).unwrap_or(1);
             let number = [&number[..], &format!("lsu0.ldil i6 {}", opposite + 1), "lsu0.ldil i7 0", "nop 2", "iau.subi i6 i6 1", "nop 2"].join("\n");
             for (gap, wait) in [("", "nop 2"), (" at once", "")] {
                 t.add(format!("if {sign} {c} 0{gap}, cmz"), &[&number, "cmu.cmii.i32 i6 i7", "nop 2", "cmu.cmz.i32 i1", wait, &format!("peu.pc1c {c} | bru.bra there"), &end]);
@@ -598,7 +604,7 @@ pub fn built_in() -> Vec<(&'static str, String)> {
         let (keep, add) = shave_nn::kernels::unpacked(bits);
         let four = |b: u8| u32::from_le_bytes([b; 4]);
         let last = 8 - bits;
-        t.add(format!("weights of {bits} bits out of a word, stored at once"), &[&number(4, four(keep)), &number(5, four(add)), "nop 2", "lsu0.ldi.32 i8 i22", "lsu1.ldi.32 i9 i22", "nop 6",
+        t.add(format!("weights of {bits} bits out of a word, stored at once"), &[&number(4, four(keep)), &number(5, four(add)), "nop 2", "lsu0.ldi.32 i8 i22", "nop 1", "lsu1.ldi.32 i9 i22", "nop 6",
             "iau.and i1 i8 i4", "iau.or i1 i1 i5", "lsu0.sti.32 i1 i28", &format!("iau.shli i2 i8 {bits}"), "iau.and i2 i2 i4", "iau.or i2 i2 i5", "lsu0.sti.32 i2 i28",
             &format!("iau.shli i3 i9 {last}"), "iau.and i3 i3 i4", "lsu1.sti.32 i3 i28"]);
     }

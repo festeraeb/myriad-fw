@@ -1,0 +1,15 @@
+[package]
+name = "rust-nets"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "What the Rust tree makes of random pictures, answers and files of networks, to compare with the Blood one"
+
+# tmp/.fw is a link to the Rust tree; compare.sh makes it
+[dependencies]
+shave12 = { path = "../../tmp/.fw/host" }
+shave-ctl = { path = "../../tmp/.fw/crates/shave-ctl" }
+shave-nn = { path = "../../tmp/.fw/crates/shave-nn" }
+
+[workspace]

@@ -1,0 +1,160 @@
+namespace shave12
+
+/// The words of a tensor in a file: 8 channels, 2 rows, 4 columns, 16 bytes from pixel to pixel.
+fn tensor_words(at: u32, bytes: u32) -> Vec<u32> { [at, 16, 64, bytes, 8, 2, 4, (1.0f32).to_bits(), at, 128] }
+
+/// A made-up network as the compiler writes it, without its checksum: two parts, one stop and what it says about itself.
+fn made_up(input: Vec<u32>, output: Vec<u32>, notes: str) -> Vec<u8> {
+    let text = "all of it\n$notes"
+    let w: Vec<u32> = [MAGIC, VERSION, 0, 16, 32, CMX + 0x400, CMX + 0x500, LOW.leon]
+    for n in 0..SHAVES { w.push(slice(n)) }
+    w.append_copy(input)
+    w.append_copy(output)
+    w.append_copy([2, 1, text.len().to_u32(), CMX, 5, CMX + 0x100, 32, 0, 10])
+    let b = to_bytes(w)
+    b.push_bytes([1, 2, 3, 4, 5, 0, 0, 0])
+    b.push_bytes(Vec.filled<u8>(32, 7))
+    b.push_bytes(text)
+    b
+}
+
+fn with_checksum(b: [u8]) -> Vec<u8> {
+    let out = b.to_vec()
+    out.push_u32_le(std.hash.crc32(b))
+    out
+}
+
+/// The file with word `k` replaced.
+fn changed(b: [u8], k: u64, v: u32) -> Vec<u8> {
+    let out = b.to_vec()
+    for i in 0u64..4 { out[4 * k + i] = (v >> (8 * i.to_u32())).to_u8() }
+    out
+}
+
+fn small_file() -> Vec<u8> { made_up(tensor_words(CMX + 0x200, 1), tensor_words(CMX + 0x300, 0), "class a cat, or \"two\"\nnothing\nfit bars 1\nclass b\n") }
+
+test "a network is read as it was written" {
+    let n = Network.from_bytes(with_checksum(small_file()))?
+    assert n.parts.len() == 2 && n.parts[0].at == CMX && n.parts[0].data == [1, 2, 3, 4, 5]
+    assert n.parts[1].at == CMX + 0x100 && n.parts[1].data == Vec.filled<u8>(32, 7)
+    assert n.code == [slice(k) for k in 0..SHAVES] && (n.start, n.next, n.stop) == (0, 16, 32)
+    assert n.flags == CMX + 0x400 && n.list == CMX + 0x500 && n.stops == 1 && n.end == LOW.leon
+    assert n.input.bytes && !n.output.bytes && n.input.at == 0x7000_0200 && n.output.at == 0x7000_0300
+    // a line without a space says nothing, the name of a stop is no note
+    assert ["${x.key}=${x.text}" for x in n.notes] == ["class=a cat, or \"two\"", "fit=bars 1", "class=b"]
+    assert n.note("class") == .Some("a cat, or \"two\"") && n.note("box") == .None
+    n.check(LOW.leon.to_u64())?
+    assert why(try n.check(LOW.leon.to_u64() - 1)).ends_with("its memory") && why(try n.check(0x7000_037F)).ends_with("its memory")
+    // the programs of the last SHAVE lie highest: an end below them is a lie
+    let b = small_file()
+    let _ = Network.from_bytes(with_checksum(changed(b, 7, 0x7016_0030)))?
+    assert why(try Network.from_bytes(with_checksum(changed(b, 7, 0x7016_002F)))).ends_with("the programs")
+    assert why(try Network.from_bytes(with_checksum(changed(b, 7, 0x7000_037F)))).ends_with("the answer")
+}
+
+test "the picture goes between zeros, the values come out channel by channel" {
+    // 3 colours of a pixel in 4 bytes, 2 rows of 3 pixels in 16 bytes each, 4 bytes in front; the answer is 2 x 1 x 2
+    let input: Vec<u32> = [CMX + 0x204, 4, 16, 1, 3, 2, 3, (1.0f32).to_bits(), CMX + 0x200, 40]
+    let output: Vec<u32> = [CMX + 0x300, 4, 8, 0, 2, 1, 2, (2.0f32).to_bits(), CMX + 0x300, 8]
+    let n = Network.from_bytes(with_checksum(made_up(input, output, "")))?
+    let picture = [(k + 1).to_u8() for k in 0u64..18]
+    let want: Vec<u8> = [
+        0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 0, 0, 0, 0, 10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert n.input.picture(picture)? == want
+    assert why(try n.input.picture(picture.view_of()[1..])) == "the network wants 3 x 2 pixels of 3 bytes"
+    assert why(try n.output.picture([1, 2, 3, 4])) == "the network wants 2 x 1 pixels of 2 bytes"
+    // 1.0, -2.0, infinity and the smallest number above 0, all divided by 2
+    assert n.output.span() == 8
+    assert n.output.values([0, 0x3C, 0, 0xC0, 0, 0x7C, 1, 0]) == [0.5, std.f32.from_bits(std.f32.INF), -1.0, 2.9802322e-8]
+    let bytes = Tensor { bytes: true, factor: 1.0, ..n.output }
+    assert bytes.values([255, 51, 9, 9, 0, 102, 9, 9]) == [1.0, 0.0, 0.2, 0.4]
+}
+
+test "one wrong bit or a missing end: refused" {
+    let b = with_checksum(small_file())
+    for k in 0..8 * b.len() {
+        let wrong = b.clone()
+        wrong[k / 8] = wrong[k / 8] ^ (1u8 << (k % 8).to_u8())
+        assert (try Network.from_bytes(wrong)).is_err()
+    }
+    for k in 0..b.len() { assert (try Network.from_bytes(b.view_of()[0..k])).is_err() }
+}
+
+/// What a wrong file could make the host do with the two tensors must not end the program: no reset would follow.
+test "a wrong word with a right checksum: refused, or all of it stays in the memory" {
+    let b = small_file()
+    let taken: u64 = 0
+    for k in 0..HEAD + 6 {
+        for v in [0u32, 1, 2, 4, 0x7F, 0xFFFF, 0x1_0000, 0x7000_0000, 0x701F_FFFC, 0x7020_0000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF0, 0xFFFF_FFFF] {
+            let .Ok(n) = try Network.from_bytes(with_checksum(changed(b, k, v))) else { continue }
+            taken += 1
+            assert n.end <= CMX + CMX_BYTES
+            let _ = try n.input.picture(Vec.filled<u8>(n.input.count(), 1))
+            assert n.output.values(Vec.filled<u8>(n.output.span(), 1)).len() == n.output.count()
+        }
+    }
+    assert taken > 50
+}
+
+test "every kind of damage has its words" {
+    let b = small_file()
+    let head = HEAD - 3
+    let cases = [
+        (0u64, 0u32, "this is not a network for the chip (or one of another version)"),
+        (1, 3, "this is not a network for the chip (or one of another version)"),
+        (2, 0x2_0000, "the programs"),
+        (4, 33, "the programs"),
+        (5, LOW.leon - 44, "the counters"),
+        (6, CMX + 8, "the list"),
+        (7, 0x7020_0001, "its memory"),
+        (19, CMX + 8, "the programs"),
+        (head - 20, CMX + 0x1FF, "the picture"),
+        (head - 9, 1 << 21, "the answer"),
+        // rows of 64 bytes, 63 from one to the next; a picture of 16-bit floats
+        (head - 18, 63, "the picture"),
+        (head - 17, 0, "the picture"),
+        // not a number, and a number with too few digits
+        (head - 3, 0x7FC0_0000, "the answer"),
+        (head - 3, 0x007F_FFFF, "the answer"),
+        (head, 1_000_000_000, "the file of the network is cut off"),
+        (head + 1, 0, "the stops"),
+        (head + 1, 251, "the file of the network is cut off"),
+        (head + 2, 0xFFFF_FFFF, "the file of the network is cut off"),
+        (HEAD, CMX - 4, "5 bytes at 0x6ffffffc"),
+        (HEAD, CMX + 2, "5 bytes at 0x70000002"),
+        (HEAD + 1, 0xFFFF_FFFF, "the file of the network is cut off"),
+    ]
+    for (k, v, words) in cases {
+        let got = why(try Network.from_bytes(with_checksum(changed(b, k, v))))
+        assert got == words || got == "the file of the network is damaged: impossible address or size for $words"
+    }
+    assert why(try Network.from_bytes([])) == "the file of the network is cut off"
+    assert why(try Network.from_bytes(changed(with_checksum(b), 45, 6))) == "the file of the network is damaged: its checksum is wrong"
+}
+
+/// Rows of no length one on top of the other: 65536 x 65536 values in a few bytes of memory.
+test "a tensor with more values than the chip has bytes is refused" {
+    let absurd: Vec<u32> = [CMX + 0x200, 1, 0, 1, 1, 0x1_0000, 0x1_0000, (1.0f32).to_bits(), CMX + 0x200, 0x1_0000]
+    let good = tensor_words(CMX + 0x300, 0)
+    assert why(try Network.from_bytes(with_checksum(made_up(absurd, good, "")))).ends_with("the picture")
+    let good = tensor_words(CMX + 0x200, 1)
+    assert why(try Network.from_bytes(with_checksum(made_up(good, absurd, "")))).ends_with("the answer")
+}
+
+test "lines and texts that are not UTF-8, as the Rust library reads them" {
+    let texts = [("", 0u64), ("a", 1), ("a\n", 1), ("a\r\n\r\nb", 3), ("a\r", 1), ("\r", 1), ("a\n\n", 2)]
+    for (t, n) in texts { assert text_lines(t)?.len() == n }
+    assert text_lines("a\r\nb\rc\r")? == ["a", "b\rc\r"]
+    let bad = [
+        ([0x61u8, 0xFF], "invalid utf-8 sequence of 1 bytes from index 1"),
+        ([0xE2, 0x28], "invalid utf-8 sequence of 1 bytes from index 0"),
+        ([0xE0, 0x80], "invalid utf-8 sequence of 1 bytes from index 0"),
+        ([0xC3, 0xA9], ""),
+        ([0x61, 0xC3], "incomplete utf-8 byte sequence from index 1"),
+        ([0xF0, 0x90], "incomplete utf-8 byte sequence from index 0"),
+    ]
+    for (b, words) in bad { assert why(try text_lines(b)) == if words == "" { "no failure" } else { words } }
+    assert why(try text_lines([0xE2, 0x82, 0x28])) == "invalid utf-8 sequence of 2 bytes from index 0"
+    assert why(try text_lines([0xF0, 0x9F, 0x98, 0x28])) == "invalid utf-8 sequence of 3 bytes from index 0"
+}

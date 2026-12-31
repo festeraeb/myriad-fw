@@ -1,0 +1,234 @@
+/// Failures, and numbers as text.
+namespace shave12
+
+/// What went wrong, in words for the person at the keyboard.
+@derive(Show)
+pub struct Trouble { pub text: str }
+
+/// `0x1f`
+pub fn hex(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 1)}" }
+
+/// `0x0000001f`
+pub fn hex8(v: u32) -> str { "0x${bare8(v)}" }
+
+/// `0x1f`, for one byte always two digits.
+pub fn hex2(v: u8) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 2)}" }
+
+/// `0000001f`
+pub fn bare8(v: u32) -> str { std.text.fmt_hex_u64(v.to_u64(), 8) }
+
+/// `c6 40 84 01`
+pub fn spaced(bytes: [u8]) -> str {
+    let parts = [std.text.fmt_hex_u64(b.to_u64(), 2) for b in bytes]
+    std.text.join(parts, " ")
+}
+
+/// Words as hex bytes in memory order, without gaps.
+pub fn memory_text(words: [u32]) -> str { std.enc.hex_str(to_bytes(words)) }
+
+/// A number in hex, with or without `0x`.
+pub fn parse_hex(text: str) -> u32 fails { Trouble } {
+    let digits: [u8] = text
+    while std.bytes.starts_with(digits, "0x") { digits = digits[2..] }
+    parsed(digits, 16, std.u32.MAX, text)?
+}
+
+pub fn parse_decimal(text: str) -> u32 fails { Trouble } {
+    parsed(text, 10, std.u32.MAX, text)?
+}
+
+/// Bytes as two hex digits each.
+pub fn hex_bytes(text: str) -> Vec<u8> fails { Trouble } {
+    let digits: [u8] = text
+    for d in digits { if d >= 128 { fail Trouble { text: "not hex bytes: $text" } } }
+    if digits.len % 2 != 0 { fail Trouble { text: "not hex bytes: $text" } }
+    let out = Vec.with_capacity<u8>(digits.len / 2)
+    for k in 0..digits.len / 2 {
+        out.push(parsed(digits[2 * k..2 * k + 2], 16, 255, text)?.to_u8())
+    }
+    out
+}
+
+/// Digits with or without a "+", for a number up to `most`. `text` is where they come from; the words are those of the Rust tool.
+fn parsed(digits: [u8], radix: u64, most: u32, text: str) -> u32 fails { Trouble } {
+    if digits.is_empty() { fail Trouble { text: "$text: cannot parse integer from empty string" } }
+    let v: u64 = 0
+    for c in if digits[0] == '+' && digits.len > 1 { digits[1..] } else { digits } {
+        let digit = match c {
+            c if c >= '0' && c <= '9' => (c - '0').to_u64()
+            c if c >= 'a' && c <= 'f' => (c - 'a').to_u64() + 10
+            c if c >= 'A' && c <= 'F' => (c - 'A').to_u64() + 10
+            _ => radix
+        }
+        if digit >= radix { fail Trouble { text: "$text: invalid digit found in string" } }
+        v = v * radix + digit
+        if v > most.to_u64() { fail Trouble { text: "$text: number too large to fit in target type" } }
+    }
+    v.to_u32()
+}
+
+/// What stands between the white space of a line.
+pub fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c: u32 in line.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) {
+            word.push_char(std.text.Char(c))
+        } else if word != "" {
+            out.push(word)
+            word = ""
+        }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// Errors of the kernel's USB system for which the standard library has no words. 19 and 108: the stick was pulled out.
+const USB_ERRORS: [(i32, str); 8] = [
+    (19, "No such device"),
+    (62, "Timer expired"),
+    (63, "Out of streams resources"),
+    (70, "Communication error on send"),
+    (75, "Value too large for defined data type"),
+    (84, "Invalid or incomplete multibyte or wide character"),
+    (108, "Cannot send after transport endpoint shutdown"),
+    (121, "Remote I/O error"),
+]
+
+/// `No such file or directory (os error 2)`
+pub fn errno_text(e: std.os.Errno) -> str {
+    let words = e.message()
+    for i in 0..USB_ERRORS.len() { if USB_ERRORS[i].0 == e.code { words = USB_ERRORS[i].1.clone() } }
+    "$words (os error ${e.code})"
+}
+
+/// The same for what went wrong with a file or a program.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotPermitted => 1
+        .NotFound => 2
+        .WouldBlock => 11
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .BrokenPipe => 32
+        .NotEmpty => 39
+        .TimedOut => 110
+        .Other(code) => code
+        .UnexpectedEof => return e.kind.message()
+    }
+    errno_text(std.os.Errno { code: code })
+}
+
+/// The names of signals 1 to 31.
+const SIGNALS: [str; 31] = [
+    "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM",
+    "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF",
+    "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+]
+
+/// How a program ended: `exit status: 1`, `signal: 9 (SIGKILL)`
+pub fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code(code) => "exit status: $code"
+        .Signal(n) if n >= 1 && n <= 31 => "signal: $n (${SIGNALS[n.to_u64() - 1]})"
+        .Signal(n) => "signal: $n"
+        .Unknown => "an unknown status"
+    }
+}
+
+/// What stands before the first `sep`, and what after it.
+pub fn in_two(text: str, sep: str) -> Option<(str, str)> {
+    let .Ok(p) = try std.text.split_once(text, sep) else { return .None }
+    .Some((p.before.clone(), p.after.clone()))
+}
+
+/// Little-endian words; up to 3 bytes at the end that make no word are left out.
+pub fn to_words(bytes: [u8]) -> Vec<u32> {
+    [std.bytes.load_u32_le(bytes, 4 * i) for i in 0..bytes.len() / 4]
+}
+
+/// The bytes, filled up to whole words with zeros.
+pub fn padded(bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+pub fn to_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4 * words.len())
+    for w in words { out.push_u32_le(w) }
+    out
+}
+
+/// The words of the Rust tool for a text that is not UTF-8. `at`: the first byte that does not fit.
+pub fn not_utf8(b: [u8], at: u64) -> str {
+    // the character that breaks off there
+    let begin = std.bytes.utf8_safe_prefix_len(b, at)
+    if at == b.len() { return "incomplete utf-8 byte sequence from index $begin" }
+    "invalid utf-8 sequence of ${std.num.max(at - begin, 1)} bytes from index $begin"
+}
+
+/// Bytes as a text in quotes; those that are no UTF-8 as numbers: `"caf\xE9.jpg"`
+pub fn quoted(b: [u8]) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < b.len {
+        match try std.bytes.utf8_step(b, at) {
+            .Ok(n) => {
+                let c = b[at..at + n].to_str() ?? ""
+                out.push(match c {
+                    "\"" => "\\\""
+                    "\\" => "\\\\"
+                    "\n" => "\\n"
+                    "\r" => "\\r"
+                    "\t" => "\\t"
+                    _ => if b[at] < 32 || b[at] == 127 { "\\u{${std.text.fmt_hex_u64(b[at].to_u64(), 1)}}" } else { c }
+                })
+                at += n
+            }
+            .Err(_) => {
+                out.push("\\x${std.text.fmt_hex_u64_upper(b[at].to_u64(), 2)}")
+                at += 1
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// One line on standard output. It does not stop the program when nobody reads any more: the stick must get its reset.
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_no_sigpipe("$line\n") }
+
+/// The same on standard error, for a command whose standard output is for programs.
+pub fn say_aside(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe("$line\n") }
+
+/// Standard output for a program. When nobody reads any more, there is nothing left to do.
+pub fn write_or_stop(bytes: [u8]) needs { std.sys.Stdio } fails { Trouble } {
+    std.sys.Stdio.write_out_no_sigpipe(bytes) catch { e => fail Trouble { text: io_text(e) } }
+}
+
+test "numbers as text and back" {
+    assert hex(0x1F) == "0x1f" && hex8(0x1F) == "0x0000001f" && spaced([0xC6, 1]) == "c6 01"
+    assert parse_hex("0x701E0000")? == 0x701E_0000 && parse_hex("ff")? == 255 && parse_decimal("12")? == 12
+    assert parse_hex("0x0x+Fe")? == 254 && parse_hex("ffffffff")? == std.u32.MAX && parse_decimal("+4294967295")? == std.u32.MAX
+}
+
+test "words of a line" {
+    assert split_words(" p\u{a0}7\t\u{b}1 \r").len() == 3 && split_words(" p\u{a0}7\t\u{b}1 \r")[2] == "1"
+    assert split_words("").is_empty() && split_words("a\u{1c}b") == ["a\u{1c}b"]
+}
+
+test "words and bytes" {
+    assert to_words([1, 0, 0, 0x80, 7]) == [0x8000_0001]
+    assert to_bytes([0x8000_0001]) == [1, 0, 0, 0x80]
+    assert padded([]).is_empty() && padded([1, 2, 3, 4]) == [1, 2, 3, 4] && padded([1, 2, 3, 4, 5]) == [1, 2, 3, 4, 5, 0, 0, 0]
+    assert memory_text([0x8000_0001, 2]) == "0100008002000000"
+}
+
+test "how a program ended" {
+    assert exit_text(.Code(3)) == "exit status: 3" && exit_text(.Signal(9)) == "signal: 9 (SIGKILL)" && exit_text(.Signal(15)) == "signal: 15 (SIGTERM)"
+    assert exit_text(.Signal(31)) == "signal: 31 (SIGSYS)" && exit_text(.Signal(40)) == "signal: 40"
+}

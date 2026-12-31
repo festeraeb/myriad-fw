@@ -63,6 +63,8 @@ pub struct Same {
     pub bytes: usize,
     pub different: usize,
     pub cycles: [u64; 2],
+    /// The first of them: where, and the 16 bits on both chips.
+    pub first: Vec<(usize, u16, u16)>,
 }
 
 pub fn same(a: &mut dyn Chip, b: &mut dyn Chip, image: &Image, picture: &[u8]) -> R<Vec<Same>> {
@@ -75,7 +77,9 @@ pub fn same(a: &mut dyn Chip, b: &mut dyn Chip, image: &Image, picture: &[u8]) -
         let (_, _, port) = s.made.as_ref().ok_or("the image does not say what its steps compute: compile it with timing")?;
         let (x, y) = (port.own(&a.read(port.view.at, port.span())?), port.own(&b.read(port.view.at, port.span())?));
         let (bytes, different) = (x.len(), x.iter().zip(&y).filter(|(x, y)| x != y).count());
-        Ok(Same { name: s.name.clone(), bytes, different, cycles })
+        let pairs = |b: &[u8]| b.chunks_exact(2).map(|h| u16::from_le_bytes([h[0], h[1]])).collect::<Vec<_>>();
+        let first = pairs(&x).into_iter().zip(pairs(&y)).enumerate().filter(|(_, (x, y))| x != y).take(4).map(|(k, (x, y))| (k, x, y)).collect();
+        Ok(Same { name: s.name.clone(), bytes, different, cycles, first })
     }).collect()
 }
 

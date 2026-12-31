@@ -1,0 +1,181 @@
+/// `shave12 lab`: runs any piece of machine code on a SHAVE with chosen registers and memory, and prints all it changed.
+///
+/// Lines on standard input; `x`, `p` and `r` answer with one line on standard output. `LAB` is the list of commands. What
+/// a run changed stays in memory; registers are set again before each run. A new command: a row in `LAB` and an arm in
+/// `Lab.line`.
+namespace shave12
+
+/// Letter, number of operands, what it does. `#` starts a comment line. HEX without a word on it: bytes in memory order.
+pub const LAB: [(str, u64, str); 11] = [
+    ("i", 2, "i K NUMBER       integer register K for the runs that follow (number in hex)"),
+    ("v", 2, "v K HEX          vector register K, 16 bytes"),
+    ("m", 2, "m OFF HEX        bytes (a multiple of 4) at an offset of the slice"),
+    ("w", 2, "w OFF WORDS      memory to compare after each run (default: the sink at 0xA000, 128 words)"),
+    ("s", 1, "s N              SHAVE to use from here on (it is brought up first, the registers point into its own slice)"),
+    ("c", 1, "c OFF            where in the slice the code goes (default 0x100)"),
+    ("f", 3, "f OFF WORDS HEX  fill memory of the slice with one word; 47fd0050 is a stop, so wild jumps end there"),
+    ("o", 2, "o ADDR NUMBER    write one word anywhere (number in hex)"),
+    ("x", 2, "x NAME HEX       run this code; a stop follows it by itself"),
+    ("p", 2, "p ADDR WORDS     print words of the address space"),
+    ("r", 2, "r OFF WORDS      print words of the register block of the SHAVE"),
+]
+
+/// v0 in the register block; vector register k is 16*k further on (found by storing registers from SHAVE code).
+const V0: u32 = 0x1300
+
+struct Lab {
+    n: u32
+    power: bool
+    /// Where in the slice the code goes.
+    code: u32
+    i: [u32; 32]
+    v: Vec<u32>
+    watch_at: u32
+    watch_words: u32
+}
+
+fn Lab.new(power: bool) -> Lab {
+    // every 16-bit lane different, and all of them ordinary small numbers when read as f16
+    let v: Vec<u32> = []
+    for w in 0u32..128 {
+        let l = 0x3000 + 16 * (w / 4) + 2 * (w % 4)
+        v.push((l + 1) << 16 | l)
+    }
+    Lab { n: 0, power: power, code: CODE, i: pointers(0), v: v, watch_at: SINK, watch_words: SINK_WORDS }
+}
+
+/// An address in the slice in use. A wrong offset is for the LEON to refuse.
+fn Lab.at(l: Lab, offset: u32) -> u32 { slice(l.n).wrapping_add(offset) }
+
+fn Lab.up(l: Lab) needs { Link } fails { Trouble } {
+    let code = bring_up(l.n, l.power)?
+    if code != OK { fail Trouble { text: "SHAVE ${l.n}: ${answer_text(code)}" } }
+}
+
+/// Runs code and says what it changed.
+fn Lab.run(l: Lab, code: [u8]) -> str needs { Link } fails { Trouble } {
+    let c = Code { bytes: code.to_vec() }
+    c.put([nop(8), nop(8)])?
+    let stop = c.align()?
+    c.put(STOP)?
+    let entry = l.at(l.code)
+    place(entry, c.words())?
+    let before = dump(l.at(l.watch_at), l.watch_words)?
+    set_block(l.n, V0, l.v)?
+    set_registers(l.n, l.i)?
+    let r = run_jobs([Job { shave: l.n, entry: entry, stub: entry.wrapping_add(stop) }], false)?
+    let i = registers(l.n)?
+    let v = block(l.n, V0, 128)?
+    let out = "ok"
+    if r.code != OK { out = "NOSTOP reason=${hex(r.jobs[0].reason)} pc=${hex(r.jobs[0].pc)}" }
+    for k in 0..32 { if i[k] != l.i[k] { out.push(" i$k=${bare8(i[k])}") } }
+    for k in 0..32 {
+        let now = v.view_of()[4 * k..4 * k + 4]
+        if now != l.v.view_of()[4 * k..4 * k + 4] { out.push(" v$k=${memory_text(now)}") }
+    }
+    let after = dump(l.at(l.watch_at), l.watch_words)?
+    for k in 0..after.len() {
+        if after[k] != before[k] {
+            out.push(" m${std.text.fmt_hex_u64(l.watch_at.to_u64() + 4 * k, 1)}=${memory_text([after[k]])}")
+        }
+    }
+    if r.code != OK { l.up()? }
+    out
+}
+
+/// One command; the answer, if it has one.
+fn Lab.line(mut l: Lab, line: str) -> Option<str> needs { Link } fails { Trouble } {
+    let f = split_words(line)
+    if f.is_empty() || f[0].starts_with("#") { return .None }
+    let known = false
+    for i in 0..LAB.len() { if LAB[i].0 == f[0] && f.len() == LAB[i].1 + 1 { known = true } }
+    if !known { fail Trouble { text: "cannot read this line: $line" } }
+    match f[0] {
+        "i" => {
+            let k = parse_decimal(f[1])?.to_u64()
+            if k > 31 { fail Trouble { text: "no such register" } }
+            l.i[k] = parse_hex(f[2])?
+        }
+        "v" => {
+            let k = parse_decimal(f[1])?.to_u64()
+            let w = hex_words(f[2])?
+            if k > 31 || w.len() != 4 { fail Trouble { text: "bad vector register line: $line" } }
+            for j in 0..4 { l.v[4 * k + j] = w[j] }
+        }
+        "m" => { place(l.at(parse_hex(f[1])?), hex_words(f[2])?)? }
+        "w" => {
+            l.watch_at = parse_hex(f[1])?
+            l.watch_words = amount(f[2])?
+        }
+        "s" => {
+            l.n = parse_decimal(f[1])?
+            // the LEON refuses a number that is no SHAVE
+            l.up()?
+            l.i = pointers(l.n)
+        }
+        "c" => { l.code = parse_hex(f[1])? }
+        "f" => { fill(l.at(parse_hex(f[1])?), amount(f[2])?, hex_words(f[3])?[0])? }
+        "o" => { poke(parse_hex(f[1])?, parse_hex(f[2])?)? }
+        "x" => { return .Some("${f[1]} ${l.run(hex_bytes(f[2])?)?}") }
+        "p" => { return .Some("p ${f[1]} ${memory_text(dump(parse_hex(f[1])?, amount(f[2])?)?)}") }
+        _ => { return .Some("r ${f[1]} ${memory_text(block(l.n, parse_hex(f[1])?, amount(f[2])?)?)}") }
+    }
+    .None
+}
+
+/// A number of words, no more than the 2 MB of the chip hold.
+fn amount(t: str) -> u32 fails { Trouble } {
+    let n = parse_decimal(t)?
+    if n > CMX_BYTES / 4 { fail Trouble { text: "$n words are more than the memory of the chip" } }
+    n
+}
+
+fn hex_words(t: str) -> Vec<u32> fails { Trouble } {
+    let b = hex_bytes(t)?
+    if b.is_empty() || b.len() % 4 != 0 { fail Trouble { text: "not whole words" } }
+    to_words(b)
+}
+
+/// Longest line that is read: all memory of the chip in hex, twice.
+const LINE: u64 = 8 << 20
+
+/// The lines of standard input.
+struct Lines {
+    bytes: std.bytes.Bytes
+    /// How many of them are known to hold no line end.
+    seen: u64
+}
+
+/// The next line without its end, or nothing after the last, however long it takes.
+fn Lines.next(mut l: Lines) -> Option<str> needs { Link, Source, std.sys.Clock } fails { Trouble } {
+    let heard = std.sys.Clock.now()
+    let ended = false
+    loop {
+        let size = l.bytes.len()
+        while l.seen < size && l.bytes.byte(l.seen) != '\n' { l.seen += 1 }
+        // with its end
+        let length = std.num.min(l.seen + 1, size)
+        if length > LINE { fail Trouble { text: "a line of more than $LINE characters" } }
+        if l.seen < size || ended {
+            if length == 0 { return .None }
+            let end = l.seen
+            if end < size && end > 0 && l.bytes.byte(end - 1) == '\r' { end -= 1 }
+            let b = l.bytes.view_range(0, end)
+            let line = b.to_str() catch { std.Malformed { at } => fail Trouble { text: not_utf8(b, at) } }
+            l.bytes.consume(length)
+            l.seen = 0
+            return .Some(line)
+        }
+        ended = patient(mut heard, mut l.bytes, { mut into, most => in_time(try Source.read_within(mut into, most))? })? == 0
+    }
+}
+
+/// Runs commands until the input ends.
+pub fn run_lab(power: bool) needs { Bench, Source } fails { Trouble } {
+    let lab = Lab.new(power)
+    lab.up()?
+    let input = Lines { bytes: std.bytes.Bytes.new(), seen: 0 }
+    while input.next()? is .Some(line) {
+        if lab.line(line)? is .Some(answer) { write_or_stop("$answer\n")? }
+    }
+}

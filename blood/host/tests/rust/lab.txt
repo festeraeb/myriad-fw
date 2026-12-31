@@ -1,0 +1,13 @@
+stick in its boot ROM: /dev/bus/usb/001/007
+our firmware answers as 1209:0001 after 0.0 s: /dev/bus/usb/001/008
+LEON program loaded and answering
+
+add ok i5=7000a080
+p 70002000 1122334455667788
+r 1180 00a0007010a0007020a0007030a00070
+p 701ea000 efbeadde
+again ok i5=e00d40d0
+store ok
+2 SHAVEs halted and switched off
+chip reset, the stick is back in its boot ROM: /dev/bus/usb/001/009
+exit 0

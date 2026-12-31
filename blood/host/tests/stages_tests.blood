@@ -1,0 +1,244 @@
+namespace shave12
+
+/// What went over USB when the Rust tool did the same work: the boot stream, all requests to our monitor, the reset.
+/// compare/compare.sh record writes it: 'S' (sent) or 'R' (received), the length in 4 bytes, the data.
+fn whole_log(name: str) -> Vec<Exchange> needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let log = unpacked("$name.log")?
+    let out: Vec<Exchange> = []
+    let at: u64 = 0
+    while at < log.len() {
+        let end = at + 5 + std.bytes.load_u32_le(log, at + 1).to_u64()
+        let data = log.view_of()[at + 5..end]
+        if log[at] == 'R' {
+            // a long reply comes in several pieces
+            out[out.len() - 1].reply.push_bytes(data)
+        } else if !out.is_empty() && more_to_come(out[out.len() - 1].request) {
+            out[out.len() - 1].request.push_bytes(data)
+        } else {
+            out.push(Exchange { request: data.to_vec(), reply: [] })
+        }
+        at = end
+    }
+    out
+}
+
+/// Is this the beginning of a stream, whose data has not come yet or not all of it?
+fn more_to_come(request: [u8]) -> bool {
+    if request.len < 12 || !std.bytes.starts_with(request, ['S', 0, 0, 0]) { return false }
+    request.len < 12 + std.bytes.load_u32_le(request, 8).to_u64()
+}
+
+/// A file of tests/rust.
+fn unpacked(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    std.compress.zstd.decompress(std.sys.Fs.read("tests/rust/$name.zst")?, 1 << 24)?
+}
+
+/// The requests to our monitor alone.
+fn recorded(name: str) -> Vec<Exchange> needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let all = whole_log(name)?
+    all.view_of()[1..all.len() - 1].to_vec()
+}
+
+/// The LEON program as it was loaded: all that follows the echo up to the first command of another kind.
+fn loaded(list: [Exchange]) -> Vec<u32> {
+    let out: Vec<u8> = []
+    for k in 1..list.len() {
+        if list[k].request[0] != 'L' { break }
+        out.push_bytes(list[k].request.view_of()[16..])
+    }
+    to_words(out)
+}
+
+test "stages a to d send what the Rust tool sends and print what it prints" {
+    provide { std.sys.Host, Libm } {
+        let list = recorded("run")?
+        let text = std.sys.Fs.read_text("tests/rust/run.txt")?
+        provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            talk(loaded(list), true, .Stages { power: true, until: "d" })?
+            assert Told.verdict() == ""
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            assert printed.starts_with("LEON program loaded") && printed.ends_with("STAGE d  PASS\n\n12 SHAVEs halted and switched off\n") && text.contains(printed)
+        }
+    }
+}
+
+test "the lab sends what the Rust tool sends and prints what it prints" {
+    provide { std.sys.Host, Libm } {
+        let list = recorded("lab")?
+        let text = std.sys.Fs.read_text("tests/rust/lab.txt")?
+        let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
+        provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            std.sys.Stdio.Capture.feed_text(lines)
+            talk(loaded(list), true, .Lab { power: true })?
+            assert Told.verdict() == ""
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            assert printed.starts_with("LEON program loaded") && printed.contains("\nadd ok i5=7000a080\n") && text.contains(printed)
+        }
+    }
+}
+
+/// The registers after `IAU.ADD i5 i6 i7` come back with i5 one too high.
+test "a wrong answer of the chip is a NO, and the run fails" {
+    provide { std.sys.Host, Libm } {
+        let list = recorded("run")?
+        let k: u64 = 0
+        while list[k].request != command('C', [LOW.payload, OP_GET_REGS, 0]) { k += 1 }
+        list[k + 1].reply[4 * 5] += 1
+        provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let failure = why(try talk(loaded(list), true, .Stages { power: true, until: "d" }))
+            assert failure == "stage b failed: the MA2450 reads these differently: IAU.ADD i5 i6 i7"
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            assert printed.contains("  NO  IAU.ADD i5 i6 i7 does what we think: i5=0xe00140d1 (halt reason ")
+            assert printed.contains("  yes LSU1.STO.32, every field does what we think: 27 of 27\n") && !printed.contains("STAGE c")
+        }
+    }
+}
+
+/// Answer of a run that did not end in time.
+const LATE: u32 = 0xE007
+
+/// One word of a recorded run changed: in the reply `after` exchanges behind the `nth` call (from 0) of an operation.
+/// `job`: with the answer `LATE`, the job that did not finish.
+@derive(Copy)
+struct Change { op: u32, arg: u32, nth: u64 = 0, after: u64 = 0, word: u64 = 0, value: u32, job: u32 = 0 }
+
+/// Where in the list the operation is called for the `nth` time.
+fn call_number(list: [Exchange], op: u32, arg: u32, nth: u64) -> u64 {
+    let left = nth
+    for k in 0..list.len() {
+        if list[k].request != command('C', [LOW.payload, op, arg]) { continue }
+        if left == 0 { return k }
+        left -= 1
+    }
+    list.len()
+}
+
+fn set_word(mut e: Exchange, k: u64, value: u32) {
+    let words = to_words(e.reply)
+    words[k] = value
+    e.reply = to_bytes(words)
+}
+
+/// Makes the change; the number of the call it hangs on.
+fn change(mut list: Vec<Exchange>, c: Change) -> u64 {
+    let k = call_number(list, c.op, c.arg, c.nth)
+    set_word(mut list[k + c.after], c.word, c.value)
+    if c.value == LATE { set_word(mut list[k + 1], 1, c.job) }
+    k
+}
+
+/// The runs in the recording: 0 the waits of stage b, 1 to 176 its probes, 177 its store, then waits and store of SHAVE 1 to
+/// 11, from 200 on the rounds of stage d. Behind each: 1 how it ended, 3 the registers, 4 the memory they point to; in stage
+/// d from 2 on what each SHAVE wrote.
+test "every step of the stages can say no" {
+    let cases = [
+        (Change { op: OP_BRING_UP, arg: 0, value: 0xE003 },
+            "a failed: the power island of SHAVE 0 is off. Switching it on has not been done on our stick before; run again with --power-on to allow it"),
+        (Change { op: OP_BRING_UP, arg: 0, value: 0xE004 },
+            "a failed: SHAVE 0 is powered, clocked, out of reset and holds register values: the power island did not report on"),
+        (Change { op: OP_COPY, arg: 0, after: 1, value: 1 },
+            "a failed: CMX 0x70000000 reads 0x00000001, written 0x5000fd47"),
+        (Change { op: OP_RUN, arg: 1, value: LATE },
+            "b failed: it runs a row of waits and stops at their end (machine code known on this chip): halt reason 0x3f000, pc 0x70000140, i18 0x55aa00ff"),
+        (Change { op: OP_RUN, arg: 1, nth: 4, after: 4, word: 40, value: 0 },
+            "b failed: the MA2450 reads these differently: BRU.JMP i9"),
+        (Change { op: OP_RUN, arg: 1, nth: 176, after: 3, word: 31, value: 0 },
+            "b failed: the MA2450 reads these differently: LSU1.STO.32, every field"),
+        (Change { op: OP_RUN, arg: 1, nth: 177, after: 3, word: 5, value: 0 },
+            "b failed: the MA2450 reads these differently: LSU0.STO.32 of the known word"),
+        (Change { op: OP_RUN, arg: 1, nth: 177, after: 4, word: 72, value: 0xC0DE_5A7F },
+            "b failed: the MA2450 reads these differently: LSU0.STO.32 of the known word"),
+        (Change { op: OP_BRING_UP, arg: 7, value: 0xE006 },
+            "c failed: SHAVE 7 is powered, clocked, out of reset and holds register values: the register file does not hold a written value"),
+        (Change { op: OP_RUN, arg: 1, nth: 178, value: LATE },
+            "c failed: SHAVE 1 runs and stops: halt reason 0x3f000, pc 0x70020140, i18 0x55aa00ff"),
+        (Change { op: OP_RUN, arg: 1, nth: 199, after: 4, word: 0, value: 7 },
+            "c failed: SHAVE 11 writes the known word to its CMX: [0x7016a000]=0x00000007 [0x7016a120]=0xc0de5a7e (halt reason 0x3f000, pc 0x70160120, i18 0x7016a120)"),
+        (Change { op: OP_RUN, arg: 1, nth: 200, value: LATE, job: 5 },
+            "d failed: SHAVE 5 did not finish: halt reason 0x3f000, pc 0x700a0000, i18 0x700a8000"),
+        (Change { op: OP_RUN, arg: 1, nth: 202, after: 2 + 5, word: 3, value: 0 },
+            "d failed: all 12 started together write their own index and the right sum: SHAVE 5, round 3: [00000005, 0c74c59a, d07e0003, 00000000]"),
+    ]
+    provide { std.sys.Host, Libm } {
+        let whole = recorded("run")?
+        for (one, words) in cases {
+            let list = whole.clone()
+            let _ = change(mut list, one)
+            provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                assert why(try talk(loaded(whole), true, stages("d"))) == "stage $words"
+            }
+        }
+    }
+}
+
+/// Puts the reset of SHAVE `n` into the list, as it follows a program that did not stop.
+fn put_reset(mut list: Vec<Exchange>, at: u64, n: u32, power: u32) fails { std.NotFound } {
+    list.insert(at, said('L', [LOW.param, 0, 0, power], [4]))?
+    list.insert(at + 1, said('C', [LOW.payload, OP_BRING_UP, n], [OK]))?
+}
+
+/// NOP 1 is the fifth probe. The SHAVE is reset without the key for the power, and the run goes on with NOP 2.
+test "a probe that does not stop in time is a NO" {
+    provide { std.sys.Host, Libm } {
+        let whole = recorded("run")?
+        let list = whole.clone()
+        let k = change(mut list, Change { op: OP_RUN, arg: 1, nth: 5, value: LATE })
+        put_reset(mut list, k + 5, 0, 0)?
+        // stage b goes on to its end; stage c would begin with the key for the power
+        let end = call_number(list, OP_BRING_UP, 1, 0) - 1
+        provide { Replay(cut_short(list, end, 4)), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert why(try talk(loaded(whole), true, stages("d"))) == "stage b failed: the MA2450 reads these differently: NOP 1 to 8"
+            assert Told.verdict() == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(
+                "  NO  NOP 1 to 8 does what we think: 7 of 8, first wrong NOP 1 [00]: nothing changed (did not stop where it should, halt reason ")
+        }
+    }
+}
+
+test "the lab says when code does not stop, and resets the SHAVE" {
+    provide { std.sys.Host, Libm } {
+        let whole = recorded("lab")?
+        let list = whole.clone()
+        let k = change(mut list, Change { op: OP_RUN, arg: 1, value: LATE })
+        put_reset(mut list, k + 8, 0, POWER_KEY)?
+        let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
+        provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            std.sys.Stdio.Capture.feed_text(lines)
+            talk(loaded(whole), true, .Lab { power: true })?
+            assert Told.verdict() == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\nadd NOSTOP reason=0x3f000 pc=0x70000110 i5=7000a080\n")
+        }
+    }
+}
+
+/// The recording ends with the echo, the parameter, the halt and its answer: a map of the SHAVEs that were halted.
+test "at the end the SHAVEs are halted and switched off, with --stay-powered only halted" {
+    provide { std.sys.Host, Libm } {
+        let whole = recorded("lab")?
+        let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
+        let n = whole.len()
+        for (off, map, reply, words, last) in [
+            (false, 3u32, OK, "no failure", "2 SHAVEs halted"),
+            (true, 0xFFF, OK, "no failure", "12 SHAVEs halted and switched off"),
+            (true, 0, OK, "no failure", ""),
+            (true, 0, 0xE008, "LEON operation 11: the power island still reports on after it was switched off", ""),
+        ] {
+            let list = whole.view_of()[..n - 3].to_vec()
+            list.push(said('L', [LOW.param, 0, 0, if off { POWER_KEY } else { 0 }], [4]))
+            list.push(said('C', [LOW.payload, OP_SHUT_DOWN, 0], [reply]))
+            if reply == OK { list.push(said('D', [LOW.result, 4], [map])) }
+            // work that fails keeps its own words, and the halt comes all the same
+            for broken in [false, true] {
+                let input = if broken { "$lines\nnonsense\n" } else { lines.clone() }
+                provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                    std.sys.Stdio.Capture.feed_text(input)
+                    let failure = why(try talk(loaded(whole), off, .Lab { power: true }))
+                    assert failure == (if broken { "cannot read this line: nonsense" } else { words })
+                    assert Told.verdict() == ""
+                    let printed = std.sys.Stdio.Capture.stdout_text()?
+                    assert printed.contains("halted") == (map != 0) && (map == 0 || printed.ends_with("\n$last\n"))
+                }
+            }
+        }
+    }
+}

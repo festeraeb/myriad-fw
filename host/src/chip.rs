@@ -284,4 +284,26 @@ mod tests {
             assert_eq!(*v, CPR_UPA, "{a:#010x}");
         }
     }
+
+    /// Only SHAVEs that can answer are touched, the power only with the key, and all of them come up again afterwards.
+    #[test]
+    fn shut_down_and_up_again() {
+        let mut m = Monitor { link: Chip::new(false, Defect::None) };
+        m.install(&[0x0100_0000; 8]).unwrap();
+        assert_eq!(m.shut_down(true), Ok(0));
+        assert_eq!(m.link.log, [], "nothing was up, nothing is written");
+        for n in [0, 3, 11] {
+            assert_eq!(m.bring_up(n, true), Ok(OK));
+        }
+        m.link.log.clear();
+        assert_eq!(m.shut_down(false), Ok(0x809));
+        assert_eq!(m.link.log, [0, 3, 11].map(|n| (shave(n) + sreg::CTRL, CTRL_HALT)));
+        assert_eq!(m.shut_down(true), Ok(0x809));
+        let state = |c: &Chip| [PWR + 0x20, PWR + 0x24, PWR + 0x28].map(|a| c.reg(a));
+        assert_eq!((state(&m.link), m.link.powered() & 0x7FF8), (state(&Chip::new(false, Defect::None)), 0));
+        assert_eq!(m.shut_down(true), Ok(0));
+        assert_eq!(stages::run(&mut m, &Options { power: true, until: 'e' }), Ok(()));
+        assert_eq!((m.shut_down(true), m.link.powered() & 0x7FF8), (Ok(0xFFF), 0));
+        assert_eq!(m.link.faults, [""; 0]);
+    }
 }

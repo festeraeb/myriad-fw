@@ -31,6 +31,7 @@ max9_piece:
     iau.mul i8 i8 i31
     iau.mul i9 i9 i31
     iau.mul i25 i25 i31
+    nop 1
     iau.shli i0 i1 2
     iau.add i15 i15 i0
     iau.add i29 i29 i0

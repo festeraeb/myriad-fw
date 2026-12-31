@@ -1,0 +1,41 @@
+/// Every row of the instruction table with every value its fields take, then the test programs and some random numbers.
+/// compare/rust-forms prints the same with the Rust encoder. Not part of the tool: compare/compare.sh builds and runs it.
+namespace shave12.compare
+
+pub fn main() fails { std.sys.IoError, shave12.Trouble } {
+    provide { std.sys.Host } {
+        let out = std.io.StdoutWriter.new()
+        for f in shave12.FORMS {
+            let (a, b, c) = (f.fields[0], f.fields[1], f.fields[2])
+            for x in a.low..=a.high {
+                for y in b.low..=b.high {
+                    for z in 0..=(c.high - c.low) / c.step {
+                        let i = shave12.Insn { op: f.op, args: [x.to_u32(), y.to_u32(), (c.low + z * c.step).to_u32()] }
+                        out.write_str("${i.text()} = ${shave12.spaced(i.encode()?)}\n")?
+                    }
+                }
+            }
+        }
+        for line in programs()? { out.write_str("$line\n")? }
+        for x in shave12.random_words(0xA11C_E000, 1000) { out.write_str("random ${shave12.bare8(x)}\n")? }
+        out.finish()?
+    }
+}
+
+/// The test programs, one a line. tests/forms_tests.blood compares them with the lines of the Rust encoder.
+pub fn programs() -> Vec<str> fails { shave12.Trouble } {
+    let sled = shave12.sled_code()?
+    let probe = shave12.probe_code(shave12.add(5, 6, 7))?
+    let store = shave12.store_code()?
+    let a = shave12.add_blocks_code()?
+    [
+        "stub: ${bytes(shave12.stub_code()?)}",
+        "sled: ${bytes(sled.code)} stop ${sled.stop}",
+        "probe: ${bytes(probe.code)} stop ${probe.stop}",
+        "store: ${bytes(store.code)} stop ${store.stop}",
+        "sum: ${bytes(shave12.sum_code()?)}",
+        "add_blocks: ${bytes(a.code)} turn ${a.turn} finish ${a.finish}",
+    ]
+}
+
+fn bytes(words: [u32]) -> str { shave12.spaced(shave12.to_bytes(words)) }

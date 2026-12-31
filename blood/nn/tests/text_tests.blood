@@ -1,0 +1,12 @@
+/// Numbers as text.
+namespace text_tests
+
+test "numbers as Rust prints them" {
+    let all = [1.5e-7f32, -1e-5, 1e16, -3.4028235e38, 1e-45, 2.0, -0.0, 0.1, 1234567.0, 4044469.25, 4044469.75, -300000.125]
+    let want = [
+        "0.00000015", "-0.00001", "10000000000000000", "-340282350000000000000000000000000000000"
+        "0.000000000000000000000000000000000000000000001", "2", "-0", "0.1", "1234567", "4044469.3", "4044469.8", "-300000.13"
+    ]
+    for k in 0..all.len() { std.test.assert_eq("$k", text.number(all[k]), want[k]) }
+    assert text.number(std.f32.INFINITY) == "inf" && text.number(std.f32.NEG_INFINITY) == "-inf" && text.number(std.f32.NAN) == "NaN"
+}

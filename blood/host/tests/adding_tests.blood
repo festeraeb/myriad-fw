@@ -1,0 +1,91 @@
+/// Stage e against a board that has memory and SHAVEs that can do one thing: add the blocks of an order in 1 ms.
+namespace shave12
+
+/// Memory by word address.
+struct Memory { words: Map<u32, u32> }
+
+fn Memory.at(m: Memory, a: u32) -> u32 { m.words.get(a) ?? 0 }
+
+/// The LEON operations stage e uses. Gives the answer and the milliseconds it took.
+fn Memory.operate(mut m: Memory, op: u32, arg: u32) -> (u32, u32) {
+    let p = [m.at(LOW.param + 4 * k) for k in 0u32..100]
+    match op {
+        OP_COPY => { for k in 0..p[2] { m.words.insert(p[0] + 4 * k, m.at(p[1] + 4 * k)) } }
+        OP_FILL => { for k in 0..p[1] { m.words.insert(p[0] + 4 * k, p[2]) } }
+        OP_GEN => {
+            let list = random_words(p[2], p[1])
+            for k in 0..p[1] { m.words.insert(p[0] + 4 * k, list[k.to_u64()]) }
+        }
+        OP_RUN => {
+            for j in 0..p[0] {
+                let order = [m.at(p[(3 + 7 * j + 5).to_u64()] + 4 * k) for k in 0u32..6]
+                for k in 0..WORDS { m.words.insert(order[2] + 4 * k, m.at(order[0] + 4 * k).wrapping_add(m.at(order[1] + 4 * k))) }
+                m.words.insert(order[4], order[5])
+            }
+            return (OK, arg * if p[2] == 1 { p[0] } else { 1 })
+        }
+        _ => { return (0xE001, 0) }
+    }
+    (OK, 0)
+}
+
+/// The reply to a request, and the milliseconds it took. `spoiled`: a word that always reads one too high (0: none).
+fn Memory.reply(mut m: Memory, request: [u8], spoiled: u32) -> (Vec<u32>, u32) {
+    let w = to_words(request)
+    match request[0] {
+        'L' => {
+            for k in 4..w.len() { m.words.insert(w[1] + 4 * (k.to_u32() - 4), w[k]) }
+            ([4 * (w.len().to_u32() - 4)], 0)
+        }
+        'D' => ([m.at(a) + if a == spoiled { 1 } else { 0 } for a in [w[1] + 4 * k for k in 0..w[2] / 4]], 0)
+        _ => {
+            let (answer, ms) = m.operate(w[2], w[3])
+            ([answer], ms)
+        }
+    }
+}
+
+fn empty() -> std.sync.Shared<std.sync.Mutex<Memory>> { std.sync.Shared.new_mutex(Memory { words: Map.new() }) }
+
+/// `most`: more rounds than that end with "did not stop in time".
+layer Board(spoiled: u32, most: u32): Link needs { std.sys.Clock.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<Memory>> = empty()
+
+    fn ask(request: [u8]) -> Vec<u8> fails { Trouble } {
+        let w = to_words(request)
+        if request[0] == 'C' && w[2] == OP_RUN && w[3] > most { return to_bytes([0xE007]) }
+        let (reply, ms) = state.with_mutex { mut m => m.reply(request, spoiled) }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
+        to_bytes(reply)
+    }
+    fn layout() -> Layout { LOW }
+}
+
+test "stage e checks every sum and takes the time of one round" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { Board(0, 401) } { stage_e()? }
+        assert std.sys.Stdio.Capture.stdout_text()?.split("\n") == [
+            "  yes 12 SHAVEs, one part each: every word equals the sum computed on the host: 49152 of 49152 words",
+            "  yes SHAVE 0 alone, all 12 parts: every word equals the sum computed on the host: 49152 of 49152 words",
+            "  time  1 SHAVE : 12.0000 ms for 49152 words (median of 5, spread 0.0000)",
+            "  time 12 SHAVEs: 1.0000 ms for 49152 words (median of 5, spread 0.0000)",
+            "  12 SHAVEs are 12.00 times as fast as 1 (starting them included)",
+            "  yes after the timing runs: every word equals the sum computed on the host: 49152 of 49152 words",
+            "",
+        ]
+    }
+}
+
+test "stage e finds one wrong word, in the numbers and in the sums, and a timing run that does not end" {
+    let sums = "12 SHAVEs, one part each: every word equals the sum computed on the host: 1 of 49152 wrong, first part 5, word 2256: 0x"
+    for (spoiled, most, words) in [
+        (slice(3) + BLOCK_A + 4 * 7, 401u32, "the input numbers in slice 3 are not the ones made on the host"),
+        (slice(11) + BLOCK_B + 4 * 4095, 401, "the input numbers in slice 11 are not the ones made on the host"),
+        (slice(5) + BLOCK_OUT + 4 * 2256, 401, sums),
+        (0, 400, "timing run: did not stop in time"),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { Board(spoiled, most) } { assert why(try stage_e()).starts_with(words) }
+        }
+    }
+}

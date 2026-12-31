@@ -2,24 +2,25 @@
 
 The program for the control processor of the Movidius NCS1 stick (Myriad 2 MA2450: a LEON, SPARC V8, little-endian, no operating
 system) written in [Blood](https://github.com/anomalyco/blood) 0.0.26. It does what the Rust crate `shave-ctl` and its entry `fw/` in
-myriad-fw do: the same eleven operations, the same numbers, the same reads and writes in the same order. It is loaded to the same address
+myriad-fw do: the same twelve operations, the same numbers, the same reads and writes in the same order. It is loaded to the same address
 and called in the same way, so the host tool and the USB monitor need no change. A change in `crates/shave-ctl` has to be made here too;
 `tools/compare_leon.py` shows whether both still do the same.
 
 | | Rust | Blood |
 |---|---|---|
-| Size of the image, above the slices / in the last 48 KB (`top`) | 3776 / 3776 bytes | 4404 / 4408 bytes |
+| Size of the image, above the slices / in the last 48 KB (`top`) | 4460 / 4460 bytes | 4992 / 5000 bytes |
 | Arithmetic that does not fit into 32 bits | wraps around, unnoticed | resets the chip |
 | All five stages in the emulator (`check_leon.py`) | pass | pass |
 | Networks in the model (`shave12 net model`) | right answers | the same output |
-| All five stages on the stick | pass (2026-12-29, the version of that day) | NOT RUN YET: the stick hung on 2026-12-30 before its turn came |
-| Stage e on the stick, on 1 SHAVE and on 12 | 0.8763 ms and 0.0895 ms (the same day) | not measured |
+| All five stages on the stick | pass (2026-12-29, the version of that day) | pass (2026-12-30, twice, in turn with Rust) |
+| Stage e on the stick, on 1 SHAVE and on 12 | 0.875 ms and 0.0889 ms (2026-12-30) | 0.875 ms and 0.0885 ms (the same day) |
+| Digits and person or not on the stick | all bytes as in the model | all bytes as in the model |
 
 ## Build and test
 
     ./build-leon-blood.sh                   # out/leon.bin, about 15 s the first time, 2 s after that
     ./build-leon-blood.sh top               # out/top/leon.bin, the program for the last 48 KB of the memory
-    tools/test.sh                           # 25 tests of the logic on a model chip, for both
+    tools/test.sh                           # 26 tests of the logic on a model chip, for both
 
 Needed: `blood` 0.0.26, LLVM 18 (`llvm-link`, `opt`, `llc`, `llvm-nm`) and the linker in `shave12`, the host tool of myriad-fw. The scripts
 take it from `out/` of the myriad-fw tree this folder lies in, or of the one in `MYRIAD_FW` (for the build also: `SHAVE12=path`). Such paths can

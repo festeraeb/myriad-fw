@@ -8,6 +8,7 @@
 //! `exact` compares what every step computes with the model byte by byte, `calibrate=N`.
 
 use crate::board::Board;
+use crate::input::Ahead;
 use crate::monitor::{name, Link, Monitor, Programs};
 use crate::usb::R;
 use shave_ctl::{LEON, OK, SHAVES, SLICES_END};
@@ -18,10 +19,17 @@ use shave_nn::compile;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-/// Low word of the running counter; 0 as long as we do not know it.
+/// Low word of a counter that runs in the model. On our stick it stands still.
 pub const TIMER: u32 = 0x10F2_00E8;
-/// Wait loops of the LEON per stop, about half a second.
+/// Without a counter the LEON counts the turns of its waiting loop: so many cycles each (measured by `shave12 speed`).
+const TURN: u64 = 38;
+/// Turns of that loop per stop, 38 million cycles.
 const LIMIT: u32 = 1_000_000;
+
+/// The counter to ask for, and the cycles one count stands for.
+fn clock<L: Link>(m: &Monitor<L>) -> (u32, u64) {
+    if m.link.model() { (TIMER, 1) } else { (0, TURN) }
+}
 
 fn programs(i: &Image) -> Programs {
     Programs { code: i.code, labels: [i.start, i.next, i.stop], flags: i.flags }
@@ -35,12 +43,14 @@ impl<L: Link> Chip for Monitor<L> {
         self.stream_out(at, n)
     }
     fn go(&mut self, image: &Image, list: Option<u32>) -> R<u64> {
-        let r = self.net(list.unwrap_or(0), &programs(image), 1, LIMIT, TIMER)?;
-        Ok(r[0] as u64)
+        let (timer, each) = clock(self);
+        let r = self.net(list.unwrap_or(0), &programs(image), 1, LIMIT, timer)?;
+        Ok(r[0] as u64 * each)
     }
     fn list(&mut self, image: &Image, list: u32, stops: usize) -> R<Vec<u64>> {
-        let r = self.net(list, &programs(image), stops as u32, LIMIT, TIMER)?;
-        Ok(r.into_iter().map(u64::from).collect())
+        let (timer, each) = clock(self);
+        let r = self.net(list, &programs(image), stops as u32, LIMIT, timer)?;
+        Ok(r.into_iter().map(|t| t as u64 * each).collect())
     }
 }
 
@@ -74,17 +84,19 @@ pub fn network(file: &str) -> R<Image> {
     Image::from_bytes(&crate::stick::read(file)?).map_err(|e| format!("{file}: {e}"))
 }
 
-/// Pictures from standard input, answers to standard output, until there are no more. A picture has the size the network
-/// wants, 1 byte per value, colours of a pixel together; an answer is all its numbers as 32-bit floats, low byte first, in
-/// the order channel, row, column.
-pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<()> {
+/// Pictures in, answers out, until there are no more. A picture has the size the network wants, 1 byte per value, colours of a
+/// pixel together; an answer is all its numbers as 32-bit floats, low byte first, in the order channel, row, column. Each
+/// answer goes out before the next picture is waited for.
+pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool, mut from: impl Read + Send + 'static, mut to: impl Write) -> R<()> {
     start(m, image, power)?;
-    let (mut from, mut to) = (std::io::stdin().lock(), std::io::BufWriter::new(std::io::stdout().lock()));
     let (mut n, t) = (0, Instant::now());
-    loop {
+    let size = image.input.shape.count();
+    let pictures = Ahead::new(move || {
         let mut picture = vec![];
-        let size = image.input.shape.count();
-        from.by_ref().take(size as u64).read_to_end(&mut picture).map_err(|e| e.to_string())?;
+        from.by_ref().take(size as u64).read_to_end(&mut picture).map(|_| picture).map_err(|e| e.to_string())
+    });
+    loop {
+        let picture = pictures.next(m)??;
         if picture.is_empty() {
             break;
         }
@@ -92,10 +104,10 @@ pub fn raw<L: Link>(m: &mut Monitor<L>, image: &Image, power: bool) -> R<()> {
             return Err(format!("picture {n} is cut off: {} bytes of {size}", picture.len()));
         }
         let (y, _) = run::run(m, image, &picture)?;
-        y.iter().try_for_each(|v| to.write_all(&v.to_le_bytes())).map_err(|e| e.to_string())?;
+        let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+        to.write_all(&bytes).and_then(|()| to.flush()).map_err(|e| e.to_string())?;
         n += 1;
     }
-    to.flush().map_err(|e| e.to_string())?;
     tell!("{n} pictures in {:.1} s", t.elapsed().as_secs_f64());
     Ok(())
 }
@@ -133,6 +145,9 @@ impl Job {
             let (mut wrong, mut bytes) = (0, 0);
             for s in run::same(m, &mut model, &self.image, &f.picture(0)?)? {
                 say!("{:32} {:8} bytes, {} different; {:9} cycles, model {:9}", s.name, s.bytes, s.different, s.cycles[0], s.cycles[1]);
+                if !s.first.is_empty() {
+                    say!("    {}", s.first.iter().map(|(k, x, y)| format!("value {k}: {x:04x}, model {y:04x}")).collect::<Vec<_>>().join("; "));
+                }
                 wrong += s.different;
                 bytes += s.bytes;
             }
@@ -153,7 +168,7 @@ impl Job {
             }
         }
         say!("{score:?}");
-        say!("{:.2} ms per picture with both transfers; the last one ran for a count of {}", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
+        say!("{:.2} ms per picture with both transfers; the last one took the SHAVEs {} cycles", 1e3 * whole / self.pictures as f64, cycles.last().unwrap_or(&0));
         if self.image.steps.len() > 1 {
             let mut before = 0;
             for (s, t) in self.image.steps.iter().zip(&cycles) {

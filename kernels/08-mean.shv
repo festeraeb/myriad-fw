@@ -20,6 +20,7 @@ mean_piece:
     nop 4
     iau.add i4 i4 i0
     vau.xor v1 v1 v1 | iau.add i6 i6 i0
+    vau.xor v5 v5 v5
     nop 1
 mean_row:
     iau.subi i23 i8 1
@@ -29,7 +30,9 @@ mean_loop:
     iau.subi i23 i23 1
     nop 4
     vau.add.f16 v1 v1 v0
-    iau.add i4 i4 i7
+    nop 2
+    vau.add.f16 v5 v5 v1
+    vau.xor v1 v1 v1 | iau.add i4 i4 i7
     iau.subi i9 i9 1
     cmu.cmz.i32 i9
     peu.pc1c neq | bru.bra mean_row
@@ -44,7 +47,7 @@ mean_loop:
     nop 6
     lsu0.ldo.64.h v4 i10 40
     nop 6
-    vau.mul.f16 v1 v1 v4
+    vau.mul.f16 v1 v5 v4
     nop 2
     cmu.clampab.f16 v1 v2 v3
     nop 2

@@ -3,16 +3,26 @@
 use crate::monitor::{to_words, AnyLink, Link, Monitor};
 use crate::usb::{self, Usb, OURS, R, ROM, STOCK};
 use crate::{board, leon};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// Our monitor and our LEON program, running on the stick or in a model of it. The chip is reset when this is dropped.
 pub struct Stick {
     pub m: Monitor<AnyLink>,
+    /// Switch the SHAVEs off, not only halt them, before the chip is reset, so the next network finds a quiet chip.
+    pub power_off: bool,
+    /// The LEON program is there and can be called.
+    installed: bool,
     say: fn(String),
 }
 
+/// Longest file that is read: a network with 512 MB of weights and some more.
+const FILE: u64 = 600 << 20;
+
 pub fn read(path: &str) -> R<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    let mut b = vec![];
+    let n = std::fs::File::open(path).and_then(|f| f.take(FILE + 1).read_to_end(&mut b)).map_err(|e| format!("{path}: {e}"))?;
+    if n as u64 > FILE { Err(format!("{path}: longer than the {} MB of anything that belongs here", FILE >> 20)) } else { Ok(b) }
 }
 
 /// `ask` a stick that runs our monitor for a reset until it is `back` in its boot ROM, 15 times in half a minute or a little
@@ -58,7 +68,7 @@ fn firmware(stream: &[u8], payload: &[u8]) -> R<()> {
         return Err("the first file is not a boot stream (usbmon.mvcmd)".into());
     }
     // the longest one that leaves its parameters and its stack alone, in both layouts
-    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > 0x5000 || payload.starts_with(b"MA2x") {
+    if payload.is_empty() || payload.len() % 4 != 0 || payload.len() > 0x5000 || payload.starts_with(b"MA2x") || payload.starts_with(b"\x7FELF") {
         return Err("the second file is not a LEON program (leon.bin)".into());
     }
     Ok(())
@@ -75,9 +85,10 @@ impl Stick {
         let ours = usb::wait_for(OURS, Duration::from_secs(15))?;
         say(format!("our firmware answers as 1209:0001 after {:.1} s: {}", start.elapsed().as_secs_f64(), ours.display()));
         std::thread::sleep(Duration::from_millis(1500));
-        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, say };
+        let mut s = Stick { m: Monitor { link: Box::new(Usb::open(&ours)?) }, power_off: true, installed: false, say };
         s.echo()?;
         s.m.install(&to_words(payload))?;
+        s.installed = true;
         say("LEON program loaded and answering\n".into());
         Ok(s)
     }
@@ -90,22 +101,31 @@ impl Stick {
         }
         say("MODEL ONLY: no stick is used.\n".into());
         if payload == "-" {
-            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, say });
+            return Ok(Stick { m: Monitor { link: Box::new(board::Board::new()) }, power_off: true, installed: true, say });
         }
-        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, say };
+        let mut s = Stick { m: Monitor { link: Box::new(leon::Whole::new(&read(&format!("{payload}/usbmon.bin"))?)?) }, power_off: true, installed: false, say };
         s.m.install(&to_words(&read(&format!("{payload}/leon.bin"))?))?;
+        s.installed = true;
         Ok(s)
     }
 
-    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while: about 14 seconds, which was not
-    /// measured. Whoever wants the stick to stay as it is between two pieces of work calls this every 5 seconds.
+    /// See [`Monitor::echo`].
     pub fn echo(&mut self) -> R<()> {
-        if self.m.link.model() {
+        self.m.echo()
+    }
+
+    /// Halt the SHAVEs while the monitor still listens, so that the reset for the next network finds a quiet chip. Called once, at
+    /// the end; one that does not listen any more is only reset.
+    pub fn quiet(&mut self) -> R<()> {
+        if !std::mem::take(&mut self.installed) {
             return Ok(());
         }
-        // no request begins with a byte from 0x80 on
-        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
-        if self.m.link.ask(&hello)? == hello { Ok(()) } else { Err("the monitor does not echo what we send".into()) }
+        self.echo()?;
+        let n = self.m.shut_down(self.power_off)?.count_ones();
+        if n > 0 {
+            (self.say)(format!("{n} SHAVEs halted{}", if self.power_off { " and switched off" } else { "" }));
+        }
+        Ok(())
     }
 
     /// What a model saw that a real chip would have done wrong with our programs.
@@ -119,6 +139,9 @@ impl Stick {
 
 impl Drop for Stick {
     fn drop(&mut self) {
+        if let Err(e) = self.quiet() {
+            (self.say)(format!("the SHAVEs were not halted before the reset: {e}"));
+        }
         if self.m.link.model() {
             return;
         }
@@ -179,7 +202,7 @@ mod tests {
     fn mixed_up_files_are_noticed() {
         let (stream, program) = (b"MA2x\xA8 and so on".as_slice(), [1u8; 64].as_slice());
         assert!(firmware(stream, program).is_ok());
-        for (a, b) in [(program, stream), (stream, stream), (program, program), (stream, &[]), (stream, &program[..63]), (&[], program), (stream, &[0; 0x5004])] {
+        for (a, b) in [(program, stream), (stream, stream), (program, program), (stream, &[]), (stream, &program[..63]), (&[], program), (stream, &[0; 0x5004]), (stream, b"\x7FELF\x01\x01\x01\x00")] {
             assert!(firmware(a, b).is_err());
         }
     }

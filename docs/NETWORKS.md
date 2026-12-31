@@ -32,6 +32,7 @@ The build starts both images in a model of the chip and stops if they do not ans
 | `fit` | how a photo of another size is fitted: `"bars 114"` keeps the proportions and fills up with that grey, `"stretch"`, `"crop 0.875"` cuts out the middle |
 | `classes` | names, in the order of the output |
 | `bars` | only for networks that find things: from which score on a class counts, one number per class |
+| `parts` | only for networks with boxes: `0.6` = look at the whole picture and at its four corners, each 0.6 of the width and height. Five times the work, finds what is small. The `bars` have to be chosen for it. Only `look` does this, `raw` does not |
 | `stride`, `box_function`, `box_unit`, `overlap` | only for networks with boxes: pixels per cell; `exp` or `relu`; what the four distances are multiplied with; how much two boxes may overlap |
 
 A network with `bars` has one cell per `stride` x `stride` pixels and, in each cell, one number per class (before the sigmoid) and then the distances to the left, top, right and bottom side of a box.
@@ -65,7 +66,16 @@ out/shave12 look model - NAME.shvn PHOTO.jpg               # names (and boxes) f
 out/shave12 net model out FOLDER 1                         # the same through the firmware images, instruction by instruction: slow
 ```
 
-The model computes with 16-bit floats like the chip. It does not know how long the memory lets the cores wait, so its times are too short.
+The model computes with 16-bit floats like the chip. It does not know how long the memory lets the cores wait, so its times are too short. Measured on the stick on 2026-12-30:
+
+| Network | Cycles on the stick | In the model | One picture, both transfers included |
+|---|---|---|---|
+| digits | 116,000 | 36,500 | 0.8 ms |
+| person or not | 451,000 | 166,000 | 2.1 ms |
+| SqueezeNet 1.1 (`top`) | 10.6 million | 5.8 million | 23 ms |
+| our camera network, 320 x 192 (`top`) | 10.6 million | 5.7 million | 25 ms |
+
+The rest is waiting for memory: all cores together get about 16 bytes a cycle out of one 128 KB slice (`shave12 speed`), and a tensor lies in few slices. Depthwise layers wait the longest, four times as long as they compute.
 
 ## 5. On the stick
 
@@ -78,7 +88,8 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 - One line of JSON per picture: `{"file":..,"picture":0,"ms":..,"found":[{"name":"dog","score":0.93,"box":[left,top,right,bottom]}]}`. Boxes are in pixels of the photo.
 - `save=FOLDER` also writes the pictures with the boxes drawn in.
 - `--power-on` switches on the power islands of the cores; without it the program stops when they are off.
-- Nothing is written to the stick for good. After the program ends the stick is back in its boot ROM.
+- At the end the cores are halted and switched off, then the chip is reset, so the next network starts on a quiet chip. `--stay-powered` only halts them.
+- Nothing is written to the stick for good. After the program ends the stick is back in its boot ROM; when it was stopped with Ctrl-C or killed, some seconds later.
 
 ## 6. How exact
 
@@ -86,6 +97,9 @@ ffmpeg -v error -i FILM.mp4 -vf fps=2 -f image2pipe -c:v ppm - | out/shave12 loo
 - Networks trained with 4-bit, three-valued or 1-bit weights: the compiler sees it and stores 4, 2 or 1 bits per weight. Rounding a finished network to so few values does not work; it has to be trained that way.
 - Largest difference from ONNX Runtime in the model of the chip, over all test pictures: digits 0.22 (scores up to 34), person detection 0.11, SqueezeNet 1.1 1.24 (scores up to 53).
 - The best class stays the same on 1000 of 1000 digits, 993 of 1000 person pictures and 38 of 38 photos. `half` as an option of `model` keeps 16-bit weights.
+- A tensor has one factor for all its numbers, 16 bits wide. A network whose layers have weights or channels of extremely different size (thousands of times) can lose more than that, without a message: compare its answers with those
+  of ONNX Runtime (`model FOLDER N` does) before using it. Of 231 random networks made to be difficult, 28 have a layer that loses more than rounding explains; the three test networks have none.
+
 
 ## 7. Networks larger than the memory of the cores
 

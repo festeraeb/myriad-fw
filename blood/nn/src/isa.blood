@@ -1,0 +1,264 @@
+/// The instruction table `isa/ma2450.txt` and the form of a packet (spec section 18).
+///
+/// A SHAVE core has eight units that work side by side. A *packet* holds the instructions that start in the same cycle,
+/// at most one for each unit. In memory it is a header, which says which units have an instruction and how long each one
+/// is, and then the bodies of the instructions, one behind the other without gaps.
+namespace isa
+
+/// In the order the packet header names them and their bodies follow: vectors, comparing, load and store (two), single
+/// floats, integers, branches, conditions.
+@derive(Copy, Eq, Ord, Show, std.Enum)
+pub enum Unit { Vau, Cmu, Lsu0, Lsu1, Sau, Iau, Bru, Peu }
+
+/// Bits of a body of size 1, 2, 3.
+pub fn Unit.bits(u: Unit, size: u8) -> u32 {
+    let all: [u32; 3] = match u {
+        .Vau | .Sau | .Iau | .Bru => [16, 20, 24]
+        .Cmu => [16, 20, 28]
+        .Lsu0 | .Lsu1 => [20, 24, 32]
+        .Peu => [4, 8, 12]
+    }
+    all[size.to_u64() - 1]
+}
+
+/// What a field holds. The names are the letters of the table.
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Kind {
+    @std.Name(text: "vd") VecWrite
+    @std.Name(text: "vs") VecRead
+    @std.Name(text: "vx") VecBoth
+    @std.Name(text: "id") IntWrite
+    @std.Name(text: "is") IntRead
+    @std.Name(text: "ix") IntBoth
+    @std.Name(text: "iy") IntPart
+    @std.Name(text: "u") Unsigned
+    @std.Name(text: "s") Signed
+    @std.Name(text: "z") Lanes
+    @std.Name(text: "c") Cond
+    @std.Name(text: "l") Label
+    @std.Name(text: "n") Delay
+}
+
+@derive(Copy)
+pub struct Field {
+    pub kind: Kind
+    /// Lowest bit in the word of the instruction alone.
+    pub at: u32
+    pub width: u32
+}
+
+/// The number with the lowest `bits` bits set.
+fn ones(bits: u32) -> u64 { (1u64 << bits) - 1 }
+
+pub fn Field.mask(f: Field) -> u64 { ones(f.width) << f.at }
+
+/// Does a number fit into the field, as one with or without a sign?
+pub fn Field.holds(f: Field, v: i64, signed: bool) -> bool {
+    let low = if signed { -ones(f.width - 1).to_i64() - 1 } else { 0 }
+    v >= low && v <= low + ones(f.width).to_i64()
+}
+
+pub fn Field.get(f: Field, word: u64) -> i64 {
+    let v = (word >> f.at & ones(f.width)).to_i64()
+    if f.holds(v, f.kind == .Signed || f.kind == .Label) { v } else { v - ones(f.width).to_i64() - 1 }
+}
+
+pub struct Form {
+    pub name: str
+    /// `Lsu0` stands for either load/store unit.
+    pub unit: Unit
+    pub size: u8
+    /// Cycles until another instruction may use the result.
+    pub latency: u64
+    pub word: u64
+    pub fields: Vec<Field>
+    /// Bits that are not fields.
+    pub fixed: u64
+}
+
+/// Two units with a short header for packets of just them.
+@derive(Copy)
+pub struct Pair { pub code: u64, pub first: Unit, pub second: Unit }
+
+pub struct Isa {
+    pub forms: Vec<Form> = []
+    names: Map<str, u64> = Map.new()
+    pub pairs: Vec<Pair> = []
+}
+
+/// The table is read when this program is built. With a mistake in it the build stops at `isa.ISA`, and `blood test`
+/// names the line.
+pub const ISA: Isa = Isa.parse(data.ISA) catch { _ => {
+    assert false
+    Isa {}
+} }
+
+pub fn Isa.parse(text: str) -> Isa fails { text.Trouble } {
+    let isa = Isa {}
+    let n: u64 = 0
+    for line in text.lines_views() {
+        n += 1
+        isa.add(line) catch { t => fail text.Trouble { text: "instruction table, line $n: ${t.text}" } }
+    }
+    isa
+}
+
+/// One line of the table.
+fn Isa.add(mut isa: Isa, line: str) fails { text.Trouble } {
+    let w = line.split("#")[0].split_whitespace()
+    if w.len() == 0 { return }
+    if w.len() == 4 && w[0] == "pair" {
+        let code = std.num.parse_u8(w[1]) ?? fail text.Trouble { text: "pair code" }
+        isa.pairs.push(Pair { code: code.to_u64(), first: unit(w[2])?, second: unit(w[3])? })
+        return
+    }
+    if w.len() < 5 { fail text.Trouble { text: "not a table line" } }
+    let unit = if w[1] == "lsu" { Unit.Lsu0 } else { unit(w[1])? }
+    let fields = [field(t)? for t in w.view_of()[5..]]
+    let size = std.num.parse_u8(w[2]) ?? 0
+    if size < 1 || size > 3 { fail text.Trouble { text: "size" } }
+    let word = std.num.parse_u64_radix(std.text.strip_prefix(w[4], "0x") ?? w[4].clone(), 16) ?? fail text.Trouble { text: "word" }
+    let bits = 8 + unit.bits(size)
+    let all = ones(bits)
+    let taken: u64 = 0
+    for f in fields { taken |= if f.at + f.width > bits { std.u64.MAX } else { f.mask() } }
+    if word > all || taken > all || word & taken != 0 { fail text.Trouble { text: "bits do not fit" } }
+    let latency = std.num.parse_u64(w[3]) ?? fail text.Trouble { text: "latency" }
+    isa.names.insert(w[0].clone(), isa.forms.len())
+    isa.forms.push(Form { name: w[0].clone(), unit, size, latency, word, fields, fixed: all - taken })
+}
+
+fn unit(name: str) -> Unit fails { text.Trouble } { Unit.from_name(name) ?? fail text.Trouble { text: name.clone() } }
+
+/// `kind@at+width`.
+fn field(t: str) -> Field fails { text.Trouble } {
+    try {
+        let kind = std.text.split_once(t, "@")?
+        let place = std.text.split_once(kind.after, "+")?
+        let (at, width) = (std.num.parse_u8(place.before)?, std.num.parse_u8(place.after)?)
+        Field { kind: Kind.from_name(kind.before).get()?, at: at.to_u32(), width: width.to_u32() }
+    } catch { _ => fail text.Trouble { text: t.clone() } }
+}
+
+/// Form and unit of a name as written in a program: `lsu1.ldi.32` is the form `lsu.ldi.32` on the second unit.
+pub fn Isa.find(isa: Isa, name: str) -> Option<(u64, Unit)> {
+    if name.starts_with("lsu.") { return .None }
+    let second = name.starts_with("lsu1.")
+    let table = if second || name.starts_with("lsu0.") { "lsu.${name[5..]}" } else { name.clone() }
+    let k = isa.names.lookup(table)?
+    .Some((k, if second { Unit.Lsu1 } else { isa.forms[k].unit }))
+}
+
+/// One instruction of a packet: form, unit and its word with the fields filled in.
+@derive(Copy, Eq, Show)
+pub struct Op {
+    /// Number of the form in `ISA.forms`.
+    pub form: u64
+    pub unit: Unit
+    pub word: u64
+}
+
+fn Op.size(o: Op) -> u8 { ISA.forms[o.form].size }
+
+/// Write a value into a field that is still 0.
+pub fn Op.fill(mut o: Op, f: Field, v: i64) { o.word |= v.to_u64() << f.at & f.mask() }
+
+/// Value of field `k`.
+pub fn Op.arg(o: Op, k: u64) -> i64 { ISA.forms[o.form].fields[k].get(o.word) }
+
+/// Bytes of a packet, however long it gets. `ops` must be sorted by unit, each unit at most once.
+pub fn encode(ops: [Op]) -> Vec<u8> {
+    let (head, at) = header(ops)
+    let out: Vec<u8> = []
+    put(mut out, head, 0, at)
+    for o in ops {
+        let bits = o.unit.bits(o.size())
+        put(mut out, o.word >> 8, at, bits)
+        at += bits
+    }
+    out
+}
+
+/// The header of a packet and its number of bits.
+fn header(ops: [Op]) -> (u64, u32) {
+    if ops.len() == 1 {
+        // the table's low byte is the header of the instruction alone; the second load/store unit has its own code
+        let head = ops[0].word & 0xFF
+        return (if ops[0].unit == .Lsu1 { head & 0xF0 | 9 } else { head }, 8)
+    }
+    if ops.len() == 2 {
+        for p in ISA.pairs {
+            if p.first == ops[0].unit && p.second == ops[1].unit {
+                return (p.code | ops[0].size().to_u64() << 4 | ops[1].size().to_u64() << 6, 8)
+            }
+        }
+    }
+    // the header that names every unit: a whole byte 0x0F, then two bits for each of them (measured on the stick)
+    let head: u64 = 0xF
+    for o in ops { head |= o.size().to_u64() << (8 + 2 * o.unit.index()) }
+    (head, 24)
+}
+
+/// Add the lowest `bits` bits of a number to the bytes, from bit `at` on. The first bit of a byte is its lowest.
+fn put(mut out: Vec<u8>, value: u64, at: u32, bits: u32) {
+    out.resize_u8(((at + bits + 7) / 8).to_u64(), 0)
+    for b in 0..bits { out[((at + b) / 8).to_u64()] |= ((value >> b & 1) << ((at + b) % 8)).to_u8() }
+}
+
+/// A packet read back from bytes, or a wait of so many cycles.
+@derive(Eq, Show)
+pub enum Packet { Nop(u64), Ops(Vec<Op>) }
+
+/// Read one packet and its length. Anything the table does not know is an error, never a guess.
+pub fn decode(code: [u8]) -> (Packet, u64) fails { text.Trouble } {
+    let h = take(code, 0, 8)
+    if h < 0x80 && h & 15 == 0 { return (.Nop((h >> 4) + 1), 1) }
+    let ops: Vec<Op> = []
+    let (list, at) = units(code, h)?
+    for (u, size) in list {
+        if size == 0 { continue }
+        ops.push(known(u, size, take(code, at, u.bits(size)))?)
+        at += u.bits(size)
+    }
+    let len = ((at + 7) / 8).to_u64()
+    if ops.len() == 0 || len > code.len() { fail text.Trouble { text: "no whole packet" } }
+    (.Ops(ops), len)
+}
+
+/// The units a header names, each with the size of its body (0: not in this packet), and the bit where the bodies start.
+fn units(code: [u8], h: u64) -> (Vec<(Unit, u8)>, u32) fails { text.Trouble } {
+    let (kind, s1, s2) = (h & 15, (h >> 4 & 3).to_u8(), (h >> 6).to_u8())
+    if h == 15 { return ([(u, take(code, 8 + 2 * u.index().to_u32(), 2).to_u8()) for u in Unit.values()], 24) }
+    for p in ISA.pairs {
+        if p.code == kind { return ([(p.first, s1), (p.second, s2)], 8) }
+    }
+    // codes met only with one unit so far
+    let one: (Unit, u8) = match kind {
+        3 if s2 == 0 => (.Vau, s1)
+        5 if s1 == 0 => (.Peu, s2)
+        7 if s1 == 0 => (.Bru, s2)
+        9 if s1 == 0 => (.Lsu1, s2)
+        12 if s2 == 0 => (.Sau, s1)
+        _ => fail text.Trouble { text: "unknown packet header 0x${std.text.fmt_hex_u64(h, 2)}" }
+    }
+    ([one], 8)
+}
+
+/// The instruction whose fixed bits a body has.
+fn known(u: Unit, size: u8, body: u64) -> Op fails { text.Trouble } {
+    let table = if u == .Lsu1 { Unit.Lsu0 } else { u }
+    let .Some(form) = ISA.forms.find_index({ f =>
+        f.unit == table && f.size == size && body & f.fixed >> 8 == (f.word & f.fixed) >> 8
+    }) else { fail text.Trouble { text: "unknown ${u.name()} instruction, body 0x${std.text.fmt_hex_u64(body, 1)}" } }
+    Op { form, unit: u, word: body << 8 | ISA.forms[form].word & 0xFF }
+}
+
+/// `bits` bits of the code from bit `at` on; behind its end there are zeros.
+fn take(code: [u8], at: u32, bits: u32) -> u64 {
+    let v: u64 = 0
+    for b in 0..bits {
+        let k = ((at + b) / 8).to_u64()
+        if k < code.len() { v |= (code[k].to_u64() >> ((at + b) % 8) & 1) << b }
+    }
+    v
+}

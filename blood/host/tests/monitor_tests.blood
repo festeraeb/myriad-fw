@@ -1,0 +1,200 @@
+namespace shave12
+
+test "peek, poke and a call" {
+    provide { Replay([
+        said('P', [0x10F0_0000], [0xA005_004E]),
+        said('W', [0x1234_0000, 7], [7]),
+        said('C', [LOW.payload, OP_HELLO, 0], [HELLO]),
+    ]) } {
+        assert peek(0x10F0_0000)? == 0xA005_004E
+        poke(0x1234_0000, 7)?
+        assert call(OP_HELLO, 0)? == HELLO
+        assert Told.verdict() == ""
+    }
+}
+
+/// 496 bytes of data fit into one load, 512 bytes into one dump.
+test "long loads and dumps are cut into pieces" {
+    let words = [k * 3 for k in 0u32..130]
+    let first: Vec<u32> = [0x701E_0000, 0, 0]
+    first.append_copy(words.slice(0, 124))
+    let second: Vec<u32> = [0x701E_01F0, 0, 0]
+    second.append_copy(words.slice(124, 130))
+    provide { Replay([
+        said('L', first, [496]),
+        said('L', second, [24]),
+        said('D', [0x701E_0000, 512], words.slice(0, 128)),
+        said('D', [0x701E_0200, 8], words.slice(128, 130)),
+    ]) } {
+        load(0x701E_0000, words)?
+        assert dump(0x701E_0000, 130)? == words
+        assert Told.verdict() == ""
+    }
+}
+
+/// Each command with an answer that is not the right one.
+test "a wrong answer is a failure and says what came" {
+    let at: u32 = 0x7000_0010
+    let refused: u32 = 0xBAD0_BAD0
+    let params = said('L', [LOW.param, 0, 0, at, 1, 5], [12])
+    provide { Replay([said('P', [at], [])]) } { assert why(try peek(at)) == "reply of 0 bytes instead of a word" }
+    provide { Replay([said('W', [at, 7], [refused])]) } {
+        assert why(try poke(at, 7)) == "writing 0x70000010: the monitor answers 0xbad0bad0"
+    }
+    for n in [0u32, 3, 5, 8, refused] {
+        provide { Replay([said('L', [at, 0, 0, 7], [n])]) } { assert why(try load(at, [7])) == "load at 0x70000010: reply ${hex(n)}" }
+    }
+    let replies: Vec<Vec<u32>> = [[], [1], [1, 2, 3]]
+    for reply in replies {
+        provide { Replay([said('D', [at, 8], reply)]) } { assert why(try dump(at, 2)) == "dump: ${4 * reply.len()} bytes instead of 8" }
+    }
+    for (code, words) in [
+        (0xE001u32, "unknown operation"),
+        (0xE002, "refused argument"),
+        (0, "unknown answer 0x00000000"),
+        (refused, "refused by the monitor"),
+    ] {
+        let answer = said('C', [LOW.payload, OP_FILL, 0], [code])
+        provide { Replay([params.clone(), answer]) } { assert why(try fill(at, 1, 5)) == "LEON operation 3: $words" }
+        let no_registers = said('C', [LOW.payload, OP_GET_REGS, 4], [code])
+        provide { Replay([no_registers]) } { assert why(try registers(4)) == "reading the registers of SHAVE 4: $words" }
+    }
+}
+
+test "words that a slice does not keep are found, the first one is named" {
+    let at = slice(1) + 0x100
+    let copy: Vec<Exchange> = [
+        said('L', [LOW.staging, 0, 0, 1, 2, 3], [12]),
+        said('L', [LOW.param, 0, 0, at, LOW.staging, 3], [12]),
+        said('C', [LOW.payload, OP_COPY, 0], [OK]),
+    ]
+    for (back, words) in [
+        ([1u32, 2, 3], "no failure"),
+        ([1, 0, 0], "CMX 0x70020104 reads 0x00000000, written 0x00000002"),
+        ([1, 2, 0x8000_0003], "CMX 0x70020108 reads 0x80000003, written 0x00000003"),
+    ] {
+        let list = copy.clone()
+        list.push(said('D', [at, 12], back))
+        provide { Replay(list) } { assert why(try place(at, [1, 2, 3])) == words }
+    }
+}
+
+test "a LEON program that did not arrive whole, or does not answer, is not used" {
+    let load_it = said('L', [LOW.payload, 0, 0, 5, 6], [8])
+    let hello = said('C', [LOW.payload, OP_HELLO, 0], [HELLO + 1])
+    provide { Replay([load_it.clone(), said('D', [LOW.payload, 8], [5, 7])]) } {
+        assert why(try install([5, 6])) == "the LEON program reads back differently"
+    }
+    provide { Replay([load_it, said('D', [LOW.payload, 8], [5, 6]), hello]) } {
+        assert why(try install([5, 6])) == "the LEON program answers 0x53485632"
+    }
+}
+
+/// A run that ends late still tells where each SHAVE is; a refused list has nothing to tell.
+test "what a run of two jobs brings back" {
+    let jobs = [
+        Job { shave: 3, entry: 0x7006_0100, stub: 0x7006_0000 },
+        Job { shave: 4, entry: 0x7008_0100, stub: 0x7008_0000, mark_at: 0x7008_8000, mark: 9, arg: .Some(0) },
+    ]
+    let give = said('L', [
+        LOW.param, 0, 0, 2, WAIT_LOOPS, 1,
+        3, 0x7006_0100, 0x7006_0000, 0, 0, 0, 0,
+        4, 0x7008_0100, 0x7008_0000, 0x7008_8000, 9, 0, JOB_SET_REGS,
+    ], [68])
+    let late = said('C', [LOW.payload, OP_RUN, 1], [0xE007])
+    let refused = said('C', [LOW.payload, OP_RUN, 1], [E_ARG])
+    provide { Replay([give.clone(), late, said('D', [LOW.result, 32], [77, 1, 0x3F000, 0x7006_0004, 1, 2, 0x7008_0110, 3])]) } {
+        let r = run_jobs(jobs, true)?
+        assert r.code == 0xE007 && r.failed == 1
+        assert r.jobs[0].text() == "halt reason 0x3f000, pc 0x70060004, i18 0x00000001"
+        assert r.jobs[1].text() == "halt reason 0x2, pc 0x70080110, i18 0x00000003"
+        assert Told.verdict() == ""
+    }
+    provide { Replay([give, refused]) } { assert why(try run_jobs(jobs, true)) == "the LEON program refuses the job list" }
+}
+
+/// A stream as the replay wants it: the command, then its data.
+fn streamed(at: u32, data: [u8], reply: [u32]) -> Exchange {
+    let e = said('S', [at, data.len().to_u32()], reply)
+    e.request.push_bytes(data)
+    e
+}
+
+test "a stream goes out in one piece; what would reach into the memory of the LEON goes the slow way" {
+    let data = [(k * 7 % 251).to_u8() for k in 0u32..1032]
+    let far = LOW.leon - 520
+    let last = to_words(data.view_of()[512..520])
+    provide { Replay([
+        streamed(CMX, data.view_of()[0..5], [5]),
+        // whole packets of 512 bytes fit exactly
+        streamed(LOW.leon - 1024, data.view_of()[0..1024], [1024]),
+        streamed(far, data.view_of()[0..512], [512]),
+        said('L', [LOW.staging, 0, 0, last[0], last[1]], [8]),
+        said('L', [LOW.param, 0, 0, far + 512, LOW.staging, 2], [12]),
+        said('C', [LOW.payload, OP_COPY, 0], [OK]),
+        said('D', [far + 512, 8], last),
+        said('G', [far, 6], [1, 2]),
+        said('G', [CMX + CMX_BYTES - 4, 4], [7]),
+    ]) } {
+        stream_in(CMX, data.view_of()[0..5])?
+        stream_in(LOW.leon - 1024, data.view_of()[0..1024])?
+        stream_in(far, data.view_of()[0..520])?
+        assert why(try stream_out(far, 6)) == "stream from 0x7017fdf8: 8 bytes instead of 6"
+        assert stream_out(CMX + CMX_BYTES - 4, 4)? == [7, 0, 0, 0]
+        assert Told.verdict() == ""
+    }
+    let cases: Vec<(Vec<u32>, str)> = [
+        ([4], "stream of 5 bytes to 0x70000000: 4 arrived"),
+        ([REFUSED], "stream of 5 bytes to 0x70000000: refused by the monitor"),
+        ([], "stream: reply of 0 bytes"),
+        ([5, 5], "stream: reply of 8 bytes"),
+    ]
+    for (reply, words) in cases {
+        provide { Replay([streamed(CMX, [1, 2, 3, 4, 5], reply)]) } { assert why(try stream_in(CMX, [1, 2, 3, 4, 5])) == words }
+    }
+    provide { Replay([]) } {
+        assert why(try stream_in(LOW.leon - 3, [1, 2, 3])) == "the end of the memory can only be written in words"
+        // what the monitor would refuse is not sent at all
+        for at in [0u32, CMX - 1, LOW.leon - 2, 0xFFFF_FFFF] { assert why(try stream_in(at, [1, 2, 3])) == "3 bytes at ${hex8(at)} are not in the memory for networks" }
+        for (at, n) in [(CMX, 0u64), (CMX - 1, 4), (CMX + 4, 0x20_0000), (CMX + CMX_BYTES - 4, 8)] {
+            assert why(try stream_out(at, n)) == "$n bytes from ${hex8(at)} are not in the memory"
+        }
+    }
+}
+
+test "a network runs through all its stops, or says where it stays" {
+    let n = Network { stops: 3, ..with_notes("")? }
+    let p: Vec<u32> = [LOW.param, 0, 0, n.list, 0, 16, 32, n.flags, WAIT_LOOPS, TIMER]
+    for k in 0..SHAVES { p.push(slice(k)) }
+    let give = said('L', p, [76])
+    provide { Replay([give.clone(), said('C', [LOW.payload, OP_NET, 3], [OK]), said('D', [LOW.result, 20], [3, 0, 100, 250, 999])]) } {
+        assert run_net(n)? == [100, 250, 999]
+        assert Told.verdict() == ""
+    }
+    // then where every SHAVE is, why it stopped if it did, and its registers
+    let late: Vec<Exchange> = [give.clone(), said('C', [LOW.payload, OP_NET, 3], [E_TIMEOUT]), said('D', [LOW.result, 8], [2, 0x805])]
+    let words = "the network did not stop in time after stop 2; still running: SHAVE 0, 2, 11"
+    for k in 0..SHAVES {
+        late.push(said('P', [shave(k) + PC], [slice(k) + 0x120 + k]))
+        late.push(said('P', [shave(k) + HALT_REASON], [0x1000 + k]))
+        late.push(said('C', [LOW.payload, OP_GET_REGS, k], [OK]))
+        late.push(said('D', [LOW.result, 128], Vec.filled<u32>(32, 0xAB + k)))
+        let value = std.text.fmt_hex_u64(0xAB + k.to_u64(), 1)
+        words.push("\n  SHAVE $k: 0x${std.text.fmt_hex_u64(0x120 + k.to_u64(), 1)} behind its first program, reason 0x${std.text.fmt_hex_u64(0x1000 + k.to_u64(), 1)}, i0 to i31: ${std.text.join([value.clone() for _ in 0..32u32], " ")}")
+    }
+    provide { Replay(late) } {
+        assert why(try run_net(n)) == words
+        assert Told.verdict() == ""
+    }
+    provide { Replay([give, said('C', [LOW.payload, OP_NET, 3], [E_ARG])]) } { assert why(try run_net(n)) == "running the network: refused argument" }
+}
+
+test "every answer of the LEON program has its own words" {
+    let seen: Vec<str> = []
+    for code in [OK, 0xE001, 0xE002, 0xE003, 0xE004, 0xE005, 0xE006, 0xE007, 0xE008, 0xBAD0_BAD0] {
+        let words = answer_text(code)
+        assert !words.starts_with("unknown answer") && !seen.contains(words)
+        seen.push(words)
+    }
+    assert answer_text(0xE009) == "unknown answer 0x0000e009"
+}

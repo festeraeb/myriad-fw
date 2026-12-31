@@ -2,7 +2,7 @@
 //! again; what lies between them needs room for one strip only. Neighbouring strips overlap by the rows the windows need,
 //! and that work is done twice. [`choose`] looks for the strips with the least of it.
 
-use crate::compile::{arrange, cycles, layout, lives, never_negative, place, shapes, Layout, NoRoom, Options, Ranges, Step, Store};
+use crate::compile::{arrange, cycles, from_pools, layout, lives, never_negative, place, shapes, Layout, NoRoom, Options, Ranges, Step, Store};
 use crate::kernels::Programs;
 use crate::net::{Net, Op};
 use crate::plan::R;
@@ -13,16 +13,24 @@ use std::ops::Range;
 fn rows_needed(s: &Step, r: (i64, i64), height: usize) -> (i64, i64) {
     let a = s.win.top + r.0 * s.win.sh as i64;
     let b = s.win.top + (r.1 - 1) * s.win.sh as i64 + s.win.kh as i64;
-    (a.max(0), b.min(height as i64))
+    // a window that sees nothing but the border still gets one row to lie beside
+    let a = a.clamp(0, height as i64 - 1);
+    (a, b.clamp(a + 1, height as i64))
 }
 
 /// Compute steps `a..=b` in `n` strips of rows. What is only used between them gets small stores, one per strip.
 pub(crate) fn cut(stores: &mut Vec<Store>, steps: &mut Vec<Step>, a: usize, b: usize, n: usize) -> R<()> {
+    if n == 0 {
+        return Err("layers in 0 strips".into());
+    }
     let last = steps[b].dst;
     let height = stores[last].shape.h;
+    if n > height {
+        return Err("a strip without rows".into());
+    }
     let inside = |s: usize| s != last && steps[a..=b].iter().any(|x| x.dst == s);
-    if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src) || k < a && inside(x.dst)) {
-        return Err("a tensor inside the strips is read behind them, or a part of it was computed before them".into());
+    if steps.iter().enumerate().any(|(k, x)| k > b && inside(x.src) || (k < a || k > b) && inside(x.dst)) {
+        return Err("a tensor inside the strips is read behind them, or a part of it is computed before or behind them".into());
     }
     let mut new = vec![];
     for k in 0..n {
@@ -132,17 +140,22 @@ fn groups(net: &Net, stores: &[Store], steps: &[Step], space: &Space) -> R<Vec<G
         let Some((before, _)) = best[from] else { continue };
         for to in from..steps.len() {
             let mut found = None;
+            let reason = |e: &str| format!("{} to {}: {e}", net.layers[steps[from].layer].name, net.layers[steps[to].layer].name);
             let one = if from == to { try_group(net, stores, steps, (from, to, 1), space) } else { Err(String::new()) };
             if let Ok(c) = one {
                 found = Some((before + c, (from, to, 1)));
             } else {
+                // one row cannot be divided: this is the reason if there is no other
+                if let (Err(e), true, 1) = (&one, why.is_empty() && from == to, steps[to].out.h) {
+                    why = reason(e);
+                }
                 // the more strips, the less memory, and the more is computed twice
                 let (mut low, mut high) = (1, steps[to].out.h.min(MOST));
                 if high > 1 {
                     match try_group(net, stores, steps, (from, to, high), space) {
                         Ok(c) => found = Some((before + c, (from, to, high))),
                         Err(e) => {
-                            why = format!("{} to {}: {e}", net.layers[steps[from].layer].name, net.layers[steps[to].layer].name);
+                            why = reason(&e);
                             continue;
                         }
                     }
@@ -179,7 +192,7 @@ pub(crate) fn choose(net: &Net, ranges: &Ranges, programs: &Programs, o: &Option
     // only a max pool writes bytes, and only convolutions read them; nothing in them is below zero
     let (whole, plain) = arrange(net, ranges, o)?;
     let small: Vec<String> = plain.iter().filter(|s| matches!(net.layers[s.layer].op, Op::MaxPool(_)) && never_negative(net, net.layers[s.layer].inputs[0])).map(|s| s.dst).filter(|&t| {
-        whole[t].border == [0; 4] && plain.iter().filter(|s| s.src == t).all(|s| matches!(net.layers[s.layer].op, Op::Conv { depthwise: false, .. }))
+        whole[t].border == [0; 4] && from_pools(net, &plain, t) && plain.iter().filter(|s| s.src == t).all(|s| matches!(net.layers[s.layer].op, Op::Conv { depthwise: false, .. }))
     }).map(|t| whole[t].name.clone()).collect();
     // one set of such tensors: what it costs, and all that belongs to it
     let with = |set: u32| -> R<(u64, Found)> {

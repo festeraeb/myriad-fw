@@ -1,0 +1,177 @@
+/// What the numbers of a network say: the likeliest classes of a picture, or the things in it with a box around each.
+/// The facts for this come with the network, as notes: `class NAME` for every class in the order of the channels. A network
+/// that finds things has besides `bar SCORE` for every class, `stride PIXELS` from cell to cell, `box exp UNIT` or
+/// `box relu UNIT`, and `overlap SHARE`. A cell then holds one number per class (its sigmoid is the score) and four numbers v:
+/// the box reaches from the middle of the cell e^v (or v, at least 0) times UNIT pixels to the left, the top, the right and
+/// the bottom.
+namespace shave12
+
+pub shareable extern service Libm {
+    /// The standard library has its own `exp`, which now and then differs in the last bit from the one the Rust tool calls.
+    fn exp(x: f32) -> f32 = "expf"
+}
+
+@derive(Copy, std.Eq)
+pub struct Found {
+    pub class: u64
+    /// 0 to 1.
+    pub score: f32
+    /// Left, top, right, bottom in pixels of the network's input. Nothing when the network names the whole picture.
+    pub area: Option<[f32; 4]>
+}
+
+struct Boxes { bars: Vec<f32>, stride: f32, exp: bool, unit: f32, overlap: f32 }
+
+pub struct Reader {
+    /// Empty: the classes have no names, only numbers.
+    priv names: Vec<str>
+    priv out: Tensor
+    /// Columns and rows of the picture.
+    priv size: [f32; 2]
+    priv boxes: Option<Boxes>
+}
+
+/// Classes that are named when the network looks at the whole picture.
+const BEST: u64 = 3
+
+pub fn Reader.new(n: Network) -> Reader fails { Trouble } {
+    let names = n.all("class")
+    let boxes: Option<Boxes> = if n.note("box") is .Some(text) { .Some(boxes(n, names.len(), text)?) } else { .None }
+    if boxes.is_none() && names.len() != n.output.count() { names = [] }
+    Reader { names: names, out: n.output, size: [n.input.w.to_f32(), n.input.h.to_f32()], boxes: boxes }
+}
+
+fn boxes(n: Network, classes: u64, text: str) -> Boxes fails { Trouble } {
+    let .Some((kind, unit)) = in_two(text, " ") else { fail Trouble { text: "the network has no unit for its boxes" } }
+    let bars: Vec<f32> = []
+    for t in n.all("bar") { bars.push(note_number("bar", t)?) }
+    if classes == 0 || bars.len() != classes || n.output.c != classes + 4 || (kind != "exp" && kind != "relu") {
+        let have = "$classes classes, ${bars.len()} bars, ${n.output.c} numbers for a cell, box $text"
+        fail Trouble { text: "$have: this does not fit together" }
+    }
+    Boxes { bars: bars, stride: n.number("stride")?, exp: kind == "exp", unit: note_number("box", unit)?, overlap: n.number("overlap")? }
+}
+
+fn note_number(key: str, text: str) -> f32 fails { Trouble } {
+    let v: Option<f32> = try { std.num.parse_f32(text)? }
+    if v is .Some(x) && x.is_finite() { return x }
+    fail Trouble { text: "the network says \"$key $text\"" }
+}
+
+fn Network.number(n: Network, key: str) -> f32 fails { Trouble } {
+    let .Some(text) = n.note(key) else { fail Trouble { text: "the network has no \"$key\"" } }
+    note_number(key, text)?
+}
+
+/// Numbers of different classes.
+pub fn Reader.classes(r: Reader) -> u64 { if r.names.is_empty() { r.out.count() } else { r.names.len() } }
+
+pub fn Reader.name(r: Reader, class: u64) -> str { if r.names.is_empty() { "$class" } else { r.names[class].clone() } }
+
+/// From the output (channel, row, column) to what it says, the surest first.
+pub fn Reader.read(r: Reader, y: [f32]) -> Vec<Found> needs { Libm } {
+    let .Some(b) = r.boxes else {
+        // one class has no other to be compared with: its sigmoid, as in a cell
+        if y.len == 1 { return [Found { class: 0, score: sigmoid(y[0]), area: .None }] }
+        let found = likely(y)
+        found.sort_by { p, q => rank(q.score).cmp(rank(p.score)) }
+        found.truncate(BEST)
+        return found
+    }
+    let found = r.cells(b, y)
+    found.sort_by { p, q => rank(q.score).cmp(rank(p.score)) }
+    once(found, b.overlap)
+}
+
+/// Several looks at one picture as one: boxes in its pixels, and whether the edge of a look cut the thing off. What is cut off and
+/// lies in a box of the same class that is not, is that thing: it leaves its score, if that is higher.
+pub fn Reader.join(r: Reader, looks: [(Found, bool)]) -> Vec<Found> {
+    let found = [f for (f, cut) in looks if !cut]
+    let whole = found.len()
+    for (f, cut) in looks {
+        if !cut { continue }
+        match home_of(f, found.view_of()[..whole]) {
+            .Some(k) => { found[k].score = found[k].score.max(f.score) }
+            .None => found.push(f)
+        }
+    }
+    found.sort_by { p, q => rank(q.score).cmp(rank(p.score)) }
+    once(found, if r.boxes is .Some(b) { b.overlap } else { 1.0 })
+}
+
+/// The first box of its class that holds most of it.
+fn home_of(f: Found, whole: [Found]) -> Option<u64> {
+    for k in 0..whole.len {
+        if whole[k].class == f.class && whole[k].area is .Some(w) && f.area is .Some(a) && inside(a, w) > 0.7 { return .Some(k) }
+    }
+    .None
+}
+
+/// Of boxes with the same name that lie on each other only the surest stays. The surest come first.
+fn once(found: [Found], most: f32) -> Vec<Found> {
+    let kept: Vec<Found> = []
+    for f in found { if !again(kept, f, most) { kept.push(f) } }
+    kept
+}
+
+fn sigmoid(x: f32) -> f32 needs { Libm } { 1.0 / (1.0 + Libm.exp(-x)) }
+
+/// Every class with its share of the whole.
+fn likely(y: [f32]) -> Vec<Found> needs { Libm } {
+    let top = -std.f32.INFINITY
+    for x in y { top = top.max(x) }
+    let e = [Libm.exp(x - top) for x in y]
+    let sum: f32 = 0.0
+    for x in e { sum += x }
+    [Found { class: k, score: e[k] / sum, area: .None } for k in 0..e.len()]
+}
+
+fn Reader.cells(r: Reader, b: Boxes, y: [f32]) -> Vec<Found> needs { Libm } {
+    let n = r.names.len()
+    let cells = r.out.h * r.out.w
+    let found: Vec<Found> = []
+    for cell in 0..cells {
+        let middle = [((cell % r.out.w).to_f32() + 0.5) * b.stride, ((cell / r.out.w).to_f32() + 0.5) * b.stride]
+        for class in 0..n {
+            let score = sigmoid(y[class * cells + cell])
+            // a value that is not a number never reaches a bar
+            if !(score >= b.bars[class]) { continue }
+            let area = [0.0f32, 0.0, 0.0, 0.0]
+            for k in 0u64..4 {
+                let v = y[(n + k) * cells + cell]
+                let far = b.unit * if b.exp { Libm.exp(v) } else { v.max(0.0) }
+                area[k] = (middle[k % 2] + if k < 2 { -far } else { far }).clamp(0.0, r.size[k % 2])
+            }
+            found.push(Found { class: class, score: score, area: .Some(area) })
+        }
+    }
+    found
+}
+
+/// Is there a thing of this name in nearly the same place?
+fn again(kept: [Found], f: Found, most: f32) -> bool {
+    for k in kept {
+        if k.class == f.class && k.area is .Some(a) && f.area is .Some(b) && overlap(a, b) > most { return true }
+    }
+    false
+}
+
+fn common(a: [f32; 4], b: [f32; 4]) -> f32 { area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]) }
+
+/// How much of box `a` lies in box `b`.
+fn inside(a: [f32; 4], b: [f32; 4]) -> f32 { common(a, b) / area(a).max(std.f32.MIN_POSITIVE) }
+
+/// Common area of two boxes divided by the area of both together.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let both = common(a, b)
+    // the smallest normal number, in place of a division by 0
+    both / (area(a) + area(b) - both).max(std.f32.MIN_POSITIVE)
+}
+
+fn area(a: [f32; 4]) -> f32 { (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0) }
+
+/// The place of a number among all of them, those that are not a number at both ends: the order of Rust's `total_cmp`.
+fn rank(x: f32) -> i32 {
+    let bits = x.to_bits().to_i32()
+    if bits < 0 { bits ^ 0x7FFF_FFFF } else { bits }
+}

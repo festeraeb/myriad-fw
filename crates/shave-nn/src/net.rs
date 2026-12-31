@@ -241,6 +241,9 @@ impl<'a> Build<'a> {
                     return Err(format!("{}: {o} x {i} channels in {groups} groups on {} inputs is not supported", n.name, s.c));
                 }
                 let bias = if n.inputs.get(2).is_some_and(|x| !x.is_empty()) { self.constant(n, 2)?.data.clone() } else { vec![0.0; o] };
+                if o > 0 && w.data.is_empty() {
+                    return Err(format!("{}: weights of size {:?}", n.name, w.dims));
+                }
                 if bias.len() != o || w.data.len() != o * i * kh * kw {
                     return Err(format!("{}: {} weights and {} numbers to add for {o} channels", n.name, w.data.len(), bias.len()));
                 }
@@ -264,7 +267,7 @@ impl<'a> Build<'a> {
                 }
                 self.alias(n, id, None);
             }
-            "Add" if self.is_constant(n, 1) || self.is_constant(n, 0) => {
+            "Add" if n.inputs.len() == 2 && (self.is_constant(n, 1) || self.is_constant(n, 0)) => {
                 let mut n = n.clone();
                 if self.is_constant(&n, 0) {
                     n.inputs.swap(0, 1);
@@ -329,7 +332,10 @@ impl<'a> Build<'a> {
                 }
             }
             "Concat" => {
-                let inputs: Vec<usize> = (0..n.inputs.len().max(1)).map(|k| self.id(n, k)).collect::<R<_>>()?;
+                if n.inputs.is_empty() {
+                    return Err(format!("{}: nothing to join", n.name));
+                }
+                let inputs: Vec<usize> = (0..n.inputs.len()).map(|k| self.id(n, k)).collect::<R<_>>()?;
                 let s: Vec<Shape> = inputs.iter().map(|&i| self.net.tensors[i].1).collect();
                 let rank = self.sizes[&n.inputs[0]].len();
                 if ![1, 1 - rank as i64].contains(&n.int("axis", 1)) || s.iter().any(|x| (x.h, x.w) != (s[0].h, s[0].w)) {
@@ -470,6 +476,10 @@ impl Net {
             outputs.push(id.ok_or(format!("output {out} is not computed"))?);
         }
         b.net.output = *outputs.first().ok_or("the network has no output")?;
+        // the chip's answer is what the last layer computes
+        if b.net.layers.last().map(|l| l.output) != Some(b.net.output) {
+            return Err(format!("the output {} is not what the last layer computes", g2.outputs.join(", ")));
+        }
         if outputs.iter().chain(&b.soft).any(|&o| o != b.net.output) {
             return Err(format!("the network has more than one output ({}); only one is supported", g2.outputs.join(", ")));
         }

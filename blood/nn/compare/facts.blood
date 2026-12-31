@@ -1,0 +1,131 @@
+/// What the commands `net` and `ranges` do not show, as text with checksums; compare/rust prints the same.
+namespace facts
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.Libm, Libm } {
+        try {
+            act(std.os.args())?
+            0
+        } catch {
+            text.Trouble { text } => { std.sys.Stdio.eprintln("Error: \"$text\""); 1 }
+            _ => { std.sys.Stdio.eprintln("Error: something else"); 2 }
+        }
+    }
+}
+
+extern service Libm {
+    fn log2f(x: f32) -> f32 = "log2f"
+    fn exp2f(x: f32) -> f32 = "exp2f"
+}
+
+const START: u64 = 0xcbf2_9ce4_8422_2325
+
+/// FNV-1a over 32-bit words.
+@overflow(wrap)
+fn mix(h: u64, word: u32) -> u64 { (h ^ word.to_u64()) * 0x100_0000_01b3 }
+
+fn hex(h: u64) -> str { std.text.fmt_hex_u64(h, 16) }
+
+/// All kinds of "not a number" count as the same.
+fn word(v: f32) -> u32 { if v != v { 0x7FC0_0000 } else { v.to_bits() } }
+
+fn bits(x: [f32]) -> str {
+    let h = START
+    for v in x { h = mix(h, word(v)) }
+    hex(h)
+}
+
+fn bytes(x: [u8]) -> str {
+    let h = START
+    for v in x { h = mix(h, v.to_u32()) }
+    hex(h)
+}
+
+fn layers(n: net.Net) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for l in n.layers {
+        if l.op is .Conv(c) {
+            let (lo, hi) = (std.text.fmt_hex_u64(c.lo.to_bits().to_u64(), 8), std.text.fmt_hex_u64(c.hi.to_bits().to_u64(), 8))
+            say("layer ${l.name} weights ${bits(c.weights)} bias ${bits(c.bias)} from $lo to $hi")?
+        } else { say("layer ${l.name}")? }
+    }
+}
+
+fn say(t: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$t\n")? }
+
+fn list(t: str) -> Vec<f32> fails { std.Malformed } { [std.num.parse_f32(x)? for x in t.split(",")] }
+
+fn act(args: [str]) needs { std.sys.Fs, std.sys.Stdio, net.Libm, Libm } fails { text.Trouble, std.sys.IoError, std.Malformed, std.Overflow } {
+    match (if args.is_empty() { "" } else { args[0] }, args.len()) {
+        ("net", 5) => {
+            let n = net.Net.from_onnx(onnx.read(folder.read(args[1])?)?)?
+            layers(n)?
+            let all = n.run(folder.floats(args[2])?)?
+            for k in 0..all.len() {
+                let (name, s) = n.tensors[k]
+                say("tensor $name ${s.c}x${s.h}x${s.w} ${bits(all[k])}")?
+            }
+            say("softmax ${bits(net.softmax(all[n.output]))}")?
+            try {
+                n.take_bytes(list(args[3])?, list(args[4])?)?
+                layers(n)?
+            } catch { text.Trouble { text } => say("bytes: $text")?, _ => ? }
+        }
+        ("folder", 3) => pictures(folder.Folder.open(args[1])?, std.num.parse_u64(args[2])?)?
+        ("texts", 2) => {
+            let e = std.num.parse_u64(args[1])?.to_u32()
+            let h = START
+            for k in 0u32..1 << 23 {
+                let t: [u8] = text.number(std.f32.from_bits(e << 23 | k))
+                for b in t { h = mix(h, b.to_u32()) }
+            }
+            say("texts $e ${hex(h)}")?
+        }
+        ("functions", 2) => functions(std.num.parse_u64(args[1])?.to_u32())?
+        ("parse", 2) => {
+            for l in std.sys.Fs.read_text(args[1])?.lines() {
+                let v: Option<f32> = try std.num.parse_f32(l)
+                if v is .Some(v) { say("${std.text.fmt_hex_u64(word(v).to_u64(), 8)} $l")? } else { say("no $l")? }
+            }
+        }
+        _ => fail text.Trouble { text: "facts net | folder | texts | functions | parse" }
+    }
+}
+
+/// What is in a folder, and its first `n` pictures.
+fn pictures(f: folder.Folder, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails { text.Trouble, std.sys.IoError } {
+    layers(f.net)?
+    say("labels ${f.labels}\nclasses ${quoted(f.classes)}")?
+    for (k, v) in f.notes { say("note $k $v")? }
+    let (s, one) = (folder.Score {}, folder.Score {})
+    for k in 0..n {
+        let (x, p, want) = (f.input(k)?, f.picture(k)?, f.output(k)?)
+        let all = f.float.run(x)?
+        let y = all[f.float.output].clone()
+        say("picture $k ${bytes(p)} ${bits(f.unit(p))} ${bits(y)} top ${folder.top(y)}")?
+        let label = f.labels.get_cloned(k)
+        if k % 2 == 0 { s.add(y, want, label) } else { one.add(y, want, label) }
+    }
+    s.join(one)
+    say("score ${s.pictures} ${std.text.fmt_hex_u64(s.largest_difference.to_bits().to_u64(), 8)} ${s.same_class} ${s.right_class}")?
+}
+
+fn quoted(all: [str]) -> str { "[${std.text.join(["\"$x\"" for x in all], ", ")}]" }
+
+/// Checksums of the C library's functions, which must be Rust's, and how often Blood's own differ from them.
+fn functions(e: u32) needs { std.sys.Stdio, net.Libm, Libm } fails { std.sys.IoError } {
+    let (exp, log2, exp2) = (START, START, START)
+    let (a, b, c, floors): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for k in 0u32..1 << 23 {
+        let x = std.f32.from_bits(e << 23 | k)
+        let (u, v, w) = (net.Libm.expf(x), Libm.log2f(x), Libm.exp2f(x))
+        exp = mix(exp, word(u))
+        log2 = mix(log2, word(v))
+        exp2 = mix(exp2, word(w))
+        if word(std.f32.exp(x)) != word(u) { a += 1 }
+        if word(std.f32.log2(x)) != word(v) { b += 1 }
+        if word(std.f32.exp2(x)) != word(w) { c += 1 }
+        if word(std.f32.floor(std.f32.log2(x))) != word(std.f32.floor(v)) { floors += 1 }
+    }
+    say("functions $e exp ${hex(exp)} log2 ${hex(log2)} exp2 ${hex(exp2)}")?
+    std.sys.Stdio.eprintln("own functions $e: exp differs $a times, log2 $b, exp2 $c, the floor of log2 $floors")
+}

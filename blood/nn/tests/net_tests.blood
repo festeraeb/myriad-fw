@@ -1,0 +1,239 @@
+/// Small networks put together in memory, with answers worked out by hand.
+namespace net_tests
+
+fn constant(dims: [u64], data: [f32]) -> onnx.Tensor { onnx.Tensor { dims: dims.to_vec(), data: data.to_vec() } }
+
+/// A node named like its operation.
+fn node(op: str, inputs: [str], output: str) -> onnx.Node {
+    onnx.Node { op: op.clone(), name: op.clone(), inputs: [x.clone() for x in inputs], outputs: [output.clone()] }
+}
+
+fn onnx.Node.with(move n: onnx.Node, name: str, move a: onnx.Attribute) -> onnx.Node {
+    n.attributes.insert(name.clone(), a)
+    n
+}
+
+fn onnx.Node.with_ints(move n: onnx.Node, name: str, v: [i64]) -> onnx.Node { n.with(name, onnx.Attribute { ints: v.to_vec() }) }
+
+/// A network from "x", with `dims` channels, rows, columns, to "y".
+fn graph(dims: [u64], constants: [(str, onnx.Tensor)], nodes: [onnx.Node]) -> onnx.Graph {
+    let g = onnx.Graph { nodes: nodes.to_vec(), inputs: [("x", dims.to_vec())], outputs: ["y"] }
+    for (name, t) in constants { g.constants.insert(name.clone(), t.clone()) }
+    g
+}
+
+/// What `describe` says about the layers of a network, or why it is refused.
+fn layers(move g: onnx.Graph) -> str {
+    try {
+        let lines = net.Net.from_onnx(g)?.describe().lines()
+        std.text.join(lines.slice(1, lines.len() - 1), "\n")
+    } catch { text.Trouble { text } => text }
+}
+
+fn answer(move g: onnx.Graph, x: [f32]) -> Vec<f32> fails { text.Trouble } {
+    let n = net.Net.from_onnx(g)?
+    let all = n.run(x)?
+    all[n.output].clone()
+}
+
+test "what follows a convolution goes into it" {
+    // 2x + 1; the batch norm makes ((2x + 1) - 1) * 3 / sqrt(4) + 1 = 3x + 1 of it, the sum 3x + 3
+    let constants = [
+        ("w", constant([1, 1, 1, 1], [2.0])), ("b", constant([1], [1.0])), ("scale", constant([1], [3.0]))
+        ("variance", constant([1], [4.0])), ("two", constant([], [2.0])), ("most", constant([], [8.0]))
+    ]
+    let norm = node("BatchNormalization", ["c", "scale", "b", "b", "variance"], "n").with("epsilon", onnx.Attribute { f: 0.0 })
+    let nodes = [
+        node("Conv", ["x", "w", "b"], "c"), norm, node("Dropout", ["n"], "d"), node("Add", ["d", "two"], "s")
+        node("Clip", ["s", "", "most"], "k"), node("Relu", ["k"], "y")
+    ]
+    let g = graph([1, 1, 3], constants, nodes)
+    assert layers(g.clone()) == "1 = conv 1x1 step 1x1 pad 0 0 0 0 weights 1 clamp 0 8 of 0 -> 1x1x3"
+    assert answer(g, [1.0, 2.0, -5.0])? == [6.0, 8.0, 0.0]
+}
+
+test "outside the picture is 0" {
+    let nodes = [node("Conv", ["x", "w"], "y").with_ints("pads", [1, 1, 1, 1])]
+    let g = graph([1, 3, 3], [("w", constant([1, 1, 3, 3], Vec.filled(9, 1.0f32)))], nodes)
+    assert answer(g, Vec.filled(9, 1.0f32))? == [4.0, 6.0, 4.0, 6.0, 9.0, 6.0, 4.0, 6.0, 4.0]
+}
+
+test "every channel for itself" {
+    let nodes = [node("Conv", ["x", "w"], "y").with("group", onnx.Attribute { i: 2 })]
+    let g = graph([2, 1, 2], [("w", constant([2, 1, 1, 2], [1.0, 10.0, 2.0, 20.0]))], nodes)
+    assert layers(g.clone()) == "1 = depthwise 1x2 step 1x1 pad 0 0 0 0 weights 4 clamp -inf inf of 0 -> 2x1x1"
+    assert answer(g, [1.0, 2.0, 3.0, 4.0])? == [21.0, 86.0]
+}
+
+/// A pool with a window of 2 x 2 that goes on by 2, over 5 x 5.
+fn pool() -> onnx.Node { node("MaxPool", ["x"], "y").with_ints("kernel_shape", [2, 2]).with_ints("strides", [2, 2]) }
+
+test "borders" {
+    let says = [
+        ("", 0i64, "0 0 0 0 of 0 -> 1x2x2"), ("VALID", 0, "0 0 0 0 of 0 -> 1x2x2"), ("SAME_UPPER", 0, "0 0 1 1 of 0 -> 1x3x3")
+        ("SAME_LOWER", 0, "1 1 0 0 of 0 -> 1x3x3"), ("NOTSET", 1, "0 0 1 1 of 0 -> 1x3x3")
+    ]
+    for (kind, ceil, want) in says {
+        let n = pool().with("auto_pad", onnx.Attribute { s: kind.clone() }).with("ceil_mode", onnx.Attribute { i: ceil })
+        std.test.assert_eq(kind, layers(graph([1, 5, 5], [], [n])), "1 = maxpool 2x2 step 2x2 pad $want")
+    }
+}
+
+test "pools and joined channels" {
+    let nodes = [
+        node("MaxPool", ["x"], "a").with_ints("kernel_shape", [2, 2]), node("AveragePool", ["x"], "b").with_ints("kernel_shape", [2, 2])
+        node("GlobalAveragePool", ["x"], "c"), node("Concat", ["a", "b", "c"], "j"), node("Softmax", ["j"], "y")
+    ]
+    let n = net.Net.from_onnx(graph([1, 2, 2], [], nodes))?
+    assert n.describe().ends_with("4 = concat of 1 2 3 -> 3x1x1\noutput 4 softmax\n")
+    let all = n.run([1.0, 2.0, 3.0, 4.0])?
+    assert all[n.output] == [4.0, 2.5, 2.5]
+}
+
+test "a matrix product is a convolution over everything" {
+    // two inputs, three outputs: columns of the matrix, or its rows when it is turned
+    let (plain, turned) = (constant([2, 3], [1.0, 2.0, 3.0, 10.0, 20.0, 30.0]), constant([3, 2], [1.0, 10.0, 2.0, 20.0, 3.0, 30.0]))
+    let b = constant([3], [1.0, 1.0, 1.0])
+    let one = graph([2, 1, 1], [("w", plain), ("b", b.clone())], [node("Flatten", ["x"], "f"), node("Gemm", ["f", "w", "b"], "y")])
+    assert layers(one.clone()) == "1 = conv 1x1 step 1x1 pad 0 0 0 0 weights 6 clamp -inf inf of 0 -> 3x1x1"
+    assert answer(one, [1.0, 2.0])? == [22.0, 43.0, 64.0]
+    let gemm = node("Gemm", ["f", "w", "b"], "y").with("transB", onnx.Attribute { i: 1 }).with("alpha", onnx.Attribute { f: 2.0 }).with("beta", onnx.Attribute { f: 0.5 })
+    assert answer(graph([2, 1, 1], [("w", turned), ("b", b)], [node("Flatten", ["x"], "f"), gemm]), [1.0, 2.0])? == [42.5, 84.5, 126.5]
+}
+
+test "a reshaped constant" {
+    let size = onnx.Tensor { dims: [2], ints: [2, -1] }
+    let nodes = [node("Reshape", ["flat", "size"], "w"), node("Flatten", ["x"], "f"), node("MatMul", ["f", "w"], "y")]
+    let g = graph([2, 1, 1], [("flat", constant([4], [1.0, 2.0, 3.0, 4.0])), ("size", size)], nodes)
+    assert answer(g, [1.0, 10.0])? == [31.0, 42.0]
+}
+
+test "what is refused, and why" {
+    let two = [node("Relu", ["x"], "a"), node("Relu", ["a"], "y")]
+    assert layers(graph([1, 2, 2], [], two)) == "Relu (Relu) does not follow a convolution"
+    assert layers(graph([1, 2, 2], [], [node("Tanh", ["x"], "y")])) == "Tanh: operation Tanh is not supported"
+    assert layers(graph([1, 2, 2], [], [node("Identity", ["z"], "y")])) == "Identity (Identity): its input z is not computed by a layer we know"
+    assert layers(graph([1, 2, 2], [], [])) == "output y is not computed"
+    assert layers(graph([2, 2], [], [])) == "input of size [2, 2] instead of 1, channels, rows, columns"
+    let w = constant([1, 1, 3, 3], Vec.filled(9, 1.0f32))
+    let conv = node("Conv", ["x", "w", "b"], "y")
+    assert layers(graph([1, 2, 2], [("w", w.clone()), ("b", constant([1], [0.0]))], [conv.clone()])) == "Conv: window 3 is larger than its input 2"
+    assert layers(graph([1, 4, 4], [("w", w.clone()), ("b", constant([2], [0.0, 0.0]))], [conv.clone()])) == "Conv: 9 weights and 2 numbers to add for 1 channels"
+    assert layers(graph([2, 4, 4], [("w", w.clone())], [conv.clone()])) == "Conv: 1 x 1 channels in 1 groups on 2 inputs is not supported"
+    assert layers(graph([1, 4, 4], [("w", w)], [conv.with_ints("strides", [0, 1])])) == "Conv (Conv): b is not a constant"
+    assert layers(graph([1, 5, 5], [], [pool().with_ints("dilations", [2, 2])])) == "MaxPool: spread-out windows (dilations) are not supported"
+    assert layers(graph([1 << 40, 1 << 40, 1], [], [node("Identity", ["x"], "y")])) == "input of size [1099511627776, 1099511627776, 1]"
+    assert layers(graph([1, 0, 4], [], [node("Identity", ["x"], "y")])) == "input of size [1, 0, 4]"
+    // borders that make a picture of more numbers than anybody can work with
+    let far = node("MaxPool", ["x"], "y").with_ints("kernel_shape", [1, 1]).with_ints("pads", [65535, 65535, 0, 0])
+    assert layers(graph([1, 5, 5], [], [far])) == "y: 1x65540x65540 numbers"
+    assert layers(graph([1, 5, 5], [], [pool().with_ints("pads", [65536, 0, 0, 0])])) == "MaxPool: pads [65536, 0, 0, 0]"
+    assert layers(graph([1, 5, 5], [], [pool().with_ints("strides", [1, 65536])])) == "MaxPool: strides [1, 65536]"
+    assert layers(graph([1, 5, 5], [], [node("Concat", [], "y")])) == "Concat: nothing to join"
+    assert layers(graph([1, 5, 5], [], [onnx.Node { op: "Relu", name: "r", inputs: ["x"] }])) == "r (Relu): a node without an output"
+    let w = constant([1, 1, 1, 1], [1.0])
+    let conv = node("Conv", ["x", "w"], "y").with("group", onnx.Attribute { i: -1 })
+    assert layers(graph([1, 4, 4], [("w", w)], [conv])) == "Conv: 1 x 1 channels in 0 groups on 1 inputs is not supported"
+}
+
+test "the answer is what the last layer computes" {
+    assert layers(words("Conv x,W c; Conv c,V y", ["c"])) == "the output c is not what the last layer computes"
+    assert layers(words("Conv x,W c; Conv x,W d; Concat c,d y", ["c"])) == "the output c is not what the last layer computes"
+    assert layers(words("Identity x y", ["y"])) == "the output y is not what the last layer computes"
+}
+
+/// A network in a few words, one node each: `Op input,input output name=1,2 ..`; upper case letters are constants. The tests
+/// below are those of net.rs.
+fn words(source: str, outputs: [str]) -> onnx.Graph {
+    let g = graph([2, 1, 2], [
+        ("W", constant([2, 2, 1, 1], [1.0, 0.0, 0.0, 1.0])), ("V", constant([1, 2, 1, 1], [1.0, 10.0])), ("H", constant([1], [0.5]))
+        ("P", constant([2, 1, 1], [1.0, 2.0])), ("Q", constant([2], [1.0, 2.0])), ("ONE", constant([2], [1.0, 1.0]))
+        ("NIL", constant([2], [0.0, 0.0])), ("A", constant([], [0.0])), ("B", constant([], [1.0])), ("C", constant([], [2.0]))
+        ("D", constant([], [3.0])), ("M", constant([4, 1], [1.0, 1.0, 1.0, 1.0]))
+        ("S1", sizes([1, 2, 1, 2])), ("S2", sizes([1, 1, 2, 2])), ("S3", sizes([0, -1])), ("AX", sizes([-1, -2]))
+    ], [])
+    for line in source.split("; ") {
+        let w = line.split(" ")
+        let n = node(w[0], w[1].split(","), w[2])
+        for k in 3..w.len() {
+            let ints = [std.num.parse_i64(x) ?? 0 for x in w[k].split("=")[1].split(",")]
+            n.attributes.insert(w[k].split("=")[0].clone(), onnx.Attribute { i: ints[0], ints: ints.clone() })
+        }
+        g.nodes.push(n)
+    }
+    g.outputs = outputs.to_vec()
+    g
+}
+
+fn sizes(v: [i64]) -> onnx.Tensor { onnx.Tensor { dims: [v.len()], ints: v.to_vec() } }
+
+test "pieces are computed in the order of the file" {
+    let good: [(str, Vec<f32>); 10] = [
+        ("Conv x,W c; Relu c y", [0.0, 0.25, 2.0, 5.0]), ("Conv x,W c; Add c,H y", [-0.5, 0.75, 2.5, 5.5])
+        ("Conv x,W c; Add P,c y", [0.0, 1.25, 4.0, 7.0]), ("Conv x,W c; BatchNormalization c,Q,Q,NIL,ONE y", [0.0, 1.25, 6.0, 12.0])
+        ("Conv x,W c; Clip c,A,B r; Clip r,C,D y", [2.0, 2.0, 2.0, 2.0]), ("Conv x,W c; Clip c,A,D r; Clip r,B,C y", [1.0, 1.0, 2.0, 2.0])
+        ("Conv x,W c; Reshape c,S3 f; Reshape f,S1 g; Conv g,V y", [19.0, 50.25]), ("Conv x,W c; Flatten c f; Gemm f,M y", [6.25])
+        ("Conv x,W c; ReduceMean c m axes=-1,2; Conv m,V y", [34.625]), ("Conv x,W c; ReduceMean c,AX m keepdims=0; Conv m,W y", [-0.375, 3.5])
+    ]
+    for (source, want) in good {
+        let got = answer(words(source, ["y"]), [-1.0, 0.25, 2.0, 5.0])?
+        assert got.len() == want.len()
+        for k in 0..got.len() { if (got[k] - want[k]).abs() > 1e-3 { std.test.assert_eq(source, got[k], want[k]) } }
+    }
+}
+
+test "pieces in another order are refused" {
+    for (source, why) in [
+        ("Conv x,W c; Relu c r; Add r,H y", "Add (Add): after an activation it is not supported")
+        ("Conv x,W c; Relu c r; BatchNormalization r,Q,Q,NIL,ONE y", "BatchNormalization (BatchNormalization): after an activation it is not supported")
+        ("Conv x,W c; BatchNormalization c,Q,Q,NIL,H y", "BatchNormalization: not one number for each of 2 channels")
+        ("Conv x,W c; Add c,Q y", "Add: adds numbers of size [2] to 2 channels")
+        ("Conv x,W c; Identity c d; Relu d r; Concat r,c y", "Relu (Relu): its input is read by other nodes too")
+        ("Conv x,W c; ReduceMean c y axes=1", "ReduceMean: only an average of rows and columns is supported, not of [1]")
+        ("Conv x,W c; ReduceMean c y", "ReduceMean: only an average of rows and columns is supported, not of []")
+        ("Conv x,W c; ReduceMean c y axes=2,-5", "ReduceMean: axes [2, -5] of 4")
+        ("Conv x,W c; Clip c,D,B y", "Clip: from 3 to 1")
+        ("Conv x,W c; Reshape c,S2 r; MaxPool r y kernel_shape=1,1", "MaxPool (MaxPool): its input was reshaped from 2x1x2 to [1, 1, 2, 2]; only a matrix product or a softmax can follow")
+        ("Conv x,W c; Softmax c y axis=1", "Softmax: a softmax of [1, 2, 1, 2] along one axis; only of one list of numbers")
+        ("Conv x,W c; Flatten c f; Softmax f s; Gemm s,M y", "Gemm (Gemm): nothing can follow a softmax")
+        ("Conv x,W c; Gemm c,M y", "Gemm: a matrix product with inputs of size [1, 2, 1, 2]; only with one list of numbers")
+    ] {
+        std.test.assert_eq(source, layers(words(source, ["y"])), why)
+    }
+}
+
+test "more than one output only before and after the softmax" {
+    let soft = "Conv x,W c; Flatten c f; Softmax f s"
+    assert net.Net.from_onnx(words(soft, ["f", "s"]))?.softmax && net.Net.from_onnx(words(soft, ["s"]))?.softmax
+    assert layers(words("Conv x,W c; Conv c,V y", ["y", "c"])) == "the network has more than one output (y, c); only one is supported"
+    assert layers(words("Conv x,W c; Conv c,V y; Flatten c f; Softmax f s", ["y"])).starts_with("the network has more than one output (y)")
+}
+
+test "the network for the bytes of a picture gives the same" {
+    let w = constant([2, 2, 1, 1], [0.5, -1.0, 2.0, 0.25])
+    let float = net.Net.from_onnx(graph([2, 1, 2], [("w", w), ("b", constant([2], [1.0, -3.0]))], [node("Conv", ["x", "w", "b"], "y")]))?
+    let own = float.clone()
+    let (mean, scale): ([f32; 2], [f32; 2]) = ([100.0, 50.0], [0.5, 0.25])
+    own.take_bytes(mean, scale)?
+    let bytes: [f32; 4] = [0.0, 255.0, 30.0, 80.0]
+    let a = float.run([(bytes[k] - mean[k / 2]) * scale[k / 2] for k in 0u64..4])?
+    let b = own.run([v / 255.0 for v in bytes])?
+    for k in 0..4 { assert (a[1][k] - b[1][k]).abs() < 1e-4 }
+    assert layers(graph([1, 5, 5], [], [pool()])).starts_with("1 = maxpool")
+    let pooled = net.Net.from_onnx(graph([1, 5, 5], [], [pool()]))?
+    assert (try pooled.take_bytes([0.0], [1.0])).is_err()
+}
+
+test "zeros keep the sign they have in the Rust program" {
+    assert net.larger(0.0, -0.0).to_bits() == 0x8000_0000 && net.larger(-0.0, 0.0).to_bits() == 0
+    assert net.smaller(0.0, -0.0).to_bits() == 0x8000_0000 && net.smaller(-0.0, 0.0).to_bits() == 0
+    assert net.larger(std.f32.NAN, 1.0) == 1.0 && net.larger(1.0, std.f32.NAN) == 1.0
+    assert net.sum([-0.0, -0.0]).to_bits() == 0x8000_0000
+}
+
+test "softmax" {
+    provide { net.Libm } {
+        let y = net.softmax([1.0, 1.0, 1.0, 1.0])
+        assert y == [0.25, 0.25, 0.25, 0.25]
+    }
+}

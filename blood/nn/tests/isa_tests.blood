@@ -1,0 +1,50 @@
+namespace isa
+
+fn mistake(table: str) -> str { if (try Isa.parse(table)) is .Err(t) { t.text.clone() } else { "" } }
+
+test "the table has no mistake, and a mistake is named" {
+    assert mistake(data.ISA) == ""
+    for (table, want) in [
+        ("pair 1 vau cmu\npair x vau cmu", "2: pair code"), ("pair 1 vau cmo", "1: cmo"),
+        ("\n# only a remark\nvau.x vau 1 0", "3: not a table line"), ("vau.x vao 1 0 0x1833", "1: vao"),
+        ("vau.x vau 1 0 0x1833 vd@8", "1: vd@8"), ("vau.x vau 1 0 0x1833 vq@8+5", "1: vq@8+5"),
+        ("vau.x vau 4 0 0x1833", "1: size"), ("vau.x vau 1 0 0x18g3", "1: word"),
+        ("vau.x vau 1 0 0x1000033", "1: bits do not fit"), ("vau.x vau 1 0 0x0 vd@20+5", "1: bits do not fit"),
+        ("vau.x vau 1 0 0x133 vd@8+5", "1: bits do not fit"), ("vau.x vau 1 -1 0x33 vd@8+5", "1: latency"),
+    ] {
+        std.test.assert_eq(table, mistake(table), "instruction table, line $want")
+    }
+}
+
+test "names of the two load/store units" {
+    let (k, unit) = ISA.find("lsu1.ldi.32").get()?
+    assert ISA.forms[k].name == "lsu.ldi.32" && unit == .Lsu1
+    assert ISA.find("lsu0.ldi.32") == .Some((k, Unit.Lsu0))
+    assert ISA.find("lsu.ldi.32") == .None && ISA.find("lsu0") == .None && ISA.find("iau") == .None
+}
+
+test "every form reads back" {
+    let done: u64 = 0
+    for k in 0..ISA.forms.len() {
+        let units: Vec<Unit> = if ISA.forms[k].unit == .Lsu0 { [.Lsu0, .Lsu1] } else { [ISA.forms[k].unit] }
+        let taken = ones(8 + units[0].bits(ISA.forms[k].size)) - ISA.forms[k].fixed
+        for unit in units {
+            for bits in [0u64, 0xFF_FFFF_FFFF, 0x5A_5A5A_5A5A] {
+                let o = Op { form: k, unit, word: ISA.forms[k].word | bits & taken }
+                let code = encode([o])
+                std.test.assert_eq(ISA.forms[k].name, decode(code)?, (Packet.Ops([o]), code.len()))
+                done += 1
+            }
+        }
+    }
+    assert done > 3 * ISA.forms.len()
+}
+
+fn refusal(code: [u8]) -> str { if (try decode(code)) is .Err(t) { t.text.clone() } else { "" } }
+
+test "what the table does not know is refused" {
+    assert refusal([0x80]) == "unknown packet header 0x80" && refusal([0xC8, 0, 0]) == "unknown packet header 0xc8"
+    assert refusal([0x47, 0xFF, 0xFF]) == "unknown bru instruction, body 0xffff"
+    // a packet that is cut off, and one that names no unit
+    assert refusal([0x47, 0xFD]) == "no whole packet" && refusal([0x0F, 0, 0]) == "no whole packet"
+}

@@ -1,0 +1,257 @@
+/// Layers that are too large for the memory are computed in strips of rows, from a tensor that fits to one that fits
+/// again; what lies between them needs room for one strip only. Neighbouring strips overlap by the rows the windows need,
+/// and that work is done twice. `choose` looks for the strips with the least of it.
+namespace strips
+
+/// Some rows of a tensor: the first, and the one behind the last.
+@derive(Copy, Eq, Show)
+struct Rows { from: i64, to: i64 }
+
+/// Rows of an input of `height` rows that rows `r` of the output need.
+fn rows_needed(s: compile.Step, r: Rows, height: u64) -> Rows {
+    let step = s.win.sh.to_i64()
+    let (from, to) = (s.win.top + r.from * step, s.win.top + (r.to - 1) * step + s.win.kh.to_i64())
+    // a window that sees nothing but the border still gets one row to lie beside
+    let from = std.num.min(std.num.max(from, 0), height.to_i64() - 1)
+    Rows { from, to: std.num.min(std.num.max(to, from + 1), height.to_i64()) }
+}
+
+/// Compute steps `a` to `b` in `n` strips of rows. What is only used between them gets small stores, one per strip.
+pub fn cut(mut stores: Vec<compile.Store>, mut steps: Vec<compile.Step>, a: u64, b: u64, n: u64) fails { text.Trouble } {
+    if n == 0 { fail text.Trouble { text: "layers in 0 strips" } }
+    let last = steps[b].dst
+    let height = stores[last].shape.h
+    if n > height { fail text.Trouble { text: "a strip without rows" } }
+    let count = stores.len()
+    // stores that only steps a to b use
+    let inside = Vec.filled(count, false)
+    for s in steps.view_of()[a..b + 1] { inside[s.dst] = s.dst != last }
+    for k in 0..steps.len() {
+        if (k > b && inside[steps[k].src]) || ((k < a || k > b) && inside[steps[k].dst]) {
+            fail text.Trouble { text: "a tensor inside the strips is read behind them, or a part of it is computed before or behind them" }
+        }
+    }
+    let new: Vec<compile.Step> = []
+    for k in 0..n {
+        // the rows of every store that this strip needs, from the last step to the first
+        let need: Vec<Option<Rows>> = Vec.filled(count, .None)
+        need[last] = .Some(Rows { from: (height * k / n).to_i64(), to: (height * (k + 1) / n).to_i64() })
+        for j in 0..b + 1 - a {
+            let s = steps[b - j]
+            let r = need[s.dst] ?? fail text.Trouble { text: "a step inside the strips computes something that is not needed" }
+            let x = rows_needed(s, r, stores[s.src].shape.h)
+            let e = need[s.src] ?? x
+            need[s.src] = .Some(Rows { from: std.num.min(e.from, x.from), to: std.num.max(e.to, x.to) })
+        }
+        // where a store of the strip is, and its first row
+        let own = [(s, 0i64) for s in 0..count]
+        for s in 0..count {
+            let r = need[s] ?? continue
+            if !inside[s] { continue }
+            let t = stores[s].clone()
+            t.name = "${t.name} $k"
+            t.shape.h = (r.to - r.from).to_u64()
+            own[s] = (stores.len(), r.from)
+            stores.push(t)
+        }
+        for j in a..b + 1 {
+            let s = steps[j]
+            let r = need[s.dst] ?? continue
+            let ((src, above), (dst, first)) = (own[s.src], own[s.dst])
+            s.out.h = (r.to - r.from).to_u64()
+            s.to.1 = (r.from - first).to_u64()
+            s.row = r.from.to_u64()
+            s.win.top += r.from * s.win.sh.to_i64() - above
+            s.src = src
+            s.dst = dst
+            new.push(s)
+        }
+    }
+    let behind = steps.slice(b + 1, steps.len())
+    steps.truncate(a)
+    steps.append_move(new)
+    steps.append_move(behind)
+}
+
+/// Cycles a step costs besides its loops: 12 SHAVEs start and wait for the last.
+const PER_STEP: u64 = 600
+/// Most strips tried for a group.
+const MOST: u64 = 48
+
+/// Memory for tensors: its pieces, all of it, and the longest piece.
+struct Space { rooms: Vec<(u64, u64)>, all: u64, piece: u64 }
+
+/// `rooms` without their first `less` bytes.
+fn Space.new(rooms: [(u64, u64)], less: u64) -> Space {
+    let s = Space { rooms: [], all: 0, piece: 0 }
+    let taken: u64 = 0
+    for (first, to) in rooms {
+        let from = std.num.min(first + less - taken, to)
+        taken += from - first
+        if from == to { continue }
+        s.rooms.push((from, to))
+        s.all += to - from
+        s.piece = std.num.max(s.piece, to - from)
+    }
+    s
+}
+
+/// Whether everything that is there during the steps from `from` to before `to` finds a place.
+fn Space.holds(space: Space, move stores: Vec<compile.Store>, from: u64, to: u64) fails { text.Trouble } {
+    stores.retain({ t => t.life.used() && t.life.first < to && t.life.last >= from })
+    for k in from..to {
+        let (all, most): (u64, u64) = (0, 0)
+        for t in stores {
+            if t.life.first > k || t.life.last < k { continue }
+            all += t.size
+            most = std.num.max(most, t.size)
+        }
+        if most > space.piece || all > space.all {
+            fail text.Trouble { text: "$all bytes of tensors, ${space.all} bytes of memory, ${space.piece} of them in one piece" }
+        }
+    }
+    compile.place(mut stores, space.rooms)?
+}
+
+fn cost(n: net.Net, steps: [compile.Step]) -> u64 {
+    let all: u64 = 0
+    for s in steps { all += compile.cycles(n, s) + PER_STEP }
+    all
+}
+
+/// Steps computed together: first and last, and the number of strips; with 1 it is one step over a whole tensor.
+@derive(Copy)
+struct Group { from: u64, to: u64, strips: u64 }
+
+/// Cycles of the steps of a group, if they fit into `space` by themselves.
+fn try_group(n: net.Net, stores: [compile.Store], steps: [compile.Step], g: Group, space: Space) -> u64 fails { text.Trouble } {
+    let (t, s) = (stores.to_vec(), steps.to_vec())
+    if g.strips > 1 {
+        cut(mut t, mut s, g.from, g.to, g.strips)?
+        // strips need other borders than the whole tensors
+        for x in mut t { x.border = compile.Border {} }
+        compile.shapes(n, mut t, s)?
+        compile.lives(mut t, s)
+    }
+    let end = g.from + g.strips * (g.to + 1 - g.from)
+    space.holds(t, g.from, end)?
+    cost(n, s.view_of()[g.from..end])
+}
+
+/// The steps `from` to `to` in as few strips as fit into `space`, with their cycles. Nothing if even many strips do not
+/// fit; `why` says then what is missing.
+fn fewest(n: net.Net, stores: [compile.Store], steps: [compile.Step], from: u64, to: u64, space: Space, mut why: str) -> Option<(u64, Group)> {
+    if from == to {
+        let whole = Group { from, to, strips: 1 }
+        match try try_group(n, stores, steps, whole, space) {
+            .Ok(c) => return .Some((c, whole))
+            // one row cannot be divided: this is the reason if there is no other
+            .Err(t) => if why == "" && steps[to].out.h == 1 { why = reason(n, steps, from, to, t) }
+        }
+    }
+    // the more strips, the less memory, and the more is computed twice
+    let (low, high) = (1u64, std.num.min(steps[to].out.h, MOST))
+    if high < 2 { return .None }
+    let cost = try_group(n, stores, steps, Group { from, to, strips: high }, space) catch { t => {
+        why = reason(n, steps, from, to, t)
+        return .None
+    } }
+    while high > low + 1 {
+        let middle = (low + high) / 2
+        if (try try_group(n, stores, steps, Group { from, to, strips: middle }, space)) is .Ok(c) {
+            high = middle
+            cost = c
+        } else { low = middle }
+    }
+    .Some((cost, Group { from, to, strips: high }))
+}
+
+fn reason(n: net.Net, steps: [compile.Step], from: u64, to: u64, t: text.Trouble) -> str {
+    "${n.layers[steps[from].layer].name} to ${n.layers[steps[to].layer].name}: ${t.text}"
+}
+
+/// The groups that cover all steps for the least cycles, where each fits into `space` by itself.
+fn groups(n: net.Net, stores: [compile.Store], steps: [compile.Step], space: Space) -> Vec<Group> fails { text.Trouble } {
+    // for the first k steps: cycles, and the group they end with
+    let best: Vec<Option<(u64, Group)>> = Vec.filled(steps.len() + 1, .None)
+    best[0] = .Some((0, Group { from: 0, to: 0, strips: 0 }))
+    let why = ""
+    for from in 0..steps.len() {
+        let (before, _) = best[from] ?? continue
+        for to in from..steps.len() {
+            let (cost, group) = fewest(n, stores, steps, from, to, space, mut why) ?? continue
+            if best[to + 1] is .Some(b) && b.0 <= before + cost { continue }
+            best[to + 1] = .Some((before + cost, group))
+        }
+    }
+    let list: Vec<Group> = []
+    let k = steps.len()
+    while k > 0 {
+        let (_, g) = best[k] ?? fail text.Trouble { text: "no strips help, $why" }
+        list.push(g)
+        k = g.from
+    }
+    list.reverse()
+    list
+}
+
+/// Strips (and tensors of 1 byte per value) with which everything fits, for the least work.
+pub fn choose(n: net.Net, ranges: compile.Ranges, mut programs: kernels.Programs, o: compile.Options) -> compile.Plan fails { text.Trouble } {
+    // only a max pool writes bytes, and only convolutions read them; nothing in them is below zero
+    let (stores, steps) = compile.arrange(n, ranges, o)?
+    let small: Vec<str> = []
+    for s in steps {
+        let l = n.layers[s.layer]
+        if !(l.op is .MaxPool(_)) || !compile.never_negative(n, l.inputs[0]) || stores[s.dst].border.any() { continue }
+        let readers = [n.layers[r.layer].op.reads_bytes() for r in steps if r.src == s.dst]
+        if readers.all({ r => r }) && compile.from_pools(n, steps, s.dst) { small.push(stores[s.dst].name.clone()) }
+    }
+    // every set of up to four such tensors
+    let best: Option<(u64, compile.Plan)> = .None
+    let why = ""
+    let count = std.num.min(small.len(), 4)
+    for set in 0u64..1 << count {
+        let bytes = [small[k].clone() for k in 0..count if set >> k & 1 != 0]
+        let p = try_with(n, ranges, mut programs, compile.Options { bytes, ..o.clone() }) catch {
+            text.Trouble { text } => {
+                why = text
+                continue
+            }
+        }
+        if set == 0 && p.options.strips.is_empty() { return p }
+        // values of 1 byte are less exact: they must save a twentieth of the work
+        let c = cost(n, p.steps)
+        let c = c + c / 20 * p.options.bytes.len()
+        // the first of equal ones
+        if best is .Some(b) && b.0 <= c { continue }
+        best = .Some((c, p))
+    }
+    let (_, p) = best ?? fail text.Trouble { text: "the network does not fit: $why" }
+    p
+}
+
+fn net.Op.reads_bytes(op: net.Op) -> bool { if op is .Conv(c) { !c.depthwise } else { false } }
+
+/// Strips for `o`, and the plan they lead to.
+fn try_with(n: net.Net, ranges: compile.Ranges, mut programs: kernels.Programs, move o: compile.Options) -> compile.Plan fails { text.Trouble } {
+    let (stores, steps) = compile.arrange(n, ranges, o)?
+    let rooms = compile.layout(n, o, mut programs, stores, steps)?.rooms
+    let why = ""
+    for round in 0u64..12 {
+        let all: u64 = 0
+        for (from, to) in rooms { all += to - from }
+        let list = groups(n, stores, steps, Space.new(rooms, all * round / 64)) catch { text.Trouble { text } =>
+            fail text.Trouble { text: if why == "" { text } else { why } }
+        }
+        o.strips = [(n.layers[steps[g.from].layer].name.clone(), n.layers[steps[g.to].layer].name.clone(), g.strips) for g in list if g.strips > 1]
+        let (t, s) = compile.arrange(n, ranges, o)?
+        let layout = compile.layout(n, o, mut programs, t, s)?
+        // the work list of the strips takes room too; and where the groups do not fit to each other, less room helps
+        rooms = layout.rooms.clone()
+        try {
+            compile.place(mut t, rooms)?
+            return compile.Plan { options: o, stores: t, steps: s, layout }
+        } catch { text.Trouble { text } => { why = text } }
+    }
+    fail text.Trouble { text: why }
+}

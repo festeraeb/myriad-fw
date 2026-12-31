@@ -1,0 +1,156 @@
+/// Just enough linker for our two LEON programs: 32-bit little-endian SPARC ELF object in, flat image for one address
+/// out. The usual linkers know big-endian SPARC only. And the boot stream that carries an image to the boot ROM.
+namespace shave12
+
+struct Section { name: str, kind: u32, flags: u32, offset: u64, size: u64, link: u64, info: u64, align: u64 }
+
+const ALLOC: u32 = 2
+const NOBITS: u32 = 8
+const RELA: u32 = 4
+const SYMTAB: u32 = 2
+
+fn u32_at(d: [u8], at: u64) -> u32 fails { Trouble } {
+    if at + 4 > d.len() { fail Trouble { text: "object ends before 0x${std.text.fmt_hex_u64(at, 1)}" } }
+    std.bytes.load_u32_le(d, at)
+}
+
+fn u16_at(d: [u8], at: u64) -> u64 fails { Trouble } {
+    if at + 2 > d.len() { fail Trouble { text: "object ends before 0x${std.text.fmt_hex_u64(at, 1)}" } }
+    std.bytes.load_u16_le(d, at).to_u64()
+}
+
+/// A name up to its zero byte.
+fn text_at(d: [u8], at: u64) -> str {
+    let end = at
+    while end < d.len() && d[end] != 0 { end += 1 }
+    let name = ""
+    if at < d.len() { for c in d[at..end] { name.push_char(std.text.Char(c.to_u32())) } }
+    name
+}
+
+fn sections_of(obj: [u8]) -> Vec<Section> fails { Trouble } {
+    if !std.bytes.starts_with(obj, b"\x7fELF\x01\x01\x01") || u16_at(obj, 16)? != 1 || u16_at(obj, 18)? != 2 {
+        fail Trouble { text: "not a 32-bit little-endian SPARC object" }
+    }
+    let table = u32_at(obj, 32)?.to_u64()
+    let names = u32_at(obj, table + 40 * u16_at(obj, 50)? + 16)?.to_u64()
+    let out: Vec<Section> = []
+    for i in 0..u16_at(obj, 48)? {
+        let f: [u64; 10] = [0; 10]
+        for k in 0..10 { f[k] = u32_at(obj, table + 40 * i + 4 * k)?.to_u64() }
+        out.push(Section {
+            name: text_at(obj, names + f[0]), kind: f[1].to_u32(), flags: f[2].to_u32(), offset: f[4], size: f[5],
+            link: f[6], info: f[7], align: std.num.max(f[8], 4),
+        })
+    }
+    out
+}
+
+/// Links the object for `base`; the section `first` (the entry) comes first.
+pub fn link_object(obj: [u8], base: u32, first: str) -> Vec<u8> fails { Trouble } {
+    let sections = sections_of(obj)?
+    let wanted = [i for i in 0..sections.len() if sections[i].flags & ALLOC != 0 && sections[i].size > 0]
+    let order = [i for i in wanted if sections[i].name == first]
+    if order.is_empty() { fail Trouble { text: "no section $first" } }
+    for i in wanted { if sections[i].name != first { order.push(i) } }
+
+    let image: Vec<u8> = []
+    // where each section went, by its number
+    let place_of: Map<u64, u64> = Map.new()
+    for i in order {
+        let s = sections[i]
+        // a damaged object may ask for gigabytes of zeros
+        let at = (image.len() + s.align - 1) / s.align * s.align
+        if at + s.size > CMX_BYTES.to_u64() {
+            fail Trouble { text: "${s.name} does not fit: ${s.size} bytes at 0x${std.text.fmt_hex_u64(at, 1)} of ${hex(CMX_BYTES)}" }
+        }
+        while image.len() % s.align != 0 { image.push(0) }
+        place_of.insert(i, image.len())
+        if s.kind == NOBITS {
+            for _ in 0..s.size { image.push(0) }
+        } else {
+            if s.offset + s.size > obj.len() { fail Trouble { text: "${s.name} is cut off" } }
+            image.push_bytes(obj[s.offset..s.offset + s.size])
+        }
+    }
+    for r in sections {
+        if r.kind != RELA { continue }
+        if place_of.lookup(r.info) is .Some(at) { relocate(obj, sections, place_of, r, at, base, mut image)? }
+    }
+    padded(image)
+}
+
+/// Fills in the addresses that the relocations `r` name, in the section that lies at `at`.
+fn relocate(obj: [u8], sections: [Section], place_of: Map<u64, u64>, r: Section, at: u64, base: u32, mut image: Vec<u8>) fails { Trouble } {
+    if r.link >= sections.len() || sections[r.link].kind != SYMTAB { fail Trouble { text: "relocations without symbols" } }
+    let symbols = sections[r.link]
+    for k in 0..r.size / 12 {
+        let e = r.offset + 12 * k
+        let info = u32_at(obj, e + 4)?
+        let addend = u32_at(obj, e + 8)?
+        let sym = symbols.offset + 16 * (info >> 8).to_u64()
+        let .Some(target) = place_of.lookup(u16_at(obj, sym + 14)?) else {
+            let name = if symbols.link < sections.len() { text_at(obj, sections[symbols.link].offset + u32_at(obj, sym)?.to_u64()) } else { "?" }
+            fail Trouble { text: "undefined symbol $name" }
+        }
+        let to = base.wrapping_add(target.to_u32()).wrapping_add(u32_at(obj, sym + 4)?).wrapping_add(addend)
+        let here = at + u32_at(obj, e)?.to_u64()
+        // distance in instructions, for the branches
+        let away = to.wrapping_sub(base.wrapping_add(here.to_u32())).to_i32() >> 2
+        let old = u32_at(image, here)?
+        let new = match info & 0xFF {
+            // R_SPARC_32
+            3 => to
+            // R_SPARC_WDISP30: call
+            7 => 1 << 30 | away.to_u32() & 0x3FFF_FFFF
+            // R_SPARC_WDISP22: branch
+            8 if away >= -0x20_0000 && away < 0x20_0000 => old & 0xFFC0_0000 | away.to_u32() & 0x3F_FFFF
+            // R_SPARC_HI22, R_SPARC_LO10: the two halves of an address
+            9 => old & 0xFFC0_0000 | to >> 10
+            12 => old & 0xFFFF_FC00 | to & 0x3FF
+            kind => fail Trouble { text: "relocation type $kind at 0x${std.text.fmt_hex_u64(here, 1)} is not supported" }
+        }
+        image.put_u32_le(here, new)
+    }
+}
+
+// ---- boot stream: MA2x, then commands of one byte with their operands (README of the firmware, tools/mkmvcmd.py)
+
+fn put_label(mut out: Vec<u8>, text: str) {
+    out.push(0xA8)
+    let size = text.len().to_u32() + 2
+    for k in 0u32..3 { out.push((size >> (8 * k) & 255).to_u8()) }
+    out.push_bytes(text)
+    out.push(0)
+}
+
+/// How every boot stream begins.
+pub const STREAM_MARK: [u8; 4] = ['M', 'A', '2', 'x']
+
+/// Boot stream for the boot ROM: loads one image and starts it.
+pub fn boot_stream(image: [u8], base: u32) -> Vec<u8> fails { Trouble } {
+    // the load command counts words; bytes left over would be taken for the next command
+    if image.is_empty() || image.len() % 4 != 0 { fail Trouble { text: "an image of ${image.len()} bytes: the boot ROM loads whole words" } }
+    let count = image.len() / 4
+    if count > 0xFFFF { fail Trouble { text: "${image.len()} bytes are too many for one load command" } }
+    let out = STREAM_MARK.to_vec()
+    put_label(mut out, "cesarops-probe.elf")
+    // write one word: two enables
+    for at in [0x20FC_0028u32, 0x20FC_0030] {
+        out.push(0x9A)
+        out.push_u32_le(at)
+        out.push_u32_le(0x1111_1111)
+    }
+    put_label(mut out, ".text")
+    // load: address, words, data; the data must be word aligned in the stream
+    while (out.len() + 7) % 4 != 0 { out.push(0) }
+    out.push(0x8A)
+    out.push_u32_le(base)
+    out.push_u16_le(count.to_u16())
+    out.push_bytes(image)
+    // start
+    out.push(0xA4)
+    out.push_u32_le(base)
+    out.push(0)
+    out
+}

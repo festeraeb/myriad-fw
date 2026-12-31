@@ -18,6 +18,8 @@ const ALLOC: u32 = 2;
 const NOBITS: u32 = 8;
 const RELA: u32 = 4;
 const SYMTAB: u32 = 2;
+/// All memory of the chip.
+const MOST: usize = 0x20_0000;
 
 fn u32_at(d: &[u8], at: usize) -> R<u32> {
     let b = d.get(at..at + 4).ok_or(format!("object ends before {at:#x}"))?;
@@ -66,7 +68,11 @@ pub fn link(obj: &[u8], base: u32, first: &str) -> R<Vec<u8>> {
     let mut place = vec![None; count];
     for &i in &order {
         let s = &sections[i];
-        image.resize(image.len().next_multiple_of(s.align), 0);
+        let at = image.len().next_multiple_of(s.align);
+        if at + s.size > MOST {
+            return Err(format!("{} does not fit: {} bytes at {at:#x} of {MOST:#x}", s.name, s.size));
+        }
+        image.resize(at, 0);
         place[i] = Some(image.len());
         if s.kind == NOBITS {
             image.resize(image.len() + s.size, 0);
@@ -151,6 +157,9 @@ pub fn with_memory(vendor: &[u8], ours: &[u8]) -> R<Vec<u8>> {
 
 /// Boot stream for the boot ROM: load one image and start it (formats: docs/HISTORY.md, `tools/mkmvcmd.py`).
 pub fn boot_stream(image: &[u8], base: u32) -> R<Vec<u8>> {
+    if image.is_empty() || image.len() % 4 != 0 {
+        return Err(format!("an image of {} bytes: the boot ROM loads whole words", image.len()));
+    }
     let words = u16::try_from(image.len() / 4).map_err(|_| format!("{} bytes are too many for one load command", image.len()))?;
     fn label(out: &mut Vec<u8>, text: &str) {
         out.push(0xA8);
@@ -233,5 +242,6 @@ mod tests {
         let at = s.len() - 6 - 70_000 - 2;
         assert_eq!(s[at..at + 2], 17_500u16.to_le_bytes());
         assert!(boot_stream(&vec![7; 262_144], 0x7018_0000).is_err());
+        assert!(boot_stream(&[7; 5], 0x7018_0000).is_err() && boot_stream(&[], 0x7018_0000).is_err());
     }
 }

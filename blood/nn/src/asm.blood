@@ -1,0 +1,215 @@
+/// Assembler for the kernels in `kernels/*.shv`. One packet per line, the instructions of a packet separated by `|`:
+///
+///   loop:  vau.macp.f16 v16 v3 | lsu0.swzv8 33333333 | lsu1.ldi.64.l v2 i9   ; comment
+///          cmu.cmz.i32 i10
+///          peu.pc1c neq | bru.bra loop
+///          nop 6
+///
+/// Operands in the order of the table: registers `v0`..`v31`, `i0`..`i31`, numbers, conditions, eight lane digits (the
+/// first is for lane 0), labels; `lo:label` and `hi:label` are the halves of its address. `.align N` fills with waits.
+/// The assembler checks the packet, not the timing: that is what the model is for (Rust, crates/shave-asm/src/sim.rs).
+namespace asm
+
+/// Conditions by number: 1 for equal, 2 for greater, 4 for less, added up (measured on the stick). Number 0 is never true.
+pub const CONDITIONS: [str; 7] = ["never", "eq", "gt", "gte", "lt", "lte", "neq"]
+/// Cycles that are still executed after a branch.
+pub const BRANCH_DELAY: u64 = 6
+/// The core fetches 16 bytes per cycle: a longer packet would stall.
+const LONGEST: u64 = 16
+
+pub struct Program {
+    pub base: u32
+    pub bytes: Vec<u8> = []
+    pub labels: Map<str, u32> = Map.new()
+}
+
+pub fn Program.label(p: Program, name: str) -> u32 fails { text.Trouble } {
+    p.labels.lookup(name) ?? fail text.Trouble { text: "no label $name" }
+}
+
+/// An instruction, and its fields that wait for a label: number of the field, name.
+struct Part { op: isa.Op, open: Vec<(u64, str)> = [] }
+
+/// A packet, or a wait: that one has no parts.
+struct Line {
+    parts: Vec<Part> = []
+    cycles: u64 = 1
+    /// Bytes.
+    size: u64 = 1
+    /// Where it stands in the text.
+    number: u64 = 0
+}
+
+/// The text as bytes for an address.
+pub fn assemble(source: str, base: u32) -> Program fails { text.Trouble } {
+    // first the sizes, then the labels, then the bytes: the length of a packet does not depend on where a label is
+    let p = Program { base }
+    let lines: Vec<Line> = []
+    let at: u64 = 0
+    let n: u64 = 0
+    for line in text.plain(source).lines_views() {
+        n += 1
+        let found = read(mut p, line, at) catch { t => fail in_line(n, t) }
+        for l in move found {
+            at += l.size
+            lines.push(Line { number: n, ..l })
+        }
+    }
+    for k in 0..lines.len() {
+        write(mut p, lines[k], lines.view_of()[k + 1..]) catch { t => fail in_line(lines[k].number, t) }
+    }
+    p
+}
+
+fn in_line(n: u64, t: text.Trouble) -> text.Trouble { text.Trouble { text: "line $n: ${t.text}" } }
+
+/// First pass over a line of the text, whose code begins `at` bytes from the start: enters its labels, gives its code.
+fn read(mut p: Program, line: str, at: u64) -> Vec<Line> fails { text.Trouble } {
+    let t = line.split(";")[0].trim()
+    loop {
+        let cut = std.text.split_once(t, ":") catch { std.NotFound { .. } => break }
+        if !is_name(cut.before) { break }
+        if p.labels.contains(cut.before) { fail text.Trouble { text: "label ${cut.before} is there twice" } }
+        p.labels.insert(cut.before, p.base.wrapping_add(at.to_u32()))
+        t = cut.after.trim()
+    }
+    if t == "" { return [] }
+    if !t.starts_with(".align") { return [packet(t)?] }
+    let to = number(t[6..].trim()) ?? 0
+    if to <= 0 { fail text.Trouble { text: "$t: not a size" } }
+    let over = (p.base.to_u64() + at) % to.to_u64()
+    // single waits, so every fill byte is an instruction of its own
+    [Line {} for _ in 0..(to.to_u64() - over) % to.to_u64()]
+}
+
+fn packet(t: str) -> Line fails { text.Trouble } {
+    if t.starts_with("nop") {
+        let n = t[3..].trim()
+        let cycles = if n == "" { 1 } else { number(n) ?? 0 }
+        if cycles < 1 || cycles > 512 { fail text.Trouble { text: "$t: not a wait" } }
+        return Line { cycles: cycles.to_u64(), size: (cycles.to_u64() + 7) / 8 }
+    }
+    let parts = [op(i)? for i in t.split("|")]
+    parts.sort_by_key({ p => p.op.unit })
+    for k in 1..parts.len() {
+        if parts[k].op.unit == parts[k - 1].op.unit { fail text.Trouble { text: "$t: a unit is used twice" } }
+    }
+    let size = isa.encode([p.op for p in parts]).len()
+    if size > LONGEST { fail text.Trouble { text: "$t: $size bytes, more than one fetch" } }
+    Line { parts, size }
+}
+
+/// One instruction.
+fn op(t: str) -> Part fails { text.Trouble } {
+    let w = t.split_whitespace()
+    if w.len() == 0 { fail text.Trouble { text: "empty instruction" } }
+    let name = w[0]
+    let .Some((form, unit)) = isa.ISA.find(name) else { fail text.Trouble { text: "unknown instruction $name" } }
+    let p = Part { op: isa.Op { form, unit, word: isa.ISA.forms[form].word } }
+    let next: u64 = 1
+    for k in 0..isa.ISA.forms[form].fields.len() {
+        let f = isa.ISA.forms[form].fields[k]
+        if f.kind == .Delay { continue }
+        if next == w.len() { fail text.Trouble { text: "$name: operand ${k + 1} is missing" } }
+        let given = w[next]
+        next += 1
+        if f.kind == .Label && is_name(given) || f.kind == .Unsigned && is_half(given) {
+            p.open.push((k, given.clone()))
+        } else {
+            p.op.fill(f, operand(f, given) ?? fail text.Trouble { text: "$name: operand $given does not fit" })
+        }
+    }
+    if next < w.len() { fail text.Trouble { text: "$name: ${w[next]} is one operand too many" } }
+    p
+}
+
+/// The number an operand stands for, if the field can hold it.
+fn operand(f: isa.Field, t: str) -> Option<i64> {
+    let v = match f.kind {
+        .VecWrite | .VecRead | .VecBoth => number(std.text.strip_prefix(t, "v") ?? "")?
+        .IntWrite | .IntRead | .IntBoth | .IntPart => number(std.text.strip_prefix(t, "i") ?? "")?
+        .Cond => CONDITIONS.find_index({ c => c == t })?.to_i64()
+        .Lanes => lanes(t)?
+        _ => number(t)?
+    }
+    if f.holds(v, f.kind == .Signed) { .Some(v) } else { .None }
+}
+
+/// `12`, `-3` or `0x1F`.
+fn number(t: str) -> Option<i64> {
+    let digits = std.text.strip_prefix(t, "-") ?? t.clone()
+    let v = try {
+        if digits.starts_with("0x") { std.num.parse_i64_radix(digits[2..], 16)? } else { std.num.parse_i64(digits)? }
+    } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(if digits.len() < t.len() { v.wrapping_neg() } else { v })
+}
+
+/// Eight digits of 3 bits. The first is for lane 0, whose bits are the lowest.
+fn lanes(t: str) -> Option<i64> {
+    if t.len() != 8 { return .None }
+    let v: i64 = 0
+    for k in 0..8 {
+        let digit = t.byte(7 - k)
+        if digit < '0' || digit > '7' { return .None }
+        v = 8 * v + (digit - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// A letter or `_`, behind it also digits.
+fn is_name(t: str) -> bool {
+    for k in 0..t.len() {
+        let c = t.byte(k)
+        if c != '_' && !std.text.is_ascii_alpha(c) && (k == 0 || !std.text.is_ascii_alnum(c)) { return false }
+    }
+    t != ""
+}
+
+/// Half of the address of a label.
+fn is_half(t: str) -> bool { t.starts_with("lo:") || t.starts_with("hi:") }
+
+/// Second pass: the bytes of a line, now that all labels are known. `behind` are the lines after it.
+fn write(mut p: Program, line: Line, behind: [Line]) fails { text.Trouble } {
+    if line.parts.len() == 0 {
+        // a byte waits for up to 8 cycles
+        for k in 0..line.size { p.bytes.push(((std.num.min(line.cycles - 8 * k, 8) - 1) << 4).to_u8()) }
+        return
+    }
+    let here = p.base.wrapping_add(p.bytes.len().to_u32())
+    let ops: Vec<isa.Op> = []
+    for part in line.parts {
+        let op = part.op
+        for (k, name) in part.open {
+            let f = isa.ISA.forms[op.form].fields[k]
+            op.fill(f, place(p, name, here, f)?)
+        }
+        for f in isa.ISA.forms[op.form].fields {
+            if f.kind == .Delay { op.fill(f, delay_bytes(behind)?) }
+        }
+        ops.push(op)
+    }
+    p.bytes.append_move(isa.encode(ops))
+}
+
+/// What a field holds for a label: half of its address, or the way to it from `here`.
+fn place(p: Program, name: str, here: u32, f: isa.Field) -> i64 fails { text.Trouble } {
+    let target = p.labels.lookup_str(if is_half(name) { name[3..] } else { name[..] }) ?? fail text.Trouble { text: "no label $name" }
+    if name.starts_with("lo:") { return (target & 0xFFFF).to_i64() }
+    if name.starts_with("hi:") { return (target >> 16).to_i64() }
+    let way = target.to_i64() - here.to_i64()
+    if !f.holds(way, true) { fail text.Trouble { text: "$name is too far away" } }
+    way
+}
+
+/// Bytes of the code executed after a branch: as many of the lines behind it as fill the delay.
+fn delay_bytes(behind: [Line]) -> i64 fails { text.Trouble } {
+    let cycles: u64 = 0
+    let bytes: u64 = 0
+    for l in behind {
+        if cycles >= BRANCH_DELAY { break }
+        cycles += l.cycles
+        bytes += l.size
+    }
+    if cycles < BRANCH_DELAY { fail text.Trouble { text: "code ends inside the delay of a branch" } }
+    bytes.to_i64()
+}

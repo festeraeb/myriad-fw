@@ -1,0 +1,205 @@
+/// A network ready for the chip: everything that goes into its memory once, and where the picture and the answer lie.
+/// Kept in a file, so that whoever runs it needs no compiler.
+///
+/// The file is made of 32-bit words, low byte first: "SHVN", version, `start`, `next`, `stop`, `flags`, `list`, `end`; where
+/// the programs of the 12 SHAVEs begin (12 words); the input and the output with 10 words each (address, bytes per pixel,
+/// bytes per row, 1 for bytes or 0 for 16-bit floats, channels, rows, columns, factor as a 32-bit float, address and size
+/// of its memory); number of parts, number of stops, bytes of text. Then address and size of every part, the multiply-adds
+/// of every stop (low word, high word), the bytes of the parts (each filled up to whole words), the text: a line with the
+/// name of every stop, then lines "key value"; and 4 bytes CRC-32 of all that, as in zip files: a damaged program could
+/// make the stick hang.
+namespace image
+
+/// A tensor in memory, seen from outside.
+@derive(Copy, Eq)
+pub struct Port {
+    pub view: plan.View
+    pub shape: net.Shape
+    /// Stored value divided by true value.
+    pub factor: f32
+    /// All its memory with the border: address and bytes.
+    pub memory: (u64, u64)
+}
+
+/// What was done before a stop, and the multiply-adds of its convolutions.
+@derive(Eq)
+pub struct Stop { pub name: str, pub work: u64 }
+
+@derive(Eq)
+pub struct Image {
+    /// Everything to write before the first run, by address.
+    pub parts: Vec<(u64, Vec<u8>)>
+    pub input: Port
+    pub output: Port
+    /// Where the copy of the programs begins that a SHAVE runs.
+    pub code: Vec<u64>
+    /// Distances from there: start of a list, after a stop, the stop itself.
+    pub start: u64
+    pub next: u64
+    pub stop: u64
+    /// 12 words that must be 0 when a list starts.
+    pub flags: u64
+    /// The list of records for a picture.
+    pub list: u64
+    /// End of the memory it uses, that of its tensors too.
+    pub end: u64
+    /// Every stop of the list.
+    pub steps: Vec<Stop>
+    /// What else is good to know: ("softmax", "yes"), and what the host needs to name what was found, such as ("class",
+    /// "cat") for every class.
+    pub notes: Vec<(str, str)>
+}
+
+/// End of the chip's memory.
+pub const END: u64 = plan.CMX + 0x20_0000
+/// Most stops of one run, as in the program of the LEON.
+pub const STOPS: u64 = 250
+/// "SHVN"
+const MAGIC: u64 = 0x4E56_4853
+const VERSION: u64 = 4
+/// Words before the two ports, and before the lists of parts and stops.
+const PORTS: u64 = 8 + plan.SHAVES
+const HEAD: u64 = PORTS + 20 + 3
+
+fn Port.words(p: Port) -> [u64; 10] {
+    let (v, s) = (p.view, p.shape)
+    [v.at, v.pixel, v.row, if v.bytes { 1 } else { 0 }, s.c, s.h, s.w, p.factor.to_bits().to_u64(), p.memory.0, p.memory.1]
+}
+
+fn Port.from_words(w: [u64]) -> Port {
+    Port {
+        view: plan.View { at: w[0], pixel: w[1], row: w[2], bytes: w[3] != 0 }
+        shape: net.Shape { c: w[4], h: w[5], w: w[6] }
+        factor: std.f32.from_bits(w[7].to_u32())
+        memory: (w[8], w[9])
+    }
+}
+
+/// Does the tensor lie inside its memory, and that below `end`?
+fn Port.check(p: Port, end: u64) -> bool {
+    let (v, s) = (p.view, p.shape)
+    if [s.c, s.h, s.w].any({ n => n == 0 || n > 1 << 16 }) || v.pixel >= 1 << 21 || v.row >= 1 << 21 { return false }
+    let last = v.at + (s.h - 1) * v.row + (s.w - 1) * v.pixel + s.c * v.size()
+    // a normal number above 0
+    let good = p.factor.to_bits() >= 0x0080_0000 && p.factor.to_bits() < 0x7F80_0000
+    inside(p.memory.0, p.memory.1, end) && v.at >= p.memory.0 && last <= p.memory.0 + p.memory.1
+        && s.c * v.size() <= v.pixel && (s.h == 1 || s.w * v.pixel <= v.row) && good
+}
+
+fn inside(at: u64, bytes: u64, end: u64) -> bool { at >= plan.CMX && at + bytes <= end }
+
+pub fn Image.note(i: Image, key: str) -> Option<str> {
+    for (k, v) in i.notes { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+/// Whatever is written, started or read lies in the memory below `most`. A damaged file must not get as far as the chip.
+pub fn Image.check(i: Image, most: u64) fails { text.Trouble } {
+    let what = i.flaw(most) ?? return
+    fail text.Trouble { text: "the file of the network is damaged: impossible address or size for $what" }
+}
+
+/// What does not lie in the memory below `most`.
+pub fn Image.flaw(i: Image, most: u64) -> Option<str> {
+    let end = std.num.min(i.end, most)
+    for (at, b) in i.parts { if at % 4 != 0 || !inside(at, b.len(), end) { return .Some("${b.len()} bytes at ${text.hex(at)}") } }
+    for (good, what) in [
+        (i.end <= most, "its memory"), (i.input.check(end) && i.input.view.bytes, "the picture"), (i.output.check(end), "the answer")
+        (i.code.all({ c => i.runs(c, end) }), "the programs"), (i.flags % 4 == 0 && inside(i.flags, 4 * plan.SHAVES, end), "the counters")
+        (i.list % 16 == 0 && inside(i.list, 16, end), "the list"), (!i.steps.is_empty() && i.steps.len() <= STOPS, "the stops")
+    ] {
+        if !good { return .Some(what.clone()) }
+    }
+    .None
+}
+
+/// Whether a copy of the programs can be at `at`. Instructions begin at any byte; only the stop is looked for by its 16 bytes.
+fn Image.runs(i: Image, at: u64, end: u64) -> bool {
+    at % 16 == 0 && inside(at, 16, end) && i.stop % 16 == 0
+        && [i.start, i.next, i.stop].all({ d => d < 1 << 17 && inside(at + d, 16, end) })
+}
+
+pub fn Image.to_bytes(i: Image) -> Vec<u8> {
+    let text = ""
+    for s in i.steps { text.push("${s.name}\n") }
+    for (k, v) in i.notes { text.push("$k $v\n") }
+    let words: Vec<u64> = [MAGIC, VERSION, i.start, i.next, i.stop, i.flags, i.list, i.end]
+    words.append_copy(i.code)
+    for w in i.input.words() { words.push(w) }
+    for w in i.output.words() { words.push(w) }
+    for w in [i.parts.len(), i.steps.len(), text.len()] { words.push(w) }
+    for (at, b) in i.parts {
+        words.push(at)
+        words.push(b.len())
+    }
+    for s in i.steps {
+        words.push(s.work & 0xFFFF_FFFF)
+        words.push(s.work >> 32)
+    }
+    let out: Vec<u8> = []
+    plan.put_words(mut out, words)
+    for (_, b) in i.parts {
+        out.push_bytes(b)
+        out.resize_u8(plan.up(out.len(), 4), 0)
+    }
+    out.push_bytes(text)
+    out.push_u32_le(std.hash.crc32(out))
+    out
+}
+
+fn cut_off() -> text.Trouble { text.Trouble { text: "the file of the network is cut off" } }
+
+fn word(file: [u8], k: u64) -> u64 fails { text.Trouble } {
+    if k >= file.len() / 4 { fail cut_off() }
+    std.bytes.load_u32_le(file, 4 * k).to_u64()
+}
+
+fn piece(b: [u8], at: u64, count: u64) -> [u8] fails { text.Trouble } {
+    if at > b.len() || count > b.len() - at { fail cut_off() }
+    b[at..at + count]
+}
+
+pub fn Image.from_bytes(file: [u8]) -> Image fails { text.Trouble } {
+    if word(file, 0)? != MAGIC || word(file, 1)? != VERSION {
+        fail text.Trouble { text: "this is not a network for the chip (or one of another version)" }
+    }
+    let b = file[..file.len() - 4]
+    if std.hash.crc32(b) != std.bytes.load_u32_le(file, b.len()) {
+        fail text.Trouble { text: "the file of the network is damaged: its checksum is wrong" }
+    }
+    let head = [word(file, k)? for k in 0..HEAD]
+    let (count, stops, letters) = (head[HEAD - 3], head[HEAD - 2], head[HEAD - 1])
+    if count > b.len() / 8 || stops > STOPS || letters > b.len() { fail cut_off() }
+    let at = 4 * (HEAD + 2 * count + 2 * stops)
+    let parts: Vec<(u64, Vec<u8>)> = []
+    for k in 0..count {
+        let n = word(file, HEAD + 2 * k + 1)?
+        parts.push((word(file, HEAD + 2 * k)?, piece(b, at, n)?.to_vec()))
+        at = plan.up(at + n, 4)
+    }
+    let text = piece(b, at, letters)?
+    let text = std.bytes.to_str(text) catch { _ => fail text.Trouble { text: "the text of the network is not UTF-8" } }
+    let lines = text.lines()
+    if lines.len() < stops { fail cut_off() }
+    let first = HEAD + 2 * count
+    let i = Image {
+        parts
+        input: Port.from_words(head.view_of()[PORTS..])
+        output: Port.from_words(head.view_of()[PORTS + 10..])
+        code: head.view_of()[8..PORTS].to_vec()
+        start: head[2]
+        next: head[3]
+        stop: head[4]
+        flags: head[5]
+        list: head[6]
+        end: head[7]
+        steps: [Stop { name: lines[k].clone(), work: word(file, first + 2 * k)? | word(file, first + 2 * k + 1)? << 32 } for k in 0..stops]
+        notes: []
+    }
+    for l in lines.view_of()[stops..] {
+        let c = std.text.split_once(l, " ") catch { _ => continue }
+        i.notes.push((c.before.clone(), c.after.clone()))
+    }
+    i.check(END)?
+    i
+}

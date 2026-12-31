@@ -1,0 +1,108 @@
+namespace shave12
+
+fn packet(i: Insn) -> str fails { Trouble } { spaced(i.encode()?) }
+
+/// The only machine code published for the MA2450 itself.
+test "the stop stub is the one of the MA2450" { assert Code.of([swih(0x1F), nop(6)])?.bytes == [0x47, 0xFD, 0x00, 0x50] }
+
+/// Single values from the published table and notes of one newer chip (nfcxx, NPU 5000).
+test "jump and add agree with the published samples" {
+    assert packet(jmp(30, 0))? == "47 f1 00"
+    assert packet(jmp(30, 1))? == "47 f1 01"
+    assert packet(add(1, 2, 3))? == "c6 40 84 01"
+    assert packet(add_imm(19, 19, 16))? == "c6 60 4e 88"
+}
+
+/// Load and store as MA2450 code has them: a return address (i30) kept 4 below the top of a 16-byte frame (i19). The first
+/// line is the form published for the NPU 3720 (npunlock-work, MIT), which loaded [i18] on our stick.
+test "loads and stores are the ones of the MA2450" {
+    assert packet(ldo32(.L0, 5, 18, 0))? == "c2 52 64 01 00"
+    assert packet(ldo32(.L0, 30, 19, 12))? == "c2 e2 67 19 00"
+    assert packet(sto32(.L1, 30, 19, 12))? == "c9 e6 67 19 00"
+}
+
+/// Works through the table, so a new row is tested by itself: numbers at both ends of every field and between.
+test "reading undoes writing for every row" {
+    let done: u64 = 0
+    for f in FORMS {
+        for a in samples(f.fields[0]) {
+            for b in samples(f.fields[1]) {
+                for c in samples(f.fields[2]) {
+                    let i = Insn { op: f.op, args: [a, b, c] }
+                    let bytes = i.encode()?
+                    assert bytes.len() == f.len
+                    assert decode(bytes) == .Some((i, f.len))
+                    // one byte less is another instruction or none
+                    let less = decode(bytes.view_of()[0..f.len - 1])
+                    assert less == .None || less != .Some((i, f.len))
+                    done += 1
+                }
+            }
+        }
+    }
+    assert done > 1000
+}
+
+fn samples(f: Field) -> Vec<u32> {
+    if f.bits == 0 { return [0] }
+    let steps = (f.high - f.low) / f.step
+    [(f.low + k * f.step).to_u32() for k in [0u64, 1, steps / 2, steps / 2 + 1, steps - 1, steps]]
+}
+
+test "rows are well made: fields lie inside the packet, apart from each other and from the fixed bits" {
+    for f in FORMS {
+        let used = f.fixed
+        for g in f.fields {
+            let mask = ((1u64 << g.bits) - 1) << g.at
+            assert used & mask == 0
+            used = used | mask
+            assert g.at + g.bits <= 8 * f.len
+            assert (g.high - g.low) >> g.bits == 0
+        }
+        assert used >> (8 * f.len) == 0
+    }
+}
+
+test "unknown code is refused" {
+    let bad: Vec<Vec<u8>> = [[0x07], [0x80], [0x47, 0xFD, 0x01, 0x50], [0xC2, 0x03, 0, 0, 0], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF], []]
+    for b in bad { assert decode(b) == .None }
+}
+
+test "an operand that does not fit is refused" {
+    let bad = [
+        nop(0), nop(9), swih(32), jmp(32, 0), jmp(0, 256), add(32, 0, 0), add(0, 32, 0), add(0, 0, 32), add_imm(0, 0, 128),
+        ldo32(.L0, 0, 0, 2), ldo32(.L1, 0, 0, 2048), sto32(.L0, 32, 0, 0), sto32(.L1, 0, 32, 0),
+    ]
+    for i in bad { assert (try i.encode()).is_err() }
+}
+
+test "an instruction as text" {
+    assert add(5, 6, 7).text() == "IAU.ADD i5 i6 i7"
+    assert add_imm(5, 6, 100).text() == "IAU.ADD i5 i6 100"
+    assert ldo32(.L1, 5, 6, 4).text() == "LSU1.LDO.32 i5 i6 4"
+    assert nop(6).text() == "NOP 6"
+}
+
+test "every program is made of known instructions, and jump targets start a line" {
+    let sled = sled_code()?
+    let sum = sum_code()?
+    let blocks = add_blocks_code()?
+    assert sled.stop % 16 == 0 && blocks.turn % 16 == 0 && blocks.finish % 16 == 0
+    for code in [stub_code()?, sled.code, sum, blocks.code, store_code()?.code] {
+        let bytes = to_bytes(code)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let .Some((_, len)) = decode(bytes.view_of()[at..]) else { std.r#test.fail_msg("unknown code at $at"); return }
+            at += len
+        }
+        assert at == bytes.len()
+    }
+}
+
+/// Stage e is not in the recordings, so this is what holds its program.
+test "every program is the one of the Rust encoder, byte for byte" {
+    provide { std.sys.Host } {
+        let rust = std.sys.Fs.read_text("tests/rust/programs.txt")?
+        assert std.text.join(shave12.compare.programs()?, "\n") == rust.trim_end()
+    }
+}

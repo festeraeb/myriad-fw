@@ -36,7 +36,7 @@ else:
     LEON, CODE, CODE_END, PARAM, STACK_END, STACK_TOP = 0x70180000, 0x701E0000, 0x701E8000, 0x701E8000, 0x701ED000, 0x701EF000
 SAVED = STACK_TOP + 0x20  # the entry code keeps the caller's registers in these words
 UPA, MASK, TIMER = 0x8000, 0xFFFFFFFF, 0x10F200E8
-DEFECTS = [None] * 12 + ["dead island", "busy cache", "lost bit", "stuck"]
+DEFECTS = [None] * 12 + ["dead island", "live island", "busy cache", "lost bit", "stuck"]
 
 
 class Reset(Exception):
@@ -67,7 +67,7 @@ class Machine(lemu.Emulator):
             a += 4
 
     def islands(self):
-        return self.word(PWR + 0x24) & self.word(PWR + 0x28) & ~(0x40 if self.defect == "dead island" else 0)
+        return self.word(PWR + 0x24) & self.word(PWR + 0x28) & ~(0x40 if self.defect == "dead island" else 0) | (0x40 if self.defect == "live island" else 0)
 
     def alive(self, n):
         return (self.islands() >> 3 + n & 1 and not self.word(PWR + 0x20) >> 3 + n & 1 and self.word(SCK + 0x48) >> n & 1
@@ -192,7 +192,7 @@ ODD = [0, 1, 2, 3, 4, 11, 12, 15, 16, 24, 25, 128, 129, 0xFFC, 0x1000, 0x1180, 0
 
 def draw(rng):
     """One request: operation, argument and the words to put into memory before it."""
-    op, few = rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 8, 9, 10, 10, 10, 11, MASK]), rng.randrange
+    op, few = rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 8, 9, 10, 10, 10, 11, 12, MASK]), rng.randrange
     odd = rng.random() < 0.3
     words = {PARAM + 4 * k: rng.choice(ODD) if odd else rng.getrandbits(32) for k in range(36)}
     arg = rng.choice(ODD) if odd else few(13)
@@ -237,6 +237,8 @@ def draw(rng):
         param(order if few(3) else 0, start, more, stop, flags, few(300), rng.choice([0, TIMER]), *code)
         if few(5) == 0:
             words[PARAM + 4 * rng.choice([0, 1, 2, 3, 4, 7 + few(12)])] = rng.choice(ODD)
+    elif op == 11:
+        param(rng.choice([0, 1, 0x504F5752, 0x504F5752]))
     return op, arg, words
 
 

@@ -130,6 +130,15 @@ impl Picture {
         to.write_all(&self.rgb)
     }
 
+    /// The four corners of the picture, each this share of its width and height, and where each begins.
+    pub fn corners(&self, share: f64) -> [(Picture, [f32; 2]); 4] {
+        let [w, h] = [self.w, self.h].map(|n| ((n as f64 * share) as usize).clamp(1, n));
+        [(0, 0), (0, self.h - h), (self.w - w, 0), (self.w - w, self.h - h)].map(|(x, y)| {
+            let rgb = (y..y + h).flat_map(|y| &self.rgb[3 * (y * self.w + x)..][..3 * w]).copied().collect();
+            (Picture { w, h, rgb }, [x as f32, y as f32])
+        })
+    }
+
     /// What the network gets: 1 byte per value, 3 colours or 1 grey. And where its pixels lie in this picture.
     pub fn fit(&self, to: Shape, how: Fit) -> (Vec<u8>, Place) {
         let (size, new) = ([self.w as f32, self.h as f32], [to.w, to.h]);
@@ -149,11 +158,19 @@ impl Picture {
         };
         let left = [0, 1].map(|k| (new[k] - part[k]) / 2);
         let (across, down) = (weights(part[0], first[0], step[0], self.w), weights(part[1], first[1], step[1], self.h));
-        // rows that are needed, made narrow first
-        let (top, end) = (down[0].0, down.iter().map(|(f, w)| f + w.len()).max().unwrap_or(0));
-        let mut narrow = Vec::with_capacity(3 * part[0] * (end - top));
-        for y in top..end {
+        // every row that is needed, made narrow, goes at once into the new rows that show some of it
+        let mut sums = vec![0.0f32; 3 * part[0] * part[1]];
+        let mut narrow = Vec::with_capacity(3 * part[0]);
+        let mut done = 0;
+        for y in down[0].0..self.h {
+            while down.get(done).is_some_and(|(f, w)| f + w.len() <= y) {
+                done += 1;
+            }
+            if done == down.len() {
+                break;
+            }
             let row = &self.rgb[3 * self.w * y..][..3 * self.w];
+            narrow.clear();
             for (f, w) in &across {
                 let mut sum = [0.0f32; 3];
                 for (px, w) in row[3 * f..].chunks_exact(3).zip(w) {
@@ -161,12 +178,15 @@ impl Picture {
                 }
                 narrow.extend(sum);
             }
+            for (k, (f, w)) in down.iter().enumerate().skip(done).take_while(|(_, (f, _))| *f <= y) {
+                sums[3 * part[0] * k..].iter_mut().zip(&narrow).for_each(|(s, x)| *s += w[y - f] * x);
+            }
         }
         let grey = if let Fit::Bars(g) = how { g } else { 0 };
         let mut out = vec![grey; to.c * to.w * to.h];
-        for (y, (f, w)) in down.iter().enumerate() {
+        for y in 0..part[1] {
             for x in 0..part[0] {
-                let px: [f32; 3] = std::array::from_fn(|c| w.iter().enumerate().map(|(k, w)| w * narrow[3 * ((f - top + k) * part[0] + x) + c]).sum());
+                let px: [f32; 3] = std::array::from_fn(|c| sums[3 * (y * part[0] + x) + c]);
                 let at = to.c * ((y + left[1]) * to.w + x + left[0]);
                 if to.c == 1 {
                     out[at] = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]).round() as u8;
@@ -225,6 +245,16 @@ mod tests {
     }
 
     #[test]
+    fn four_corners() {
+        let p = plain(5, 4, |x, y| [x as u8, y as u8, 7]);
+        let c = p.corners(0.6);
+        assert_eq!(c.each_ref().map(|(p, at)| (p.w, p.h, p.rgb[0], p.rgb[1], *at)),
+            [(3, 2, 0, 0, [0.0, 0.0]), (3, 2, 0, 2, [0.0, 2.0]), (3, 2, 2, 0, [2.0, 0.0]), (3, 2, 2, 2, [2.0, 2.0])]);
+        assert_eq!(c[3].0.rgb[15..], [4, 3, 7]);
+        assert_eq!(plain(1, 1, |_, _| [9; 3]).corners(0.3)[3], (plain(1, 1, |_, _| [9; 3]), [0.0, 0.0]));
+    }
+
+    #[test]
     fn the_middle_and_grey() {
         // 6 x 4, the inner 2 x 2 of the middle 4 x 4 is red
         let p = plain(6, 4, |x, y| if (2..4).contains(&x) && (1..3).contains(&y) { [255, 0, 0] } else { [0, 0, 255] });
@@ -232,5 +262,14 @@ mod tests {
         assert_eq!(b, [255, 0, 0].repeat(4));
         assert_eq!(place.back([0.0, 0.0, 2.0, 2.0]), [2.0, 1.0, 4.0, 3.0]);
         assert_eq!(p.fit(Shape { c: 1, h: 2, w: 2 }, Fit::Crop(0.5)).0, [76; 4]);
+    }
+
+    /// Far apart in both directions: done row by row this needs no more than the picture and what comes out.
+    #[test]
+    fn a_strip_becomes_very_wide() {
+        let p = plain(1, 20_000, |_, y| [(y / 100) as u8; 3]);
+        let (b, _) = p.fit(Shape { c: 1, h: 2, w: 65_536 }, Fit::Stretch);
+        assert_eq!((b.len(), b[0], b[65_535], b[65_536]), (131_072, b[65_535], b[0], b[131_071]));
+        assert!(b[0] > 40 && b[0] < 80 && b[65_536] > 120 && b[65_536] < 160, "{} {}", b[0], b[65_536]);
     }
 }

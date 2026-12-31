@@ -1,0 +1,61 @@
+namespace shave_nn
+
+test "the command asm" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/k.shv", std.bytes.of_str("nop 2\ngo: nop 3\n iau.add i1 i1 i2\nstop:\n bru.swih 31\n nop 9\n"))?
+        assert run(["asm", "/k.shv", "0x70020010", "/k.bin"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.split("\n") == [
+            "0x70020010 begin                1 bytes     2 cycles    1 packets, longest  1, 0.50 bytes a cycle, at most 1 in 8",
+            "0x70020011 go                   5 bytes     4 cycles    2 packets, longest  4, 1.25 bytes a cycle, at most 5 in 8",
+            "0x70020016 stop                 5 bytes    10 cycles    3 packets, longest  3, 0.50 bytes a cycle, at most 3 in 8",
+            "",
+        ]
+        assert std.sys.Fs.read("/k.bin")? == [0x10, 0x20, 0xC6, 0x20, 0x04, 0x01, 0x47, 0xFD, 0x00, 0x70, 0x00]
+    }
+}
+
+test "what cannot be done is said" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/k.shv", std.bytes.of_str("nop\nnope\n"))?
+        assert run(["asm"]) == 64 && run(["asm", "/k.shv"]) == 1 && run(["asm", "/none"]) == 1 && run(["asm", "/k.shv", "here"]) == 1
+        let said = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert said[USAGE.lines().len()..] == ["Error: line 2: nope: not a wait", "Error: /none: No such file or directory", "Error: here: not an address", ""]
+    }
+}
+
+test "the command compile" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        // one convolution, y = 2 x, over a picture of 1 colour, 2 rows and 2 columns: node, weight, input, output
+        let node = b"\x0a\x12\x0a\x01x\x0a\x01w\x12\x01y\x1a\x01c\x22\x04Conv"
+        let weight = b"\x2a\x11\x0a\x04\x01\x01\x01\x01\x10\x01B\x01wJ\x04\x00\x00\x00\x40"
+        let ends = b"\x5a\x1b\x0a\x01x\x12\x16\x0a\x14\x08\x01\x12\x10\x0a\x02\x08\x01\x0a\x02\x08\x01\x0a\x02\x08\x02\x0a\x02\x08\x02b\x03\x0a\x01y"
+        let file: Vec<u8> = [0x08, 7, 0x3A, (node.len() + weight.len() + ends.len()).to_u8()]
+        for part in [node.to_vec(), weight.to_vec(), ends.to_vec()] { file.push_bytes(part) }
+        std.sys.Fs.make_dir_all("/net/inputs")?
+        std.sys.Fs.write("/net/model.onnx", file)?
+        std.sys.Fs.write("/net/meta.json", std.bytes.of_str("{\"mean\": [1], \"scale\": [2]}"))?
+        // the bytes 1, 2, 3 and 4, after (byte - 1) * 2
+        let x: Vec<u8> = []
+        for v in [0.0f32, 2.0, 4.0, 6.0] { x.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write("/net/inputs/000.f32", x)?
+
+        // the same ranges measured on the way, and measured before and kept in a file
+        assert run(["compile", "/net", "/a.shvn", "calibrate=1"]) == 0
+        let i = image.Image.from_bytes(std.sys.Fs.read("/a.shvn")?)?
+        assert i.output.shape == net.Shape { c: 1, h: 2, w: 2 } && i.steps[0].work == 4
+        let parts = "image: ${[b.len() for (_, b) in i.parts].fold(0u64, { a, b => a + b })} bytes in ${i.parts.len()} parts"
+        assert std.sys.Stdio.Capture.stdout_text()?.lines()[0] == parts
+        let before = std.sys.Stdio.Capture.stdout_text()?.len()
+        assert run(["ranges", "/net", "1"]) == 0
+        std.sys.Fs.write("/net/ranges.txt", std.bytes.of_str(std.sys.Stdio.Capture.stdout_text()?[before..]))?
+        assert run(["compile", "/net", "/b.shvn"]) == 0
+        assert std.sys.Fs.read("/a.shvn")? == std.sys.Fs.read("/b.shvn")?
+
+        // nothing is written where something is wrong
+        assert run(["compile", "/net"]) == 64 && run(["compile", "/net", "/c.shvn", "half=1"]) == 1 && run(["compile", "/net", "/c.shvn", "halve"]) == 1
+        assert run(["compile", "/net", "/c.shvn", "weights=many"]) == 1 && run(["compile", "/net", "/c.shvn", "calibrate=no"]) == 1
+        assert run(["compile", "/net", "/c.shvn", "strips=c,d,2"]) == 1 && !std.sys.Fs.exists("/c.shvn")?
+        assert std.sys.Stdio.Capture.stderr_text()?.split("\n")[USAGE.lines().len()..] ==
+            ["Error: cannot read half=1", "Error: unknown option halve", "Error: cannot read weights=many", "Error: calibrate=no", "Error: no layer d", ""]
+    }
+}

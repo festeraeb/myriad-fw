@@ -1,0 +1,125 @@
+/// A stick for the tests as the host sees it: files under /sys and /dev, and a kernel that moves bytes to it and back.
+/// It plays a recording: every request must be the recorded one, however the kernel cuts it.
+namespace shave12
+
+/// What goes wrong at the kernel.
+@derive(Copy)
+struct Fault {
+    /// Transfer `at` (0 is the first one to the boot ROM) moves nothing: error number `error`, or no error at all (0).
+    at: u64 = 1_000_000_000
+    error: i32 = 0
+    /// The stick is gone from then on.
+    gone: bool = false
+    /// Largest number of bytes the kernel takes at once.
+    most: u64 = 16384
+    /// Taking the interface fails with this error number.
+    claim: i32 = 0
+    /// So many requests for a reset get lost.
+    deaf: u64 = 0
+    /// No firmware comes up after the boot stream.
+    asleep: bool = false
+}
+
+struct Port {
+    device: u32
+    ours: bool
+    transfers: u64
+    /// Requests for a reset so far.
+    resets: u64
+    /// Bytes of the request that is on its way.
+    part: Vec<u8>
+    next: u64
+    reply: Vec<u8>
+    wrong: str
+}
+
+/// The stick gets on the bus under another number, as the kernel does it.
+fn Port.appear(mut p: Port, id: Id) needs { std.sys.Fs } {
+    p.device += 1
+    p.ours = id.product == OURS.product
+    let plugged = try {
+        plug_in("1-10", id.text(), "1", "${p.device}")?
+        std.sys.Fs.make_dir_all("/dev/bus/usb/001")?
+        std.sys.write_text("/dev/bus/usb/001/${three(p.device)}", "")?
+    }
+    if plugged.is_err() { p.wrong = "no place for the stick" }
+}
+
+/// Takes the next bytes to the stick.
+fn Port.take(mut p: Port, list: [Exchange], data: [u8], fault: Fault) needs { std.sys.Fs } {
+    p.part.push_bytes(data)
+    if p.part == ['R'] || (!p.ours && p.part.len() == 64 && p.part[0] == 1) {
+        // a reset, whenever it comes; the recording ends with one
+        p.part.clear()
+        p.resets += 1
+        if p.resets <= fault.deaf { return }
+        if p.next + 1 == list.len() { p.next += 1 }
+        p.appear(ROM)
+        return
+    }
+    if p.next >= list.len() || !std.bytes.starts_with(list[p.next].request, p.part) {
+        if p.wrong == "" { p.wrong = "request ${p.next} begins ${spaced(p.part.view_of()[0..std.num.min(p.part.len(), 16)])}" }
+        // an answer that nobody fetched is not the answer to this
+        p.reply = []
+        return
+    }
+    if p.part.len() < list[p.next].request.len() { return }
+    p.part.clear()
+    p.reply = list[p.next].reply.clone()
+    p.next += 1
+    if p.next == 1 && !fault.asleep { p.appear(OURS) }
+}
+
+fn port(start: Id) -> std.sync.Shared<std.sync.Mutex<Port>> needs { std.sys.Fs } {
+    let p = Port { device: 6, ours: false, transfers: 0, resets: 0, part: [], next: 0, reply: [], wrong: "" }
+    p.appear(start)
+    std.sync.Shared.new_mutex(p)
+}
+
+layer Plugged(list: Vec<Exchange>, start: Id, fault: Fault): Kernel, Told needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Port>> = port(start)
+
+    fn claim(_fd: i32) fails { std.os.Errno } { if fault.claim != 0 { fail std.os.Errno { code: fault.claim } } }
+
+    fn bulk(_fd: i32, ep: u32, mut data: [u8], timeout_ms: u32) -> u64 fails { std.os.Errno } {
+        let k = state.with_mutex { mut p =>
+            p.transfers += 1
+            p.transfers - 1
+        }
+        if k == fault.at || (fault.gone && k > fault.at) {
+            // what comes after a failure begins anew
+            state.with_mutex { mut p => p.part.clear() }
+            if fault.gone { let _ = try std.sys.Fs.remove("/sys/bus/usb/devices/1-10/idVendor") }
+            if fault.error != 0 { fail std.os.Errno { code: fault.error } }
+            return 0
+        }
+        // more than 16 KiB at once was too much for usbfs in older kernels
+        if data.len() > 16384 { fail std.os.Errno { code: 22 } }
+        if ep == 0x01 && timeout_ms == 3000 {
+            let n = std.num.min(data.len(), fault.most)
+            state.with_mutex { mut p => p.take(list, data[0..n], fault) }
+            return n
+        }
+        let reply = state.with_mutex { mut p =>
+            if ep != 0x81 || timeout_ms != 5000 { p.wrong = "transfer $k: endpoint $ep, $timeout_ms ms" }
+            // a long reply goes out in several pieces
+            let n = std.num.min(data.len(), p.reply.len())
+            let r = p.reply.view_of()[..n].to_vec()
+            p.reply = p.reply.view_of()[n..].to_vec()
+            r
+        }
+        if reply.is_empty() {
+            // nothing to say: the time runs out, and what comes next begins anew
+            state.with_mutex { mut p => p.part.clear() }
+            fail std.os.Errno { code: 110 }
+        }
+        for i in 0..reply.len() { data[i] = reply[i] }
+        reply.len()
+    }
+
+    fn verdict() -> str {
+        state.with_mutex { mut p =>
+            if p.wrong != "" { p.wrong.clone() } else if p.next != list.len() { "${p.next} of ${list.len()} requests came" } else { "" }
+        }
+    }
+}

@@ -1,0 +1,131 @@
+namespace shave12
+
+/// One section of the test object.
+struct Part { name: str, kind: u32, flags: u32, data: Vec<u8>, size: u64 = 0, link: u32 = 0, info: u32 = 0, align: u32 = 1 }
+
+/// A SPARC object with these sections; their names go into the last one.
+fn object(parts: [Part]) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(52)
+    let names: Vec<u8> = []
+    let table = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let name = names.len().to_u32()
+        names.push_bytes(p.name)
+        names.push(0)
+        let last = i + 1 == parts.len()
+        let size = if last { names.len() } else if p.size > 0 { p.size } else { p.data.len() }
+        for v in [name, p.kind, p.flags, 0, out.len().to_u32(), size.to_u32(), p.link, p.info, p.align, 0] { table.push_u32_le(v) }
+        if last { out.push_bytes(names) } else { out.push_bytes(p.data) }
+    }
+    let at = out.len()
+    out.push_bytes(table)
+    // "\x7fELF", 32 bits, little endian, version 1; type 1 (object), machine 2 (SPARC)
+    for (k, v) in [(0u64, 0x464C_457Fu32), (4, 0x0001_0101), (16, 0x0002_0001), (32, at.to_u32())] { out.put_u32_le(k, v) }
+    out.put_u16_le(48, parts.len().to_u16())
+    out.put_u16_le(50, (parts.len() - 1).to_u16())
+    out.into_vec()
+}
+
+/// `.text.entry` holds one word per relocation kind and a last one that nobody touches; all name `f`, 4 bytes into `.text`.
+fn sample(kind_of_last: u32, home_of_f: u32) -> Vec<u8> { far_sample(kind_of_last, home_of_f, 0) }
+
+/// The same with the call and the branch going to `f` + `further`.
+fn far_sample(kind_of_last: u32, home_of_f: u32, further: u32) -> Vec<u8> {
+    let entry = to_bytes([0, 0x4000_0000, 0x1080_0000, 0x0300_0000, 0x8210_6000, 0x0100_0000])
+    let rela = to_bytes([
+        0, 1 << 8 | 3, 0x100, 4, 1 << 8 | 7, further, 8, 1 << 8 | 8, further, 12, 1 << 8 | 9, 0, 16, 1 << 8 | kind_of_last, 0,
+    ])
+    let symbols = to_bytes([0, 0, 0, 0, 1, 4, 0, home_of_f << 16])
+    object([
+        Part { name: "", kind: 0, flags: 0, data: [] },
+        Part { name: ".text", kind: 1, flags: ALLOC, data: to_bytes([1, 2]) },
+        Part { name: ".text.entry", kind: 1, flags: ALLOC, data: entry },
+        Part { name: ".bss", kind: NOBITS, flags: ALLOC, data: [], size: 5 },
+        Part { name: ".rela.text.entry", kind: RELA, flags: 0, data: rela, link: 5, info: 2 },
+        Part { name: ".symtab", kind: SYMTAB, flags: 0, data: symbols, link: 6 },
+        Part { name: ".strtab", kind: 3, flags: 0, data: b"\0f\0".to_vec() },
+        Part { name: ".shstrtab", kind: 3, flags: 0, data: [] },
+    ])
+}
+
+test "the entry section comes first and every relocation kind is filled in" {
+    let image = link_object(sample(12, 1), 0x1000, ".text.entry")?
+    // f lies at 0x1000 + 24 + 4 = 0x101c
+    assert to_words(image) == [
+        0x111C, 0x4000_0006, 0x1080_0005, 0x0300_0004, 0x8210_601C, 0x0100_0000,
+        1, 2,
+        0, 0,
+    ]
+}
+
+/// The branch lies at 0x1008, `f` at 0x101c. The call before it reaches everything.
+test "a branch reaches 2^21 instructions back and one less forward, no further" {
+    for (distance, call, branch) in [(0x1F_FFFFi32, 0x4020_0000u32, 0x109F_FFFFu32), (-0x20_0000, 0x7FE0_0001, 0x10A0_0000)] {
+        let object = far_sample(12, 1, (4 * distance).to_u32().wrapping_sub(0x14))
+        let words = to_words(link_object(object, 0x1000, ".text.entry")?)
+        assert words[1] == call && words[2] == branch
+    }
+    for distance in [0x20_0000i32, -0x20_0001] {
+        let object = far_sample(12, 1, (4 * distance).to_u32().wrapping_sub(0x14))
+        assert why(try link_object(object, 0x1000, ".text.entry")) == "relocation type 8 at 0x8 is not supported"
+    }
+}
+
+test "a section begins at a multiple of its alignment, and the image ends with a whole word" {
+    let object = object([
+        Part { name: "", kind: 0, flags: 0, data: [] },
+        Part { name: ".text", kind: 1, flags: ALLOC, data: [1, 2, 3, 4, 5], align: 16 },
+        Part { name: ".text.entry", kind: 1, flags: ALLOC, data: [7] },
+        Part { name: ".shstrtab", kind: 3, flags: 0, data: [] },
+    ])
+    assert to_words(link_object(object, 0, ".text.entry")?) == [7, 0, 0, 0, 0x0403_0201, 5]
+}
+
+test "what the linker refuses, and why" {
+    assert why(try link_object([], 0, ".text")) == "not a 32-bit little-endian SPARC object"
+    assert why(try link_object(b"\x7fELF\x02\x01\x01", 0, ".text")) == "not a 32-bit little-endian SPARC object"
+    assert why(try link_object(sample(12, 1), 0, ".start")) == "no section .start"
+    assert why(try link_object(sample(99, 1), 0, ".text.entry")) == "relocation type 99 at 0x10 is not supported"
+    assert why(try link_object(sample(12, 0), 0, ".text.entry")) == "undefined symbol f"
+    let whole = sample(12, 1)
+    // cut anywhere, it says so and does not crash
+    for n in 0..whole.len() { assert (try link_object(whole.view_of()[0..n], 0, ".text.entry")).is_err() }
+}
+
+/// Byte for byte what tools/mkmvcmd.py writes, the format our probes and the monitor booted with.
+test "the boot stream is the one that booted" {
+    let want = b"MA2x\xa8\x14\0\0cesarops-probe.elf\0".to_vec()
+    want.push_bytes(b"\x9a\x28\x00\xfc\x20\x11\x11\x11\x11\x9a\x30\x00\xfc\x20\x11\x11\x11\x11\xa8\x07\0\0.text\0")
+    while (want.len() + 7) % 4 != 0 { want.push(0) }
+    want.push_bytes(b"\x8a\x00\x00\x18\x70\x02\x00")
+    assert want.len() % 4 == 0
+    want.push_bytes([1, 0, 0, 0, 2, 0, 0, 0])
+    want.push_bytes(b"\xa4\x00\x00\x18\x70\x00")
+    assert boot_stream([1, 0, 0, 0, 2, 0, 0, 0], 0x7018_0000)? == want
+}
+
+/// The bytes left over would stand where the boot ROM expects the start command.
+test "an image that is empty, no whole number of words or too long for one load command is refused" {
+    // the length in words stands before the data
+    for (bytes, words) in [(4u64, 1u16), (65536, 0x4000), (70000, 17500), (262140, 0xFFFF)] {
+        let stream = boot_stream(Vec.filled<u8>(bytes, 1), 0x7018_0000)?
+        assert std.bytes.load_u16_le(stream, stream.len() - 6 - 4 * words.to_u64() - 2) == words
+    }
+    for n in [0u64, 1, 5, 6, 7, 262141] {
+        assert why(try boot_stream(Vec.filled<u8>(n, 1), 0x7018_0000)) == "an image of $n bytes: the boot ROM loads whole words"
+    }
+    assert why(try boot_stream(Vec.filled<u8>(262144, 1), 0x7018_0000)) == "262144 bytes are too many for one load command"
+}
+
+test "a section of gigabytes is refused before it is made" {
+    for (size, align) in [(0xFFFF_FFF0u64, 4u32), (4, 0x8000_0000), (CMX_BYTES.to_u64() - 3, 1)] {
+        let parts = [
+            Part { name: "", kind: 0, flags: 0, data: [] },
+            Part { name: ".text.entry", kind: 1, flags: ALLOC, data: to_bytes([1]) },
+            Part { name: ".bss", kind: NOBITS, flags: ALLOC, data: [], size: size, align: align },
+            Part { name: ".shstrtab", kind: 3, flags: 0, data: [] },
+        ]
+        assert why(try link_object(object(parts), 0x1000, ".text.entry")) .starts_with(".bss does not fit: $size bytes at 0x")
+    }
+}

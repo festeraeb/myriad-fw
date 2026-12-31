@@ -1,0 +1,306 @@
+/// The five stages of the SHAVE bring-up. Each step answers yes or no; the first no ends the run.
+namespace shave12
+
+/// What the stages need: the stick, a place to print, a clock.
+pub bundle Bench = { Link, std.sys.Stdio, std.sys.Clock }
+
+const STAGES: [(str, str); 5] = [
+    ("a", "SHAVE 0: power, clock, reset"),
+    ("b", "SHAVE 0 runs our code and writes to CMX"),
+    ("c", "the other 11, one after the other"),
+    ("d", "all 12 together"),
+    ("e", "add two blocks on 12 SHAVEs"),
+]
+
+fn is_stage(id: str) -> bool {
+    for i in 0..STAGES.len() { if STAGES[i].0 == id { return true } }
+    false
+}
+
+fn run_stage(id: str, power: bool) needs { Bench } fails { Trouble } {
+    match id {
+        "a" => stage_a(power)?
+        "b" => stage_b()?
+        "c" => stage_c(power)?
+        "d" => stage_d()?
+        _ => stage_e()?
+    }
+}
+
+/// Runs the stages up to `until`. `power` allows switching on the power islands of the SHAVEs.
+pub fn run_stages(power: bool, until: str) needs { Bench } fails { Trouble } {
+    for i in 0..STAGES.len() {
+        let (id, title) = STAGES[i].clone()
+        if id > until { break }
+        say("STAGE $id  $title")
+        run_stage(id, power) catch {
+            Trouble { text } => {
+                say("STAGE $id  FAIL  $text\n")
+                fail Trouble { text: "stage $id failed: $text" }
+            }
+        }
+        say("STAGE $id  PASS\n")
+    }
+}
+
+/// One answer. A no is also a failure.
+fn step(ok: bool, what: str, seen: str) needs { std.sys.Stdio } fails { Trouble } {
+    let line = if ok { "  yes $what" } else { "  NO  $what" }
+    if seen != "" { line.push(": $seen") }
+    say(line)
+    if !ok { fail Trouble { text: "$what: $seen" } }
+}
+
+// ---- stage a: power, clock and reset of SHAVE 0, its registers hold what we write
+
+const STATE: [(str, u32, [u32; 6]); 4] = [
+    ("clocks   ", CPR, [0x00, 0x04, 0x10, 0x14, 0x34, 0x54]),
+    ("power    ", PWR, [0x20, 0x24, 0x28, 0x2C, NO_WORD, NO_WORD]),
+    ("SHAVE clk", SCK, [0x48, 0x50, NO_WORD, NO_WORD, NO_WORD, NO_WORD]),
+    ("SHAVE 0  ", shave(0), [0x1000, 0x1004, 0x100C, 0x1024, 0x6010, NO_WORD]),
+]
+const NO_WORD: u32 = 0xFFFF_FFFF
+
+fn show_state(when: str) needs { Bench } fails { Trouble } {
+    say("  registers $when:")
+    for i in 0..STATE.len() {
+        let (name, base, offsets) = STATE[i].clone()
+        let line = "    $name ${bare8(base)}:"
+        for o in offsets {
+            if o != NO_WORD { line.push("  +${std.text.fmt_hex_u64(o.to_u64(), 1)}=${bare8(peek(base + o)?)}") }
+        }
+        say(line)
+    }
+}
+
+fn start_shave(n: u32, power: bool) needs { Bench } fails { Trouble } {
+    let code = bring_up(n, power)?
+    if code == E_NEEDS_POWER {
+        fail Trouble { text: "the power island of SHAVE $n is off. Switching it on has not been done on our stick before; run again with --power-on to allow it" }
+    }
+    step(code == OK, "SHAVE $n is powered, clocked, out of reset and holds register values", answer_text(code))?
+}
+
+fn stage_a(power: bool) needs { Bench } fails { Trouble } {
+    show_state("before")?
+    let on = peek(PWR + 0x2C)?
+    let list = ["$n" for n in 0..SHAVES if on & island(n) != 0]
+    say("  SHAVE power islands on: ${if list.is_empty() { "none" } else { std.text.join(list, " ") }}")
+    start_shave(0, power)?
+    show_state("after")?
+    place_stubs(0)?
+    step(true, "slice 0 of the CMX holds what we write", "")?
+}
+
+fn place_stubs(n: u32) needs { Link } fails { Trouble } {
+    place(slice(n) + STUB, stub_code()?)?
+    place(slice(n) + STUB2, stub_code()?)?
+}
+
+// ---- stage b: SHAVE 0 runs code: a row of waits, then every instruction form we use, then a store
+
+/// Runs machine code known on this chip only: waits, then the stop.
+fn sled(n: u32) -> RunResult needs { Link } fails { Trouble } {
+    let p = sled_code()?
+    let entry = slice(n) + CODE
+    place(entry, p.code)?
+    run_jobs([Job { shave: n, entry: entry, stub: entry + p.stop }], false)?
+}
+
+fn stage_b() needs { Bench } fails { Trouble } {
+    let r = sled(0)?
+    step(r.code == OK, "it runs a row of waits and stops at their end (machine code known on this chip)", r.jobs[0].text())?
+
+    let wrong: Vec<str> = []
+    for g in check_groups() {
+        let many = g.checks.len()
+        let right: u64 = 0
+        let shown = ""
+        for c in g.checks {
+            let p = probe_code(c.insn)?
+            let stub = if c.jumps { STUB2 } else { CODE + p.stop }
+            let seen = probe(0, p.code, c.special, CMX + stub)?
+            let ok = seen.in_time && seen.regs == c.regs && seen.memory == c.memory
+            if ok { right += 1 }
+            if many == 1 { shown = seen.text() }
+            if many > 1 && !ok && shown == "" { shown = ", first wrong ${c.insn.text()} [${spaced(c.insn.encode()?)}]: ${seen.text()}" }
+        }
+        if many > 1 { shown = "$right of $many$shown" }
+        if (try step(right == many, "${g.text} does what we think", shown)).is_err() { wrong.push(g.text.clone()) }
+    }
+    let (ok, seen) = store(0)?
+    if (try step(ok, "LSU0.STO.32 writes the known word to CMX", seen)).is_err() { wrong.push("LSU0.STO.32 of the known word") }
+    if !wrong.is_empty() { fail Trouble { text: "the MA2450 reads these differently: ${std.text.join(wrong, ", ")}" } }
+}
+
+const KNOWN_WORD: u32 = 0xC0DE_5A7E
+
+/// SHAVE `n` stores the known word: the test of stages b and c.
+fn store(n: u32) -> (bool, str) needs { Link } fails { Trouble } {
+    let p = store_code()?
+    let seen = probe(n, p.code, [(17, KNOWN_WORD)], slice(n) + CODE + p.stop)?
+    let ok = seen.in_time && seen.regs.is_empty() && seen.memory == [(slice(n) + SINK + 16 * 18, KNOWN_WORD)]
+    (ok, seen.text())
+}
+
+// ---- stage c: the same on SHAVE 1 to 11, one after the other
+
+fn stage_c(power: bool) needs { Bench } fails { Trouble } {
+    for n in 1..SHAVES {
+        start_shave(n, power)?
+        place_stubs(n)?
+        let r = sled(n)?
+        step(r.code == OK, "SHAVE $n runs and stops", r.jobs[0].text())?
+        let (ok, seen) = store(n)?
+        step(ok, "SHAVE $n writes the known word to its CMX", seen)?
+    }
+}
+
+/// Runs the jobs and fails for the one that did not finish.
+fn finish_jobs(jobs: [Job], serial: bool) needs { Link } fails { Trouble } {
+    let r = run_jobs(jobs, serial)?
+    if r.code == OK { return }
+    let k = std.num.min(r.failed.to_u64(), jobs.len() - 1)
+    fail Trouble { text: "SHAVE ${jobs[k].shave} did not finish: ${r.jobs[k].text()}" }
+}
+
+// ---- stage d: all 12 together, each writing its own index and a sum
+
+const ROUNDS: u32 = 10
+const UNTOUCHED: u32 = 0xEEEE_EEEE
+
+fn stage_d() needs { Bench } fails { Trouble } {
+    for n in 0..SHAVES { place(slice(n) + CODE, sum_code()?)? }
+    let right: [u32; 12] = [0; 12]
+    let first_wrong = ""
+    for round in 1..=ROUNDS {
+        let mark = 0xD07E_0000 | round
+        let jobs: Vec<Job> = []
+        for n in 0..SHAVES {
+            let order = slice(n) + DATA
+            let out = order + 0x100
+            fill(out, 4, UNTOUCHED)?
+            place(order, [n, next_random(round << 8 | n), out, mark])?
+            jobs.push(Job { shave: n, entry: slice(n) + CODE, stub: slice(n) + STUB, mark_at: out + 8, mark: mark, arg: .Some(order) })
+        }
+        finish_jobs(jobs, false)?
+        for n in 0..SHAVES {
+            let got = dump(slice(n) + DATA + 0x100, 4)?
+            if got == [n, n.wrapping_add(next_random(round << 8 | n)), mark, UNTOUCHED] {
+                right[n.to_u64()] += 1
+            } else if first_wrong == "" {
+                first_wrong = "SHAVE $n, round $round: [${std.text.join([bare8(w) for w in got], ", ")}]"
+            }
+        }
+    }
+    let seen = "right rounds of $ROUNDS per SHAVE: ${std.text.join(["$r" for r in right], " ")}"
+    step(first_wrong == "", "all 12 started together write their own index and the right sum", if first_wrong == "" { seen } else { first_wrong })?
+}
+
+// ---- stage e: adding two blocks of numbers on 12 SHAVEs, checked word for word, with the time for 1 and for 12
+
+/// Offsets in each slice.
+const BLOCK_A: u32 = 0x8000
+const BLOCK_B: u32 = 0xC000
+const BLOCK_OUT: u32 = 0x1_0000
+const TURNS: u32 = 0x1_4000
+const ORDERS: u32 = 0x1_5400
+const MARKS: u32 = 0x1_5800
+const WORDS: u32 = 4096
+
+/// SHAVE `who` adds part `part`; its order, turn list and mark lie in its own slice.
+fn part_order(who: u32, part: u32) -> u32 { slice(who) + ORDERS + 64 * part }
+fn part_job(who: u32, part: u32) -> Job {
+    Job {
+        shave: who, entry: slice(who) + CODE, stub: slice(who) + STUB,
+        mark_at: slice(who) + MARKS + 4 * part, mark: 0xADD0_0000 | part, arg: .Some(part_order(who, part)),
+    }
+}
+
+fn stage_e() needs { Bench } fails { Trouble } {
+    let p = add_blocks_code()?
+    let turns = WORDS / TURN
+    // what the host computes for each part
+    let sums: Vec<Vec<u32>> = []
+    for n in 0..SHAVES {
+        let base = slice(n)
+        place(base + CODE, p.code)?
+        place(base + TURNS, [base + CODE + if t < turns { p.turn } else { p.finish } for t in 1..=turns])?
+        let seed_a = 0xA11C_E000 + n
+        let seed_b = 0xB0B0_0000 + n
+        generate(base + BLOCK_A, WORDS, seed_a)?
+        generate(base + BLOCK_B, WORDS, seed_b)?
+        let a = random_words(seed_a, WORDS)
+        let b = random_words(seed_b, WORDS)
+        if dump(base + BLOCK_A, WORDS)? != a || dump(base + BLOCK_B, WORDS)? != b {
+            fail Trouble { text: "the input numbers in slice $n are not the ones made on the host" }
+        }
+        sums.push([a[i].wrapping_add(b[i]) for i in 0..a.len()])
+    }
+
+    let together = [part_job(n, n) for n in 0..SHAVES]
+    let alone = [part_job(0, part) for part in 0..SHAVES]
+    for n in 0..SHAVES { give_order(n, n, together[n.to_u64()])? }
+    for part in 1..SHAVES { give_order(0, part, alone[part.to_u64()])? }
+
+    add_and_check(together, false, sums, "12 SHAVEs, one part each")?
+    add_and_check(alone, true, sums, "SHAVE 0 alone, all 12 parts")?
+
+    let one = time_ms(alone, true, 41, " 1 SHAVE ")?
+    let twelve = time_ms(together, false, 401, "12 SHAVEs")?
+    say("  12 SHAVEs are ${fixed(one / twelve, 2)} times as fast as 1 (starting them included)")
+    check_sums(sums, "after the timing runs")?
+}
+
+fn give_order(who: u32, part: u32, j: Job) needs { Link } fails { Trouble } {
+    let s = slice(part)
+    place(part_order(who, part), [s + BLOCK_A, s + BLOCK_B, s + BLOCK_OUT, slice(who) + TURNS, j.mark_at, j.mark])?
+}
+
+fn add_and_check(jobs: [Job], serial: bool, sums: [Vec<u32>], who: str) needs { Bench } fails { Trouble } {
+    for n in 0..SHAVES { fill(slice(n) + BLOCK_OUT, WORDS, UNTOUCHED)? }
+    finish_jobs(jobs, serial)?
+    check_sums(sums, who)?
+}
+
+/// Compares the whole result with the sums computed here.
+fn check_sums(sums: [Vec<u32>], who: str) needs { Bench } fails { Trouble } {
+    let wrong: u64 = 0
+    let first = ""
+    for n in 0..SHAVES {
+        let got = dump(slice(n) + BLOCK_OUT, WORDS)?
+        let want = sums[n.to_u64()]
+        for i in 0..got.len() {
+            if got[i] == want[i] { continue }
+            wrong += 1
+            if first == "" { first = "part $n, word $i: ${hex8(got[i])} instead of ${hex8(want[i])}" }
+        }
+    }
+    let total = SHAVES * WORDS
+    let seen = if wrong == 0 { "$total of $total words" } else { "$wrong of $total wrong, first $first" }
+    step(wrong == 0, "$who: every word equals the sum computed on the host", seen)?
+}
+
+/// Milliseconds of one round of the jobs: many rounds less one round, so the way to the stick and back is not in it.
+fn time_ms(jobs: [Job], serial: bool, rounds: u32, who: str) -> f64 needs { Bench } fails { Trouble } {
+    give_jobs(jobs, serial)?
+    let runs: Vec<f64> = []
+    for _ in 0..5 {
+        let one = timed_start(1)?
+        let many = timed_start(rounds)?
+        runs.push((many - one) / (rounds - 1).to_f64() * 1e3)
+    }
+    runs.sort()
+    say("  time $who: ${fixed(runs[2], 4)} ms for ${SHAVES * WORDS} words (median of 5, spread ${fixed(runs[4] - runs[0], 4)})")
+    runs[2]
+}
+
+fn timed_start(rounds: u32) -> f64 needs { Bench } fails { Trouble } {
+    let begin = std.sys.Clock.now()
+    let code = start(rounds)?
+    let took = seconds_since(begin)
+    if code != OK { fail Trouble { text: "timing run: ${answer_text(code)}" } }
+    took
+}
+
+fn fixed(v: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, decimals) }

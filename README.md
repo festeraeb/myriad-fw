@@ -10,7 +10,7 @@ One exception, only if you ask for it: to use the stick's 512 MB, you give the b
 | Boots, USB, memory read and write, own code on the LEON processor | yes, since 2026-10-31 | yes |
 | All 12 SHAVE vector cores run our code | yes, since 2026-12-29 | yes |
 | Vector instructions: 44 of the forms our networks use | yes, 2026-12-30 | yes |
-| Whole neural networks | **not yet** | yes: digits, person or not, SqueezeNet 1.1 |
+| Whole neural networks | yes, 2026-12-30: digits 0.8 ms, person or not 2.1 ms, SqueezeNet 1.1 23 ms per picture, with both transfers | yes, the same bytes |
 | Networks larger than 2 MB, weights in the stick's 512 MB | **not yet** | yes: MobileNet v1 ([how](docs/NETWORKS.md)) |
 
 - In the model the three networks give the class ONNX Runtime gives, on all but 7 of 2,038 test pictures (weights in 8 bits).
@@ -41,7 +41,7 @@ A program that runs wild on the cores can hang the stick. Then only unplugging h
 | `crates/shave-nn` | the compiler: ONNX file in, one image for the chip out |
 | `kernels/`, `isa/` | the programs of the SHAVEs as text, and the table of instructions they use |
 | `host/` | program and library for the computer: boot, USB, tests, `look` |
-| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. So far: [the LEON program](blood/leon/README.md), not on the stick yet |
+| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. [The LEON program](blood/leon/README.md), [the host tool](blood/host/README.md) and [the compiler](blood/nn/README.md): they do the same as the Rust ones in our model of the chip, none ran on the stick yet |
 | `docs/` | [networks](docs/NETWORKS.md), [the whole record with every measurement](docs/USB_BRINGUP_SPEC.md), [earlier steps](docs/HISTORY.md) |
 
 ## Credits

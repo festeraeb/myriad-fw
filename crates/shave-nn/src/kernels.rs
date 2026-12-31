@@ -8,7 +8,7 @@
 
 use crate::plan::{CMX, R, SHAVES, SLICE};
 use shave_asm::asm::assemble;
-use shave_asm::isa::isa;
+use shave_asm::isa::{isa, Unit};
 use shave_asm::sched::{join_waits, pack, Grid};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -78,8 +78,24 @@ fn driver() -> String {
     let load: String = (0..12).map(|k| format!("lsu.ldo.32 i{} i2 {}\n", 4 + k, 4 * k)).collect();
     let least: String = (1..12).map(|k| format!("iau.mini i4 i4 i{}\n", 4 + k)).collect();
     let own = format!("iau.shri.u32 i0 {MINE} 1\niau.add i0 i0 i2\nnop 1\nlsu.sto.32 i3 i0 0\n");
-    t += &pack(&format!("wait:\n{}{own}wait_more:\n{load}{least}cmu.cmii.i32 i4 i3\npeu.pc1c lt | bru.bra wait_more\n{}", words(&[("i2", 2), ("i3", 3)]), leave()));
+    // One look at all of them. A SHAVE that has to wait then asks for one counter after another, and not often: when two want
+    // the same piece of memory the lower number wins, always, and six of them that asked without a pause kept the other
+    // six from ever finishing their work (seen on the stick).
+    t += &pack(&format!(
+        "wait:\n{}{own}{load}{least}cmu.cmii.i32 i4 i3\npeu.pc1c gte | bru.bra wait_over\niau.addi i5 i2 48\nwait_next:\nlsu.ldo.32 i4 i2 0\n\
+         cmu.cmii.i32 i4 i3\npeu.pc1c gte | bru.bra wait_here\nnop 16\nbru.bra wait_next\nwait_here:\niau.addi i2 i2 4\niau.sub i4 i5 i2\n\
+         cmu.cmz.i32 i4\npeu.pc1c neq | bru.bra wait_next\nwait_over:\n{}",
+        words(&[("i2", 2), ("i3", 3)]), leave()
+    ));
     t
+}
+
+/// One of a row of accesses that step the same register; `last` is where the one before stands.
+fn step(g: &mut Grid, text: &str, last: Option<i64>, from: i64, to: i64, copies: u8) -> i64 {
+    match last {
+        Some(at) => g.follow(text, at, from, to, copies),
+        None => g.put(text, from, to, copies),
+    }
 }
 
 /// Convolution: 8 output channels of 4 pixels at a time. 16 weight vectors stay in v0..v15; every input value is spread
@@ -131,13 +147,14 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>, far: bool) ->
 
     // where the next inputs are: two offsets per block, new pixels after the last block of a group
     let a = g.put("lsu.ldi.32 i8 i14", t0, end, NEW);
-    let b = g.put("lsu.ldi.32 i10 i14", a + 1, end, NEW);
-    g.put("iau.addi i14 i27 0", b + 1, end, L | P);
-    let mut from = t0;
+    let b = g.follow("lsu.ldi.32 i10 i14", a, a + 1, end, NEW);
+    g.put("iau.addi i14 i27 0", b + 2, end, L | P);
+    let mut last = None;
     let mut pixel = [0; 4];
     for p in 0..4 {
-        from = g.put(&format!("lsu.ldi.32 i{p} i15"), from, end, L | P) + 1;
-        pixel[p] = g.put(&format!("iau.add i{p} i20 i{p}"), from - 1 + load, end, L | P) + 1;
+        let at = step(&mut g, &format!("lsu.ldi.32 i{p} i15"), last, t0, end, L | P);
+        pixel[p] = g.put(&format!("iau.add i{p} i20 i{p}"), at + load, end, L | P) + 1;
+        last = Some(at);
     }
     let mut offset = [a + load, b + load];
     if !bytes {
@@ -147,11 +164,12 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>, far: bool) ->
         offset[0] += 1;
     }
     let mut place = [0; 4];
-    from = t0;
+    last = None;
     for (p, ready) in place.iter_mut().enumerate() {
         let i = 4 + p;
-        from = g.put(&format!("lsu.ldi.32 i{i} i29"), from, end, L) + 1;
-        *ready = g.put(&format!("iau.add i{i} i21 i{i}"), from - 1 + load, end, L) + 1;
+        let at = step(&mut g, &format!("lsu.ldi.32 i{i} i29"), last, t0, end, L);
+        *ready = g.put(&format!("iau.add i{i} i21 i{i}"), at + load, end, L) + 1;
+        last = Some(at);
     }
     g.put("iau.addi i22 i28 0", t0, branch - 2, L | P);
     g.put("iau.subi i22 i22 1", t0, branch - 2, N);
@@ -160,21 +178,24 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>, far: bool) ->
     // weights for the next block: each register is free after its last product and needed again 23 cycles later
     g.put("iau.addi i12 i25 0", t0, 69, L | P);
     if small {
-        let mut from = 70;
+        let mut last = None;
         for k in 0..16 {
-            let t = g.put(&format!("lsu.ldi.128.i8.i16 v{k} i12"), from.max(70 + k), 92 + k - load - latency("cmu.cpvv.i16.f16"), NEW);
+            let t = step(&mut g, &format!("lsu.ldi.128.i8.i16 v{k} i12"), last, 70 + k, 92 + k - load - latency("cmu.cpvv.i16.f16"), NEW);
             g.put(&format!("cmu.cpvv.i16.f16 v{k} v{k}"), t + load, 92 + k - latency("cmu.cpvv.i16.f16"), NEW);
-            from = t + 1;
+            last = Some(t);
         }
     } else {
         // the lower halves of all vectors lie together, then the upper ones: each of the two pointers steps by itself
         g.put("iau.addi i13 i26 0", t0, 69, L | P);
-        let mut from = [70, 70];
+        let mut last = [None; 2];
         for k in 0..16 {
             for (h, half) in ["l", "h"].iter().enumerate() {
-                from[h] = g.put(&format!("lsu.ldi.64.{half} v{k} i{}", 12 + h), from[h].max(70 + k), 92 + k - load, NEW) + 1;
+                // a unit for each pointer: only so both can step in every cycle
+                g.prefer = [Unit::Lsu1, Unit::Lsu0][h];
+                last[h] = Some(step(&mut g, &format!("lsu.ldi.64.{half} v{k} i{}", 12 + h), last[h], 70 + k, 92 + k - load, NEW));
             }
         }
+        g.prefer = Unit::Lsu1;
     }
     // inputs for the next block: from the last use of the register until 7 cycles before the first
     for (p, j, from, use_at) in [(0, 0, 54, 92), (0, 1, 62, 100), (1, 0, t0, 115), (1, 1, t0, 123), (2, 0, 100, 138), (2, 1, 108, 146), (3, 0, 77, 161), (3, 1, 85, 169)] {
@@ -193,7 +214,7 @@ fn conv(name: &str, bytes: bool, small: bool, packed: Option<u32>, far: bool) ->
         let m = g.put(&format!("vau.mul.f16 v{v} v{v} v29"), done[p].max(t0), end, L);
         let c = g.put(&format!("cmu.clampab.f16 v{v} v30 v31"), m + mul, end, L);
         let s = g.put(&format!("lsu.sti.64.l v{v} i{d}"), (c + cmp).max(place[p]), end, L);
-        let s = g.put(&format!("lsu.st.64.h v{v} i{d}"), s + 1, end, L);
+        let s = g.follow(&format!("lsu.st.64.h v{v} i{d}"), s, s + 1, end, L);
         g.put(&format!("cmu.cpvv v{v} v28"), s, if p == 0 { branch + 1 - latency("cmu.cpvv") } else { end }, L);
     }
 
@@ -328,7 +349,7 @@ fn pixelwise(name: &str, period: i64, uses: [i64; 9], bytes: bool, constants: &s
         g.put(&format!("lsu.st.64.l {result} i25"), ready.max(place), end, ALL);
     } else {
         let s = g.put(&format!("lsu.sti.64.l {result} i25"), ready.max(place), end - 1, ALL);
-        g.put(&format!("lsu.st.64.h {result} i25"), s + 1, end, ALL);
+        g.follow(&format!("lsu.st.64.h {result} i25"), s, s + 1, end, ALL);
     }
     // rows of the window: i8, i9, i10; columns: i2, i4, i6 and 8 bytes further i3, i5, i7
     let first = uses.iter().map(|u| u - period + 1).min().unwrap_or(0);
@@ -426,7 +447,7 @@ fn average() -> String {
     let outer = enter("mean")
         + &words(&[("i4", 2), ("i6", 3), ("i5", 4), ("i7", 5), ("i8", 6), ("i9", 7)])
         // S0, D0, step from pixel to pixel, step from row to row less the pixels in it, pixels in a row, rows
-        + "iau.shli i0 i31 4\niau.add i4 i4 i0\niau.add i6 i6 i0\nvau.xor v1 v1 v1\n"
+        + "iau.shli i0 i31 4\niau.add i4 i4 i0\niau.add i6 i6 i0\nvau.xor v1 v1 v1\nvau.xor v5 v5 v5\n"
         + "mean_row:\niau.subi i23 i8 1\n";
     let (low, high) = g.passes();
     t += &pack(&outer);
@@ -434,11 +455,13 @@ fn average() -> String {
         t += &join_waits(&g.lines(0, |p| p <= j));
     }
     t += &format!("mean_loop:\n{}", join_waits(&g.lines(1, |_| true)));
+    // every row has a sum of its own: one sum over thousands of pixels would stop growing. Its last addition takes a moment.
+    t += "    nop 2\n";
     // the loop may have gone on to pixels behind the row
     let back = "iau.sub i4 i4 i5\n".repeat((high - low) as usize);
-    t += &pack(&(back + "iau.add i4 i4 i7\niau.subi i9 i9 1\ncmu.cmz.i32 i9\npeu.pc1c neq | bru.bra mean_row\n"
+    t += &pack(&(back + "vau.add.f16 v5 v5 v1\nvau.xor v1 v1 v1\niau.add i4 i4 i7\niau.subi i9 i9 1\ncmu.cmz.i32 i9\npeu.pc1c neq | bru.bra mean_row\n"
         + &words(&[("i10", 8)]) + &load_vector(2, "i10", 0) + &load_vector(3, "i10", 16) + &load_vector(4, "i10", 32)
-        + "vau.mul.f16 v1 v1 v4\ncmu.clampab.f16 v1 v2 v3\nlsu.sti.64.l v1 i6\nlsu.st.64.h v1 i6\n\
+        + "vau.mul.f16 v1 v5 v4\ncmu.clampab.f16 v1 v2 v3\nlsu.sti.64.l v1 i6\nlsu.st.64.h v1 i6\n\
            iau.addi i31 i31 1\niau.subi i18 i18 1\ncmu.cmz.i32 i18\npeu.pc1c neq | bru.bra mean_piece\nmean_done:\n" + &leave()));
     t
 }

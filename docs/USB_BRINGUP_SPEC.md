@@ -524,32 +524,52 @@ sum the last product went to. So a sum starts with three MACPZ in a row, has no 
 ### 18.3 Packets
 
 Two instructions that start together may share one header: codes 1 = VAU + CMU, 2 = VAU + LSU0, 4 = CMU + LSU0, 6 = CMU + IAU, first the body of the first one. [S: lab t7]
-Any others need the long header: 4 bits `1111`, then two bits for each of VAU, CMU, LSU0, LSU1, SAU, IAU, BRU, PEU (0 = not in this packet, else its size), then the bodies in this order. **[P; not yet seen on our stick]**
+Any others need the long header of 24 bits: the byte 0x0F, then two bits for each of VAU, CMU, LSU0, LSU1, SAU, IAU, BRU, PEU (0 = not in this packet, else its size) at the bits 8, 10, .. 22, then the bodies in this
+order. **[M]** The patent shows 4 bits and the sizes, 20 in all; the chip has 4 more bits behind the first 4.
 Code 7 was another matter: with random bodies some packets acted as branches and one run hung the stick (2026-12-30). Never put random bits into BRU or PEU.
 
-### 18.4 What the first network run has to confirm
+### 18.4 What the chip has shown since
 
-Not proven on our stick when this was written:
+All of this was measured on our stick on 2026-12-30, with small programs that ran on the chip and in the model (`shave12 trial`, `shave12 fuzz`). The model (`crates/shave-asm/src/sim.rs`) refuses what is
+called wrong here, and the scheduler keeps clear of it.
 
-* the long header; the lane numbers of SWZV8; the numbers of the conditions (eq 0, neq 1, lt 2, lte 3, gt 4, gte 5);
-* that BRU.BRA counts from the start of its packet, and what its 8-bit field means (we write the bytes of code executed in the 6 cycles after it; runs on the stick had at most 24 of them, the kernels have up to 66);
-  BRU.JMP under a condition, and with 5 bytes behind it;
-* CMII, LDX, CLAMPAB, MINI, LDI.32, ST.64.H, SHL and SHR with a number; two loads that step the same register in a row; how CPVV.F16.U8FS rounds;
-* the latencies of MACPW (12), CMU (3), IAU.MUL (2) and of loads into integer registers (7: measured for vector registers only);
-* a sum that is an address in the very next cycle (the loops do that; outside them the kernels wait a cycle, before a jump two);
-* ADD and MUL that start 1 to 4 cycles behind MACPW, while its sum is still being added up;
-* whether copies and maxima of the CMU change the flags of a comparison;
-* what happens to numbers below 2^-14 (**M**: they count as zero; no byte of our three networks depends on it).
+* **Conditions are a mask**: 1 equal, 2 greater, 4 less. So eq 1, gt 2, gte 3, lt 4, lte 5, neq 6; 0 is never true.
+* **Results that meet.** Two results that arrive by one way in the same cycle spoil each other. The IAU has one way (MUL after 2 cycles, the others after 1). The VAU has one (XOR after 1, whole-number ADD and SUB after 2,
+  others after 3; MACPW takes it after 5 and 10) and two adders, one for 16-bit floats and one for everything else, that MACPW uses too. The CMU has one for vectors and one for integers (copies after 2, others after 3), and LSU1
+  steps its base registers through the second one. The table is `uses` in `sim.rs`.
+* **Shared read ports.** The first integer a CMU instruction reads comes through the port that LSU1 uses for the distance of LDX, the second one through that of LSU1's base. CLAMPAB reads its third vector where LSU0 reads
+  the 64 bits it stores. Such pairs must not start together.
+* **A stepped base register** (LDI, STI) is seen by the same load/store unit as an address in the next cycle, by everything else, also as the number a store writes, one cycle later.
+* **One register written twice**: with fewer than two cycles between the two results the wrong one can stay.
+* **Two stores to one place** by LSU0 and LSU1, in one packet or one after the other: the wrong one can win.
+* **An open sum** (MACPZ to MACPW) allows no pause and no other VAU instruction inside.
+* **Numbers.** Limits: `v < lo` gives lo, else `v > hi` gives hi, else v. Maximum and minimum: the first one if both are the same; numbers below 2^-14 count as zero. A sum of exactly zero is +0, one that is rounded to zero keeps its sign.
+  CPVV.F16.U8FS writes only the lower 8 bytes. The number in IAU.MULI has a sign, those in ADDI and SUBI have none.
+* **The lowest SHAVE wins** when several want the same memory, always. Six SHAVEs that asked for a counter in every cycle kept the other six from ever finishing, so a SHAVE that waits asks about every 30 cycles.
 
-`shave12 trial` tries each of these points before a network is run: 565 small programs in groups that build on each other. First numbers, then addresses, packets without the CMU and with it, jumps, branches, conditions, loops,
-the kernels themselves with small jobs, the edges of the number range, and at last the long transfers. A difference stops the groups behind it, and nothing more is run once a program went somewhere else: a core
-that runs wild can take the stick down. So run it before `fuzz`, `speed` and `net`, and use `lab` only for what trial has shown to be true.
+With these rules the 576 programs of `trial` end the same on the chip and in the model, and so do four rounds of 200 random programs (seeds 7 to 10, 21,000 packets). The networks give the same
+bytes as the model, all of them in every layer. The counter at 0x10F200E8 stands still on our stick; the LEON counts the turns of its waiting loop instead, 38 cycles each (`shave12 speed`). By that measure networks need two to three times the cycles of the model, which knows no waiting for memory (docs/NETWORKS.md).
+
+`trial` runs its programs in groups that build on each other. A difference stops the groups behind it, and nothing more is run once a program went somewhere else: a core that runs wild can take the stick down.
+So run it before `fuzz`, `speed` and `net` when the assembler has changed.
 
 About starts and stops (19.4) three things are not known, and the programs are written so that they do not matter: whether the program counter register of a running SHAVE runs ahead of the work
 (so `stop` is the first thing in every copy, where only jumps lead; no code runs into it); whether the halt reason of the stop before is still there after a start (so the program counter
 decides); whether a SHAVE that stopped by itself starts again without having been halted (so the LEON writes 0x804 before every 0x800, as in all runs that have been on the chip).
 One run of 2026-12-30 says a little about the first two: SHAVE 0 stopped as it should, and the program after that hung in the 8-byte packet it was in. The halt reason was 0 then, not that of the
 stop before, and the program counter stood right behind this packet. A hung core is not a running one, though, and how soon after a start the old reason goes was not seen.
+
+### 18.5 Quiet before the reset
+
+The next network should find the chip as after its boot, so the host ends every run with operation 11 of the LEON program while the monitor still listens, and only then
+sends `R`. The operation looks at the power islands, the isolation, the clocks and the resets, and touches only SHAVEs that have all four: a register block without a clock might not answer the bus.
+
+* It writes 0x804 to each of them and waits until its instruction cache is idle. Both are part of the bring-up that runs on our stick.
+* Then each of them goes through the bring-up backwards: clock off (+0x58), isolation on (0x20EF0020), reset held (0x20FC0050), requests off (0x20EF0024, then 0x20EF0028, 130 us after each), wait until
+  0x20EF002C says so. **M**: this order is ours; no source has one. It ran on our stick after
+  every kind of run, and the next program always started (2026-12-30). `--stay-powered` leaves it out.
+
+A stick that hangs already hears neither of them.
 
 ## 19. Neural networks: how the work lies in memory
 

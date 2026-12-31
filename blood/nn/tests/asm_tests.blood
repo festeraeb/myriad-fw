@@ -1,0 +1,72 @@
+namespace asm
+
+/// The bytes of a text for address 0, or the mistake in it.
+fn hex(source: str) -> str {
+    match try assemble(source, 0) {
+        .Ok(p) => std.text.join([std.text.fmt_hex_u64(b.to_u64(), 2) for b in p.bytes], " ")
+        .Err(t) => t.text.clone()
+    }
+}
+
+/// The instructions of the packet at a place in the code.
+fn ops(p: Program, at: u64) -> Vec<isa.Op> fails { text.Trouble } {
+    let .Ops(ops) = isa.decode(p.bytes.view_of()[at..])?.0 else { fail text.Trouble { text: "a wait" } }
+    ops
+}
+
+/// The bytes of the small encoder of the bring-up programs, which is proven on the chip (says the same test in asm.rs).
+test "agrees with the proven encoder" {
+    for (source, want) in [
+        ("bru.swih 31\nnop 6", "47 fd 00 50"), ("bru.jmp i30\nnop 6", "47 f1 01 50"),
+        ("iau.add i1 i2 i3", "c6 40 84 01"), ("iau.addi i19 i19 16", "c6 60 4e 88"),
+        ("lsu0.ldo.32 i30 i19 12", "c2 e2 67 19 00"), ("lsu1.sto.32 i30 i19 12", "c9 e6 67 19 00"),
+    ] {
+        std.test.assert_eq(source, hex(source), want)
+    }
+}
+
+test "waits, remarks and empty lines" {
+    assert hex("nop\n\n  nop 8 ; as long as one byte can wait\n; nothing\nnop 9\r\nnop 0x10") == "00 70 70 00 70 70"
+}
+
+test "a wide packet reads back" {
+    let p = assemble("iau.add i1 i2 i3 | vau.macp.f16 v16 v3 | lsu0.swzv8 01234567 | lsu1.ldx.64.l v2 i9 i10", 0)?
+    let o = ops(p, 0)?
+    assert o.len() == 4 && p.bytes.len() == 16
+    // in the order of the units, not of the text
+    assert o[0].arg(0) == 16 && o[0].arg(1) == 3 && o[2].arg(2) == 10 && o[3].arg(0) == 1
+    // the digit for lane 0 is in the lowest bits
+    assert o[1].arg(0) & 0x3F == 1 << 3
+}
+
+test "labels and delay sizes" {
+    let p = assemble("a: nop 3\nb: bru.bra a\n iau.add i1 i1 i2\n nop 5\n.align 16\nc: lsu0.ldil i4 lo:c | lsu1.ldih i4 hi:c", 0x7000_0100)?
+    assert p.label("a")? == 0x7000_0100 && p.label("b")? == 0x7000_0101 && p.label("c")? == 0x7000_0110
+    // one byte back; the 4 + 1 bytes behind the branch are still executed
+    let branch = ops(p, 1)?[0]
+    assert branch.arg(0) == -1 && branch.arg(1) == 5
+    let halves = ops(p, 16)?
+    assert halves[0].arg(1) == 0x0110 && halves[1].arg(1) == 0x7000
+    assert why(try p.label("d")) == "no label d"
+    // .align counts from address 0, not from the start of the code
+    assert assemble("nop\n.align 4\na:", 0x7000_0001)?.label("a")? == 0x7000_0004
+}
+
+test "white space of a web page" {
+    assert hex("a:\u{a0}iau.add\u{a0}i1\u{2003}i2 i3") == "c6 40 84 01"
+}
+
+fn why<T>(r: Result<T, text.Trouble>) -> str { if r is .Err(t) { t.text.clone() } else { "no mistake" } }
+
+test "mistakes are named" {
+    let done: u64 = 0
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text("compare/wrong.txt")?.lines() {
+            if line.starts_with("#") { continue }
+            let c = std.text.split_once(line, " => ")?
+            std.test.assert_eq(c.before, hex(c.before.replace("\\n", "\n")), c.after)
+            done += 1
+        }
+    }
+    assert done >= 15
+}

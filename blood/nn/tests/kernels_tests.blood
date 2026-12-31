@@ -1,0 +1,60 @@
+namespace kernels
+
+test "the built-in texts are those of the files" {
+    provide { std.sys.Host } {
+        std.test.assert_eq("run data.sh", std.sys.Fs.read_text("../../isa/ma2450.txt")? == data.ISA, true)
+        let files = [f.name.clone() for f in std.sys.Fs.list("../../kernels")?]
+        files.sort()
+        assert files.len() == data.KERNELS.len()
+        for k in 0..files.len() {
+            let (name, source) = data.KERNELS[k]
+            assert files[k].ends_with("-$name.shv")
+            std.test.assert_eq("run data.sh", std.sys.Fs.read_text("../../kernels/${files[k]}")? == source, true)
+        }
+    }
+}
+
+test "copies leave long pieces" {
+    let programs = Programs {}
+    let names: Set<str> = []
+    for name in ["mean", "wait"] { names.insert(name.clone()) }
+    let c = programs.code(names.items_view())?
+    assert c.label("stop")? == 0 && c.size % 16 == 0
+    let free = c.free()
+    assert free.len() == 7
+    assert free[0] == (plan.CMX, plan.CMX + plan.SLICE - c.size)
+    assert free[1].1 - free[1].0 == 2 * plan.SLICE - 2 * c.size
+    let copies = c.copies()?
+    for n in 0..plan.SHAVES {
+        let (at, end) = (copies[n].0, copies[n].0 + copies[n].1.len())
+        assert at == c.base(n) && at % 16 == 0
+        assert (at - plan.CMX) / plan.SLICE == n && (end - 1 - plan.CMX) / plan.SLICE == n
+        assert free.all({ f => end <= f.0 || f.1 <= at })
+    }
+}
+
+test "every kernel runs with the driver" {
+    let programs = Programs {}
+    let driver = programs.code([])?.size
+    for (name, _) in data.KERNELS {
+        let c = programs.code([name.clone()])?
+        assert c.label("next")? > 0 && (c.size > driver) == (name != "driver")
+        assert c.size % 16 == 0 && c.size - c.first.bytes.len() < 16
+    }
+    assert programs.known.len() == data.KERNELS.len()
+}
+
+/// tests/kernels.sha256 holds checksums of what the Rust assembler makes of each kernel, with the driver in front, for
+/// 0x7017E000; compare/assembler.sh wrote it.
+test "the same bytes as the Rust assembler" {
+    let programs = Programs {}
+    provide { std.sys.Host } {
+        let sums = std.sys.Fs.read_text("tests/kernels.sha256")?.lines()
+        assert sums.len() == data.KERNELS.len()
+        for line in sums {
+            let w = line.split_whitespace()
+            let bytes = asm.assemble(programs.code([w[1].clone()])?.text, 0x7017_E000)?.bytes
+            std.test.assert_eq(w[1], std.enc.hex_str(std.crypto.sha256(bytes)), w[0])
+        }
+    }
+}

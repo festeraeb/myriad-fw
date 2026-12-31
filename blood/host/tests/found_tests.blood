@@ -1,0 +1,128 @@
+namespace shave12
+
+/// A network whose output has this shape; its input has 32 rows and 64 columns.
+fn answering(notes: str, c: u64, h: u64, w: u64) -> Network fails { Trouble } {
+    Network { output: shape(c, h, w), input: shape(3, 32, 64), ..with_notes(notes)? }
+}
+
+/// What a reader found, one thing a line: name, score, box.
+fn lines_of(r: Reader, y: [f32]) -> str needs { Libm } {
+    let lines = ["${r.name(f.class)} ${std.text.fmt_f32_fixed_ties_even(f.score, 3)}${boxed(f.area)}" for f in r.read(y)]
+    std.text.join(lines, "\n")
+}
+
+fn boxed(area: Option<[f32; 4]>) -> str {
+    let .Some(a) = area else { return "" }
+    let sides = [std.text.fmt_f32_fixed_ties_even(x, 0) for x in a]
+    " [${std.text.join(sides, " ")}]"
+}
+
+const NAN: f32 = std.f32.from_bits(0x7FC0_0000)
+
+test "a picture gets its likeliest classes" {
+    provide { Libm } {
+        let r = Reader.new(answering("class cat\nclass other animal", 2, 1, 1)?)?
+        assert lines_of(r, [0.0, 1.0986123]) == "other animal 0.750\ncat 0.250" && r.classes() == 2
+        // no names, or not as many as numbers: the numbers themselves, and of equal ones the first
+        for notes in ["", "class a", "class a\nclass b\nclass c\nclass d\nclass e\nclass f"] {
+            let r = Reader.new(answering(notes, 5, 1, 1)?)?
+            assert lines_of(r, [0.0, 1.0, 9.0, 1.0, 1.0]) == "2 0.999\n1 0.000\n3 0.000" && r.classes() == 5
+        }
+        let r = Reader.new(answering("class a\nclass b\nclass c", 3, 1, 1)?)?
+        assert lines_of(r, [-std.f32.INFINITY, 0.0, 0.0]) == "b 0.500\nc 0.500\na 0.000"
+        // one number alone is yes or no, not always yes
+        let r = Reader.new(answering("class person", 1, 1, 1)?)?
+        for (y, line) in [(-20.0f32, "person 0.000"), (-1.0986123, "person 0.250"), (0.0, "person 0.500"), (20.0, "person 1.000")] { assert lines_of(r, [y]) == line }
+        let r = Reader.new(answering("class a\nclass b\nclass c", 3, 1, 1)?)?
+        // one value that is no number spoils the scores of all
+        assert lines_of(r, [1.0, NAN, 2.0]).ends_with("NaN\nc NaN")
+    }
+}
+
+const TWO: str = "class person\nclass car\nbar 0.5\nbar 0.9\nstride 16\noverlap 0.5\nbox "
+
+/// An output of 2 rows and 4 columns with these six numbers in some cells, and `rest` everywhere else.
+fn cells_with(rest: f32, some: [(u64, [f32; 6])]) -> Vec<f32> {
+    let y = Vec.filled<f32>(48, rest)
+    for (cell, v) in some { for c in 0u64..6 { y[8 * c + cell] = v[c] } }
+    y
+}
+
+test "cells become boxes" {
+    provide { Libm } {
+        let r = Reader.new(answering("${TWO}relu 8", 6, 2, 4)?)?
+        assert lines_of(r, cells_with(-9.0, [])) == ""
+        // a person in row 1, column 1 (middle 24, 24); in column 2 one with less of a score; the car below its bar; a small
+        // one at the edge
+        let y = cells_with(-9.0, [
+            (5, [2.0, 2.0, 2.0, 1.0, 1.0, 5.0]),
+            (6, [1.0, -9.0, 3.9, 1.0, -1.0, 5.0]),
+            (0, [0.5, -9.0, 0.0, 0.0, 1.0, 1.0]),
+        ])
+        assert lines_of(r, y) == "person 0.881 [8 16 32 32]\nperson 0.622 [8 8 16 16]"
+        // e^v in place of v; both classes reach their bar in one cell and keep a box each; what is no number finds nothing
+        let e = Reader.new(answering("${TWO}exp 8", 6, 2, 4)?)?
+        assert lines_of(e, cells_with(NAN, [(1, [5.0, 5.0, 0.0, 0.0, 0.6931472, 0.0])])) == "person 0.993 [16 0 40 16]\ncar 0.993 [16 0 40 16]"
+    }
+}
+
+test "facts about boxes that do not fit are refused with their words" {
+    let good = "class a\nbar 0.5\nstride 16\noverlap 0.5\nbox exp 16"
+    let _ = Reader.new(answering(good, 5, 1, 1)?)?
+    let cases = [
+        (good.clone(), 6u64, "1 classes, 1 bars, 6 numbers for a cell, box exp 16: this does not fit together"),
+        ("bar 1\nbox exp 16", 4, "0 classes, 1 bars, 4 numbers for a cell, box exp 16: this does not fit together"),
+        ("class a\nbar 1\nbox sqrt 16", 5, "1 classes, 1 bars, 5 numbers for a cell, box sqrt 16: this does not fit together"),
+        ("class a\nbar 0.5\nstride 16\nbox exp 16", 5, "the network has no \"overlap\""),
+        ("class a\nbar 0.5\nbox exp 16", 5, "the network has no \"stride\""),
+        ("class a\nbar x\nbox exp 16", 5, "the network says \"bar x\""),
+        ("class a\nbar 1\nstride 16\nbox exp inf", 5, "the network says \"box inf\""),
+        ("class a\nbar 1\nstride nan\nbox exp inf", 5, "the network says \"stride nan\""),
+        ("box relu", 5, "the network has no unit for its boxes"),
+    ]
+    for (notes, c, words) in cases { assert why(try Reader.new(answering(notes, c, 1, 1)?)) == words }
+}
+
+test "the order of all numbers" {
+    let sorted = [0xFFC0_0000u32, 0xFF80_0000, 0xBF80_0000, 0x8000_0001, 0x8000_0000, 0, 1, 0x3F80_0000, 0x7F80_0000, 0x7FC0_0000]
+    for k in 1..sorted.len() { assert rank(std.f32.from_bits(sorted[k - 1])) < rank(std.f32.from_bits(sorted[k])) }
+}
+
+fn thing(class: u64, score: f32, area: [f32; 4]) -> Found { Found { class: class, score: score, area: .Some(area) } }
+
+test "several looks at one picture" {
+    let r = Reader.new(answering("${TWO}relu 8", 6, 2, 4)?)?
+    let car = [100.0f32, 0.0, 300.0, 100.0]
+    let said = r.join([
+        (thing(1, 0.6, car), false),
+        // the left piece of the car; another class in it; a piece of a car nobody saw whole
+        (thing(1, 0.9, [100.0, 0.0, 180.0, 100.0]), true),
+        (thing(0, 0.8, [110.0, 10.0, 130.0, 90.0]), true),
+        (thing(1, 0.7, [310.0, 0.0, 380.0, 60.0]), true),
+        // the same person, not cut off: takes over the higher score
+        (thing(0, 0.7, [111.0, 10.0, 131.0, 90.0]), false),
+    ])
+    assert said == [thing(1, 0.9, car), thing(0, 0.8, [111.0, 10.0, 131.0, 90.0]), thing(1, 0.7, [310.0, 0.0, 380.0, 60.0])]
+    // a piece never lowers a score; two pieces of one thing are one when they overlap enough; the first of two whole ones gets it
+    assert r.join([(thing(1, 0.6, car), false), (thing(1, 0.2, car), true)]) == [thing(1, 0.6, car)]
+    assert r.join([(thing(1, 0.6, car), true), (thing(1, 0.8, car), true)]) == [thing(1, 0.8, car)]
+    let half = [100.0f32, 0.0, 200.0, 100.0]
+    assert r.join([(thing(1, 0.6, half), false), (thing(1, 0.5, car), false), (thing(1, 0.9, half), true)]) == [thing(1, 0.9, half), thing(1, 0.5, car)]
+    // seven tenths of it have to be inside: 75 of 100, then 70
+    assert r.join([(thing(1, 0.6, car), false), (thing(1, 0.9, [75.0, 0.0, 175.0, 100.0]), true)]) == [thing(1, 0.9, car)]
+    let left = thing(1, 0.9, [70.0, 0.0, 170.0, 100.0])
+    assert r.join([(thing(1, 0.6, car), false), (left, true)]) == [left, thing(1, 0.6, car)]
+    assert r.join([]).is_empty()
+}
+
+test "what comes near an edge that only the part has is cut off" {
+    // the part from (40, 0) on, 60 x 50 of 100 x 80 pixels: its left and lower edge are not those of the picture
+    for (a, cut) in [
+        ([4.0f32, 0.0, 60.0, 46.0], false),
+        ([3.9, 0.0, 60.0, 46.0], true),
+        ([4.0, 0.0, 60.0, 46.1], true),
+    ] {
+        let there = moved(thing(0, 0.5, a), (40, 0), [60.0, 50.0], [100.0, 80.0], 4.0)
+        assert there == (thing(0, 0.5, [a[0] + 40.0, a[1], a[2] + 40.0, a[3]]), cut)
+    }
+}

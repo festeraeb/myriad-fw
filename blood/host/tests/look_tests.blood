@@ -1,0 +1,365 @@
+/// `shave12 look` from the command line to the stick back in its boot ROM, with a small network that finds red and blue things.
+/// Network, pictures and recorded traffic come from compare/compare.sh record.
+namespace shave12
+
+const NET: str = "tiny.shvn"
+
+/// What the recorded run had, and what went over USB.
+struct Scene { log: Vec<Exchange>, net: Vec<u8>, pictures: Vec<u8> }
+
+fn scene() -> Scene needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } { scene_of("look", "tiny.shvn")? }
+
+fn scene_of(run: str, net: str) -> Scene needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    Scene { log: whole_log(run)?, net: unpacked(net)?, pictures: unpacked("look.ppm")? }
+}
+
+/// The files, and the pictures on standard input.
+fn set_up(s: Scene) needs { std.sys.Fs, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    put_files(s.log)?
+    std.sys.Fs.write(NET, s.net)?
+    std.sys.Stdio.Capture.feed(s.pictures)
+}
+
+/// What a look says when it fails; with `more` empty it is one at the pictures on standard input.
+fn look_answer(net: str, more: str) -> str needs { World } {
+    let words: Vec<str> = ["look", STREAM, PAYLOAD, net.clone(), "--power-on"]
+    if more != "" { words.push(more.clone()) }
+    answer(words)
+}
+
+/// Is the stick back in its boot ROM?
+fn was_reset() -> bool needs { std.sys.Fs } { find_usb(ROM).is_some() && find_usb(OURS) == .None }
+
+test "a whole look sends and prints what the Rust tool does, however the kernel cuts the requests" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let (lines, words) = (std.sys.Fs.read_text("tests/rust/look.out.txt")?, std.sys.Fs.read_text("tests/rust/look.err.txt")?)
+        for most in [16384u64, 1000, 7] {
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+                set_up(s)?
+                provide { Plugged(s.log, ROM, Fault { most: most }) } {
+                    act(["look", STREAM, PAYLOAD, NET, "--power-on"])?
+                    assert Told.verdict() == ""
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == lines
+                assert "${std.sys.Stdio.Capture.stderr_text()?}exit 0\n" == words
+            }
+        }
+    }
+}
+
+/// The same network with the line `parts 0.6`: every picture and its four corners, 15 looks.
+test "a whole look at the pictures and their corners is that of the Rust tool" {
+    provide { std.sys.Host, Libm } {
+        let s = scene_of("parts", "parts.shvn")?
+        let (lines, words) = (std.sys.Fs.read_text("tests/rust/parts.out.txt")?, std.sys.Fs.read_text("tests/rust/parts.err.txt")?)
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                act(["look", STREAM, PAYLOAD, NET, "--power-on"])?
+                assert Told.verdict() == ""
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == lines
+            assert "${std.sys.Stdio.Capture.stderr_text()?}exit 0\n" == words
+        }
+        // a share that is none is refused before anything is sent
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            let wrong = s.net.view_of()[..s.net.len() - 4].to_vec()
+            wrong[wrong.len() - 2] = 'x'
+            s.net = with_checksum(wrong)
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                assert look_answer(NET, "") == "the network says \"parts 0.x\""
+                assert Told.verdict() == "0 of ${s.log.len()} requests came"
+            }
+        }
+    }
+}
+
+test "what is wrong with the network or the words is said before anything is sent" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let one_bit = s.net.clone()
+        one_bit[5000] = one_bit[5000] ^ 8
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            set_up(s)?
+            std.sys.Fs.write("one-bit", one_bit)?
+            std.sys.Fs.write("cut", s.net.view_of()[..99].to_vec())?
+            // 8 words, 12 programs, 5 words of the input: its channels
+            std.sys.Fs.write("two-colours", with_checksum(changed(s.net.view_of()[..s.net.len() - 4], 8 + 12 + 4, 2)))?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                for (net, words) in [
+                    ("missing", "missing: No such file or directory (os error 2)"),
+                    ("one-bit", "one-bit: the file of the network is damaged: its checksum is wrong"),
+                    ("cut", "cut: the file of the network is damaged: its checksum is wrong"),
+                    (PAYLOAD, "leon.bin: this is not a network for the chip (or one of another version)"),
+                    ("two-colours", "the network wants 2 values per pixel, and a picture has 3 colours or 1 grey"),
+                ] { assert look_answer(net, "") == words }
+                assert answer(["look", STREAM, PAYLOAD]) == "which network?"
+                assert answer(["look", STREAM]) == "usage"
+                assert look_answer(NET, "save=$NET").starts_with("tiny.shvn: ")
+                assert Told.verdict() == "0 of ${s.log.len()} requests came"
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+/// The transfers of the first stream begin behind the exchanges before it, two for each.
+test "an error on the USB side ends a look with its words, and the stick still gets its reset" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let first: u64 = 0
+        while s.log[first].request[0] != 'S' { first += 1 }
+        let at = 2 * first - 1
+        let faults = [
+            // the request of the stream, its data, the answer to it
+            (Fault { at: at, error: 110 }, "USB endpoint 0x01: Connection timed out (os error 110)"),
+            (Fault { at: at + 1, error: 32 }, "USB endpoint 0x01: Broken pipe (os error 32)"),
+            (Fault { at: at + 1 }, "USB: nothing sent"),
+            (Fault { at: at + 2 }, "stream: reply of 0 bytes"),
+            (Fault { at: at + 2, error: 71 }, "USB endpoint 0x81: Protocol error (os error 71)"),
+        ]
+        for (fault, words) in faults {
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+                set_up(s)?
+                provide { Plugged(s.log, ROM, fault) } { 
+                    assert look_answer(NET, "") == words
+                    assert was_reset()
+                }
+            }
+        }
+    }
+}
+
+/// The first word of the first part comes back with one wrong bit.
+test "a network that reads back differently is not run" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let k: u64 = 0
+        while s.log[k].request[0] != 'G' { k += 1 }
+        let (at, byte) = (std.bytes.load_u32_le(s.log[k].request, 4), s.log[k].reply[2])
+        s.log[k].reply[2] = byte ^ 1
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                assert look_answer(NET, "") == "memory at ${hex8(at + 2)} reads ${hex2(byte ^ 1)}, written ${hex2(byte)}" && was_reset()
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "a stream that breaks off keeps the lines before it, and the stick gets its reset" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let lines = std.sys.Fs.read_text("tests/rust/look.out.txt")?
+        let first = lines.lines()[0].clone()
+        let whole = s.pictures.clone()
+        for (length, words, printed) in [
+            // the first picture has 13 bytes before its 40 x 24 pixels
+            (13u64 + 2880 + 9, "the picture ends in its first line", "$first\n"),
+            (13 + 2879, "a picture of 40 x 24 pixels ends after 2879 bytes", ""),
+            (0, "no picture", ""),
+        ] {
+            s.pictures = whole.view_of()[..length].to_vec()
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+                set_up(s)?
+                provide { Plugged(s.log, ROM, Fault {}) } { assert look_answer(NET, "") == words && was_reset() }
+                assert std.sys.Stdio.Capture.stdout_text()? == printed
+            }
+        }
+    }
+}
+
+/// The first exchange that asks for a picture to be taken: how many come before it.
+fn before_pictures(log: [Exchange]) -> u64 {
+    let k: u64 = 0
+    // the network goes into the chip, then its parts come back, and then the first picture goes out
+    while log[k].request[0] != 'G' { k += 1 }
+    while log[k].request[0] != 'S' { k += 1 }
+    k
+}
+
+/// The recording with `n` echoes before exchange `at`.
+fn with_echoes(log: [Exchange], at: u64, n: u64) -> Vec<Exchange> {
+    let out = [e.clone() for e in log[..at]]
+    // the first exchange behind the boot stream is an echo
+    for _ in 0..n { out.push(log[1].clone()) }
+    for e in log[at..] { out.push(e.clone()) }
+    out
+}
+
+test "while a picture is late the stick hears from us every 2 seconds" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let lines = std.sys.Fs.read_text("tests/rust/look.out.txt")?
+        let at = before_pictures(s.log)
+        let whole = s.pictures
+        let second: u64 = 1_000_000_000
+        let some = whole.view_of()[..1000].to_vec()
+        let rest = whole.view_of()[1000..].to_vec()
+        let cases: Vec<(Vec<(u64, Vec<u8>)>, u64)> = [
+            ([(0, whole.clone())], 0),
+            ([(2 * second - 1, whole.clone())], 0),
+            ([(7 * second, whole.clone())], 3),
+            // what comes in small pieces does not help: only a whole picture gives the stick something to do
+            ([(second, some.clone()), (second + 1, rest.clone())], 1),
+            ([(0, some), (60 * second + 1, rest)], 30),
+        ]
+        for (pieces, echoes) in cases {
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow(pieces) } {
+                set_up(s)?
+                provide { Plugged(with_echoes(s.log, at, echoes), ROM, Fault {}) } {
+                    assert look_answer(NET, "") == "" && was_reset()
+                    assert Told.verdict() == ""
+                }
+                let printed = std.sys.Stdio.Capture.stdout_text()?
+                // the clock of these tests goes on while we wait, not while the stick works
+                assert printed == lines
+            }
+        }
+        // the echo that the recording does not have gets no answer
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow([(9 * second, [])]) } {
+            set_up(s)?
+            provide { Plugged(s.log, ROM, Fault {}) } { assert look_answer(NET, "") == "USB endpoint 0x81: Connection timed out (os error 110)" }
+        }
+    }
+}
+
+/// The recorded run once more, with the pictures fitted as `look` did it: the answers are those of the stick.
+test "raw gives the numbers of the network, picture by picture" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let net = Network.from_bytes(s.net)?
+        let bytes: Vec<u8> = []
+        let want: Vec<u8> = []
+        let film = Film.new()
+        let given = false
+        while film.next({ mut into =>
+            if given { return 0 }
+            given = true
+            into.push_bytes(s.pictures)
+            s.pictures.len()
+        })? { bytes.push_bytes(fit(film.pixels(), film.w, film.h, net.input, Fit.of(net)?).0) }
+        for e in s.log[before_pictures(s.log)..] {
+            if e.request[0] == 'G' { for x in net.output.values(e.reply) { want.push_u32_le(x.to_bits()) } }
+        }
+        let size = net.input.count()
+        assert bytes.len() == 3 * size && want.len() == 3 * 4 * net.output.count()
+        for (length, words, answers, late) in [
+            (3 * size, "", 3u64, 0u64),
+            (3 * size, "", 3, 7),
+            (2 * size + 5, "picture 2 is cut off: 5 bytes of $size", 2, 0),
+            (0, "", 0, 0),
+        ] {
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Slow([(late * 1_000_000_000, bytes.view_of()[..length].to_vec())]) } {
+                set_up(s)?
+                let at = before_pictures(s.log)
+                // the recording has three pictures, and 5 exchanges behind them
+                let list = cut_short(s.log, at + answers * ((s.log.len() - 5 - at) / 3), 5)
+                // one echo every 2 seconds
+                provide { Plugged(with_echoes(list, at, late / 2), ROM, Fault {}) } {
+                    assert answer(["raw", STREAM, PAYLOAD, NET, "--power-on"]) == words
+                    assert Told.verdict() == "" && was_reset()
+                }
+                assert std.sys.Stdio.Capture.stdout_bytes() == want.view_of()[..answers * 4 * net.output.count()].to_vec()
+            }
+        }
+    }
+}
+
+test "an answer that is no number is a failure" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        let k = before_pictures(s.log)
+        while s.log[k].request[0] != 'G' { k += 1 }
+        for (bits, words) in [(0x7E00u32, "NaN"), (0x7C00, "inf"), (0xFC00, "-inf")] {
+            let log = [e.clone() for e in s.log]
+            log[k].reply[0] = (bits & 255).to_u8()
+            log[k].reply[1] = (bits >> 8).to_u8()
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+                set_up(s)?
+                provide { Plugged(log, ROM, Fault {}) } {
+                    assert look_answer(NET, "") == "the network gave no answer: number 0 of 1152 is $words" && was_reset()
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        }
+    }
+}
+
+/// The process service of the tests starts nothing.
+test "without ffmpeg there is no picture from a file, and the stick gets its reset" {
+    provide { std.sys.Host, Libm } {
+        let s = scene()?
+        for more in ["yard.jpg", "save=kept"] {
+            provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test } {
+                set_up(s)?
+                provide { Plugged(s.log, ROM, Fault {}) } {
+                    assert look_answer(NET, more) == "ffmpeg: Permission denied (os error 13)" && was_reset()
+                }
+                assert std.sys.Fs.exists("kept")? == (more == "save=kept")
+            }
+        }
+    }
+}
+
+/// A look ends with this; the reset that follows is the one after every failure.
+test "a line that nobody can read is a failure" {
+    provide { std.sys.Stdio.BrokenPipe } { assert why(try write_or_stop("{}\n")) == "Broken pipe (os error 32)" }
+}
+
+test "a network that is too large for this firmware says what to take" {
+    let n = Network { end: LOW.leon + 1, ..with_notes("")? }
+    provide { Replay([]) } {
+        let words = "this network needs the memory up to 0x70180001, and this firmware begins at 0x70180000: "
+        assert why(try load_network(n, true)) == "${words}take the firmware and the program made by `tools/build.sh top`"
+        assert Told.verdict() == ""
+    }
+}
+
+test "what was found, as JSON" {
+    let r = Reader.new(answering("${TWO}relu 8", 6, 2, 4)?)?
+    let found = [
+        Found { class: 0, score: 0.91249, area: .Some([0.5, 1.5, 63.4, 31.6]) },
+        Found { class: 1, score: 1.0, area: .None },
+    ]
+    assert r.list(found) == "[{\"name\":\"person\",\"score\":0.912,\"box\":[0,2,63,32]},{\"name\":\"car\",\"score\":1.000}]"
+    assert r.list([]) == "[]"
+    assert json("a \"b\" \\ c\n\u{fc}") == "\"a \\\"b\\\" \\\\ c\\u000a\u{fc}\""
+}
+
+/// The words of the Rust tool; compare/look.sh compares them for whole runs.
+test "boxes and names as ffmpeg draws them" {
+    let r = Reader.new(answering("class red thing\nclass blue \"thing\"\nbar 0.5\nbar 0.4\nstride 2\noverlap 0.3\nbox exp 4", 6, 2, 4)?)?
+    let (box, end) = ("drawbox=x=21:y=6:w=15:h=14:color=cyan:t=1", "fontcolor=black:box=1:boxcolor")
+    let blue = Found { class: 1, score: 0.999, area: .Some([21.4, 6.9, 36.2, 20.6]) }
+    assert r.drawn(40, 24, [blue]) == "format=rgb24,$box,drawtext=text='blue thing 100':x=21:y=6:fontsize=10:$end=cyan"
+    // names without a box stand one below the other; a large picture has larger letters
+    let both = [Found { class: 0, score: 0.75, area: .None }, Found { class: 1, score: 0.25, area: .None }]
+    let (first, second) = ("drawtext=text='red thing 75':x=0:y=0", "drawtext=text='blue thing 25':x=0:y=62")
+    assert r.drawn(1920, 1080, both) == "format=rgb24,$first:fontsize=48:$end=red,$second:fontsize=48:$end=cyan"
+    assert r.drawn(40, 24, []) == "format=rgb24"
+}
+
+test "in how many pictures a thing was" {
+    let names: Vec<u64> = [0, 0, 0]
+    let whole = [Found { class: 2, score: 0.6, area: .None }, Found { class: 0, score: 0.4, area: .None }]
+    count(whole, mut names)
+    assert names == [0, 0, 1]
+    let boxes = [Found { class: 1, score: 0.9, area: .Some([0.0, 0.0, 1.0, 1.0]) }, Found { class: 1, score: 0.8, area: .Some([5.0, 5.0, 6.0, 6.0]) }]
+    count(boxes, mut names)
+    count([], mut names)
+    assert names == [0, 1, 1]
+    // one name without another beside it
+    for score in [0.49f32, 0.5] { count([Found { class: 0, score: score, area: .None }], mut names) }
+    assert names == [1, 1, 1]
+}
+
+test "names of the pictures that are kept, and rates of a film" {
+    assert in_folder("a", 7) == "a/000007.jpg" && in_folder("a/", 1234567) == "a/1234567.jpg" && in_folder("", 0) == "000000.jpg"
+    for (text, good) in [("1", true), ("2.5", true), ("1e-3", true), ("0", false), ("-1", false), ("nan", false), ("", false), ("a", false)] {
+        assert is_rate(text) == good
+    }
+}

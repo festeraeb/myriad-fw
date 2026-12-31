@@ -14,6 +14,9 @@
 //!   shave12 speed STREAM PAYLOAD                       waiting times of the memory (host/src/speed.rs)
 //!   shave12 manners MONITOR                            the monitor as built, in the model, with odd requests (host/src/leon.rs)
 //!
+//! At the end the SHAVEs are halted and switched off, then the chip is reset, so the next network finds it as after its boot.
+//! With `--stay-powered` they are only halted.
+//!
 //! For `run`, `lab`, `look`, `net`, `raw`, `trial`, `fuzz` and `speed` a model can take the place of the stick: `model -` instead of STREAM PAYLOAD
 //! answers as our firmware would (host/src/board.rs), `model FOLDER` runs the usbmon.bin and leon.bin in that folder
 //! (host/src/leon.rs).
@@ -21,7 +24,7 @@
 use shave12::monitor::{to_words, AnyLink, Monitor};
 use shave12::stick::{read, Stick};
 use shave12::usb::R;
-use shave12::{chip, lab, leon, link, look, net, say, speed, stages, tell, trial};
+use shave12::{chip, input, lab, leon, link, look, net, say, speed, stages, tell, trial};
 use std::process::ExitCode;
 
 fn write(path: &str, data: &[u8]) -> R<()> {
@@ -39,7 +42,10 @@ fn connected(stream: &str, payload: &str, work: impl FnOnce(&mut Monitor<AnyLink
 }
 
 fn with(mut s: Stick, work: impl FnOnce(&mut Monitor<AnyLink>) -> R<()>) -> R<()> {
-    work(&mut s.m).and_then(|()| s.faults())
+    s.power_off = !std::env::args().any(|a| a == "--stay-powered");
+    let done = work(&mut s.m);
+    let quiet = s.quiet();
+    done.and(quiet).and_then(|()| s.faults())
 }
 
 fn main() -> ExitCode {
@@ -58,7 +64,7 @@ fn main() -> ExitCode {
             None => return usage(),
         }
     }
-    let known = |a: &&str| matches!(*a, "-" | "--power-on" | "--islands-on" | "--until");
+    let known = |a: &&str| matches!(*a, "-" | "--power-on" | "--stay-powered" | "--islands-on" | "--until");
     if args.iter().any(|a| a.starts_with('-') && !known(a)) {
         return usage();
     }
@@ -86,7 +92,7 @@ fn main() -> ExitCode {
         ["look", stream, payload, ref rest @ ..] => look::Job::new(rest)
             .and_then(|job| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| job.run(m, o.power))),
         ["raw", stream, payload, file, ..] => net::network(file)
-            .and_then(|image| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| net::raw(m, &image, o.power))),
+            .and_then(|image| with(Stick::open(stream, payload, |t| tell!("{t}"))?, |m| net::raw(m, &image, o.power, input::Stdin, std::io::stdout()))),
         ["socket", path, payload, ..] => {
             say!("EMULATOR ONLY: no stick is used.\n");
             let link = std::os::unix::net::UnixStream::connect(path).map(chip::Remote).map_err(|e| format!("{path}: {e}"));

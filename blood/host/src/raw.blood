@@ -1,0 +1,31 @@
+/// `shave12 raw`: pictures and answers as plain numbers, for other programs. A picture on standard input has the size the network
+/// wants, 1 byte per value, the colours of a pixel together. Its answer on standard output is all numbers of the network as
+/// 32-bit floats, low byte first, in the order channel, row, column.
+namespace shave12
+
+pub fn run_raw(n: Network, power: bool) needs { Eyes } fails { Trouble } {
+    load_network(n, power)?
+    let begin = std.sys.Clock.now()
+    let size = n.input.count()
+    let bytes = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while next_raw(mut bytes, size)? {
+        if bytes.len() < size { fail Trouble { text: "picture $done is cut off: ${bytes.len()} bytes of $size" } }
+        let out = Vec.with_capacity<u8>(4 * n.output.count())
+        for x in answer_of(n, bytes.view_range(0, size))? { out.push_u32_le(x.to_bits()) }
+        // at once: the other program may want to see it before it sends the next picture
+        write_or_stop(out)?
+        bytes.consume(size)
+        done += 1
+    }
+    say_aside("$done pictures in ${fixed(seconds_since(begin), 1)} s")
+}
+
+/// Reads until there are `size` bytes or no more come; false when there is nothing at all.
+fn next_raw(mut bytes: std.bytes.Bytes, size: u64) -> bool needs { Link, Source, std.sys.Clock } fails { Trouble } {
+    let heard = std.sys.Clock.now()
+    while bytes.len() < size {
+        if patient(mut heard, mut bytes, { mut into, most => in_time(try Source.read_within(mut into, most))? })? == 0 { break }
+    }
+    !bytes.is_empty()
+}

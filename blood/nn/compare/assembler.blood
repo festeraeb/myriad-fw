@@ -1,0 +1,127 @@
+/// The Blood side of the comparison: does with this package what compare/rust-assembler does with the Rust crates, and
+/// writes the same text. Not part of the program: compare/assembler.sh builds and runs both.
+namespace assembler
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, text.Trouble } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "floats" {
+            std.sys.Stdio.write_out(floats())?
+            return 0
+        }
+        if args.len() != 2 { return 64 }
+        let file = std.sys.Fs.read_text(args[1])?
+        std.sys.Stdio.write_out(match args[0] {
+            "text" => text_cases(file)?
+            "wrong" => std.text.join([wrong(l) for l in file.lines()], "")
+            "packets" => std.text.join([packet(l) for l in file.lines()], "")
+            "tables" => std.text.join([table(t) for t in file.split("\x1e")], "")
+            "selections" => selections(file)?
+            _ => return 64
+        })?
+        0
+    }
+}
+
+fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
+
+/// Cases of a file: separated by the character 1E, the first word of each is the address.
+fn text_cases(file: str) -> str fails { text.Trouble } {
+    let out = ""
+    for c in file.split("\x1e") {
+        if c == "" { continue }
+        let cut = std.text.split_once(c, "\n") catch { _ => fail text.Trouble { text: "no address" } }
+        let base = std.num.parse_u64_radix(cut.before, 16) catch { _ => fail text.Trouble { text: "no address" } }
+        match try asm.assemble(cut.after, base.to_u32()) {
+            .Ok(p) => {
+                let labels = [" $name=${hex(at.to_u64())}" for (name, at) in p.labels.entries()]
+                labels.sort()
+                out.push("${hex(p.base.to_u64())} ${p.bytes.len()} ${std.enc.hex_str(p.bytes)}${std.text.join(labels, "")}\n")
+            }
+            .Err(t) => out.push("${t.text}\n")
+        }
+    }
+    out
+}
+
+/// A line of compare/wrong.txt again, with what this assembler says about it.
+fn wrong(line: str) -> str {
+    if line.starts_with("#") { return "$line\n" }
+    let source = line.split(" => ")[0]
+    let said = try asm.assemble(source.replace("\\n", "\n"), 0)
+    "$source => ${if said is .Err(t) { t.text.clone() } else { "no mistake" }}\n"
+}
+
+/// A packet in hex, read back.
+fn packet(line: str) -> str {
+    let code = [(std.num.parse_u64_radix(line[2 * k..2 * k + 2], 16) ?? 0).to_u8() for k in 0..line.len() / 2]
+    match try isa.decode(code) {
+        .Ok((.Nop(n), len)) => "$len: nop $n\n"
+        .Ok((.Ops(ops), len)) => {
+            let all: Vec<str> = []
+            for o in ops {
+                let args = ["${o.arg(k)}" for k in 0..isa.ISA.forms[o.form].fields.len()]
+                all.push(" ${isa.ISA.forms[o.form].name} ${hex(o.word)} ${std.text.join(args, " ")}")
+            }
+            "$len:${std.text.join(all, " |")}\n"
+        }
+        .Err(t) => "${t.text}\n"
+    }
+}
+
+fn table(source: str) -> str {
+    match try isa.Isa.parse(source) {
+        .Ok(i) => "${i.forms.len()} forms, ${i.pairs.len()} pairs\n"
+        .Err(t) => "${t.text}\n"
+    }
+}
+
+/// Selections of kernels, one per line: all that the compiler asks of them.
+fn selections(file: str) -> str fails { text.Trouble } {
+    let out = ""
+    let programs = kernels.Programs {}
+    for line in file.lines() {
+        let c = programs.code(line.split_whitespace())?
+        let free = ["(${hex(r.0)}, ${hex(r.1)})" for r in c.free()]
+        out.push("$line: ${c.size} bytes, free [${std.text.join(free, ", ")}]\n")
+        let names = ["start", "next", "stop", "halt", "wait", "wait_more", "nowhere"].to_vec()
+        for k in data.KERNELS { names.push(k.0.clone()) }
+        for name in names {
+            let at = try c.label(name)
+            out.push("  $name: ${if at is .Ok(a) { "$a" } else { "no label $name" }}\n")
+        }
+        let copies = c.copies()?
+        for n in 0..copies.len() {
+            out.push("  $n ${hex(copies[n].0)} ${hex(c.base(n))} ${std.enc.hex_str(copies[n].1)}\n")
+        }
+    }
+    out
+}
+
+fn mix(sum: u64, x: u64) -> u64 { (sum ^ x).wrapping_mul(0x100_0000_01B3) }
+
+/// Every 32-bit float to 16 bits and back, products and sums; a checksum per block.
+fn floats() -> str {
+    let out = ""
+    for block in 0u32..256 {
+        let sum: u64 = 0
+        for k in 0u32..1 << 24 { sum = mix(sum, f16.from_f32(std.f32.from_bits(block << 24 | k)).to_u64()) }
+        out.push("from_f32 ${std.text.fmt_hex_u64(block.to_u64(), 2)}: ${std.text.fmt_hex_u64(sum, 16)}\n")
+    }
+    let sum: u64 = 0
+    for h in 0u32..0x10000 {
+        sum = mix(sum, f16.to_f32(h.to_u16()).to_bits().to_u64())
+        sum = mix(sum, f16.from_f64(f16.to_f64(h.to_u16()) * 1.0001).to_u64())
+    }
+    out.push("to_f32: ${std.text.fmt_hex_u64(sum, 16)}\n")
+    let x: u64 = 1
+    sum = 0
+    for _ in 0..50_000_000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let (a, b) = ((x >> 48).to_u16(), (x >> 32).to_u16())
+        sum = mix(mix(sum, f16.add(a, b).to_u64()), f16.mul(a, b).to_u64())
+        sum = mix(sum, f16.from_f64(std.f64.from_bits(x)).to_u64())
+    }
+    out.push("add, mul, from_f64: ${std.text.fmt_hex_u64(sum, 16)}\n")
+    out
+}

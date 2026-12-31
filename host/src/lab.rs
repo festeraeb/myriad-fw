@@ -15,11 +15,12 @@
 //!
 //! What a run changed stays in memory; registers are set again before each run.
 
+use crate::input::{line, Ahead, Stdin};
 use crate::monitor::{name, Job, Link, Monitor};
 use crate::usb::R;
 use shave_asm::{Code, Insn::*};
 use shave_ctl::*;
-use std::io::{BufRead, Write};
+use std::io::{BufReader, Write};
 
 /// Offset in the slice of the memory the registers point to at the start.
 const SINK: u32 = 0xA000;
@@ -59,6 +60,12 @@ struct Lab<'a, L: Link> {
     i: [u32; 32],
     v: Vec<u32>,
     watch: Vec<(u32, u32)>,
+}
+
+/// A number of words, no more than the 2 MB of the chip hold.
+fn amount(t: &str) -> R<u32> {
+    let n = decimal(t)?;
+    if n > 0x20_0000 / 4 { Err(format!("{n} words are more than the memory of the chip")) } else { Ok(n) }
 }
 
 impl<L: Link> Lab<'_, L> {
@@ -122,19 +129,19 @@ impl<L: Link> Lab<'_, L> {
                 self.v[4 * k..4 * k + 4].copy_from_slice(&w);
             }
             ["m", at, v] => self.m.place(slice(self.n) + number(at)?, &hex_words(v)?)?,
-            ["w", at, words] => self.watch = vec![(number(at)?, decimal(words)?)],
+            ["w", at, words] => self.watch = vec![(number(at)?, amount(words)?)],
             ["s", n] => {
                 self.n = decimal(n)?;
                 self.i = pointers(self.n);
                 self.up()?;
             }
             ["c", at] => self.code = number(at)?,
-            ["f", at, words, v] => self.m.fill(slice(self.n) + number(at)?, decimal(words)?, hex_words(v)?[0])?,
+            ["f", at, words, v] => self.m.fill(slice(self.n) + number(at)?, amount(words)?, hex_words(v)?[0])?,
             ["o", at, v] => self.m.poke(number(at)?, number(v)?)?,
             ["x", id, code] => return Ok(Some(format!("{id} {}", self.run(&hex_bytes(code)?)?))),
-            ["p", at, words] => return Ok(Some(format!("p {at} {}", text(&self.m.dump(number(at)?, decimal(words)?)?)))),
+            ["p", at, words] => return Ok(Some(format!("p {at} {}", text(&self.m.dump(number(at)?, amount(words)?)?)))),
             ["r", at, words] => {
-                let w = self.m.block(self.n, number(at)?, decimal(words)?)?;
+                let w = self.m.block(self.n, number(at)?, amount(words)?)?;
                 return Ok(Some(format!("r {at} {}", text(&w))));
             }
             _ => return Err(format!("cannot read this line: {line}")),
@@ -161,8 +168,9 @@ pub fn run<L: Link>(m: &mut Monitor<L>, power: bool) -> R<()> {
     };
     lab.up()?;
     let mut out = std::io::stdout().lock();
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut from = BufReader::new(Stdin);
+    let lines = Ahead::new(move || line(&mut from));
+    while let Some(line) = lines.next(lab.m)?? {
         if let Some(answer) = lab.line(&line)? {
             writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|e| e.to_string())?;
         }

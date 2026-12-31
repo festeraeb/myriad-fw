@@ -1,0 +1,187 @@
+# shave12 in Blood
+
+The host tool of myriad-fw (in Rust: `host/`, `crates/shave-asm`, and of `crates/shave-nn` what a finished network needs) once more in
+[Blood](https://github.com/anomalyco/blood). It links our two LEON programs, makes the boot stream, starts our firmware on the Movidius
+stick over USB, runs the test stages of the 12 SHAVE cores and lets a network look at pictures and films. Same commands, same traffic to
+the stick. No packages, only the standard library.
+
+It has `link`, `stream`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
+networks, `net`, `trial`, `fuzz`, `speed` and `manners`, and what runs in a model of the chip (`model`, `socket`).
+
+**It runs on the stick** (2026-12-30): the stages, `look` and `raw`, also together with the LEON program and the compiler in Blood. 1000 digits: 984 right, the same answers as all in Rust, byte for byte.
+Most tests and comparisons below use a model of the chip.
+
+## Build
+
+    ./build.sh          checks, tests, builds out/shave12 (blood 0.0.26)
+
+The tool wants a processor with AVX2. `BLOOD_CPU=generic ./build.sh` makes one that runs on every 64-bit PC, with the same results.
+
+## Commands
+
+    out/shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE     SPARC object -> flat image for one address
+    out/shave12 stream IMAGE ADDRESS STREAM                 flat image -> boot stream
+    out/shave12 run STREAM PAYLOAD [--power-on] [--stay-powered] [--top] [--until a..e]     the five stages
+    out/shave12 lab STREAM PAYLOAD [--power-on] [--stay-powered] [--top]     pieces of machine code from standard input
+    out/shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--stay-powered] [--top]     what a network sees
+    out/shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--stay-powered] [--top] < PICTURES > ANSWERS     the same as plain numbers
+
+`STREAM` is `out/usbmon.mvcmd` and `PAYLOAD` is `out/leon.bin` of the firmware build; for the two files in `out/top`, made by
+`tools/build.sh top`, add `--top`. `--power-on` allows switching on the power islands of the SHAVEs. At the end
+the tool halts them and switches them off again, so the next network finds a quiet chip; with `--stay-powered` it only halts them. The user needs write access to the
+stick's node under `/dev/bus/usb`. Exit: 0 all stages or lab lines went well, 1 a failure, 64 wrong arguments. Without arguments the tool
+prints this list and the commands of the lab.
+
+`look` takes a network as the compiler of the Rust tree writes it (`model FOLDER 0 save=NETWORK`, `crates/shave-nn/examples/model.rs`); one
+made for the memory of the `top` build needs that firmware and `--top`. A FILE is a picture or a film, read with `ffmpeg`; of a film all
+pictures, or N per second with `fps=N` (of a single picture ffmpeg then gives none). Without a FILE the pictures come from standard input,
+one PPM after the other. `save=FOLDER` keeps every picture with its boxes drawn. Every picture gives one line on standard output, all else
+goes to standard error. A line looks like this (the numbers are made up); without boxes the network names the whole picture:
+
+    {"file":"yard.jpg","picture":0,"ms":21.40,"found":[{"name":"deer","score":0.912,"box":[410,220,655,480]}]}
+
+When the network's text has the line `parts 0.6` (from `meta.json`), `look` looks five times: at the whole picture and at its four
+corners, each 0.6 of its width and height. That finds what is small. The boxes are put together: what the edge of a corner cut off gives
+its score to the whole box around it. `ms` is then the time of all five. The share is at least 0.1 and below 1, and the network must have
+boxes; anything else is refused before anything is sent. `raw` does not look at this line.
+
+`raw` is for other programs. Pictures on standard input have the size the network wants, one byte per value, the colours of a pixel
+together. For each of them all numbers of the answer go to standard output at once, as 32-bit floats, low byte first, in the order channel,
+row, column. So a program may send one picture, wait for its answer, and then send the next.
+
+At the end of `run`, `lab`, `look` and `raw`, after a failure too, the LEON program halts the SHAVEs while the monitor still listens, and
+the tool says how many. A failure of that is one of the run, if the run had none of its own. Then the chip gets a reset, again every 2 s
+if need be, and the tool waits until the stick is back in its boot ROM (03e7:2150). Whether it came back stands in the last line, it does not change the exit code (the same in the Rust tool). There is no reset
+when the program is stopped from outside (Ctrl-C) or cannot open the stick: the next run asks for one first, or the monitor does it by
+itself after about 14 s without a request. While `look` and `raw` wait for a picture, and `lab` for a line, they send an echo every 2 s, so
+these may take as long as they like. After about 3.5 minutes of waiting for requests, all waits
+together, the monitor hands the stick back too, and then a long film ends with a USB error; a firmware built with `ABS_POLLS=0` does not (all
+these times from `tools/build.sh` and `usb/usbmon.s` of the firmware). A stick that hangs does not take the request for a reset (`USB endpoint 0x01:
+Connection timed out`): unplug it and plug it in again.
+
+## Where things are
+
+| File | What it holds |
+|---|---|
+| `src/forms.blood` | the table of instruction forms, writing and reading one instruction |
+| `src/code.blood`, `src/programs.blood` | code for one place in memory; the test programs |
+| `src/leon.blood` | what we share with the LEON program: addresses, operations, answers (`crates/shave-ctl`) |
+| `src/usb.blood` | finding the stick, usbfs calls |
+| `src/monitor.blood` | one function per command of the monitor and per operation of the LEON program |
+| `src/checks.blood`, `src/stages.blood` | what stage b expects of each instruction; the five stages |
+| `src/lab.blood` | the lab: a table of its commands, and what each does |
+| `src/look.blood` | the command `look`: loading the network, pictures through ffmpeg, the lines, drawing |
+| `src/raw.blood` | the command `raw` |
+| `src/network.blood` | the file of a network, and how a picture and an answer lie in memory |
+| `src/picture.blood` | PPM, and fitting a picture into the size the network wants |
+| `src/found.blood` | from the numbers of a network to names, scores and boxes |
+| `src/link.blood` | linker and boot stream |
+| `src/main.blood`, `src/text.blood` | command line; numbers as text, failures |
+
+* **A new instruction:** a name in `Op`, a row in `FORMS`, a short function (all in `forms.blood`). Writing, reading, printing, the
+  table tests and the comparison with Rust go through the table. To try it on the chip: a group in `check_groups` (`checks.blood`).
+* **A new LEON operation:** its number in `leon.blood`, a function in `monitor.blood`.
+* **A new lab command:** a row in `LAB` and an arm in `Lab.line` (`lab.blood`).
+
+After a change of the stages, of the lab or of the firmware, renew the recordings the tests play back: `compare/compare.sh record`.
+
+## Tests
+
+`blood test` needs no stick and no Rust:
+
+* Numbers and tables, every program read back instruction by instruction and byte for byte as the Rust encoder makes it
+  (`tests/rust/programs.txt`), linker and boot stream, also with odd sizes and with an object cut off anywhere.
+* Runs against recordings: `tests/rust` holds what went over USB and what was printed when the Rust tool did stages a to d, a lab
+  session, and a look at three small pictures with a small network of our own that finds red and blue things, once more with the four corners of each. The tests want the same
+  requests, byte for byte, and the same text, from the command line down to the two calls to the kernel (`tests/stick.blood` answers in its
+  place), and also when the kernel takes the requests in small pieces. The recordings were made with the stand-in below, not with a stick.
+* Stage e against a small board of its own (`tests/adding_tests.blood`).
+* What may go wrong: changed answers for every stage and every command of the monitor must end as a NO or a failure with the right words; a
+  USB error, a stick that is pulled out, busy, silent or missing, a stream of pictures that breaks off, or ffmpeg missing ends with words
+  and, where one can still be sent, with the reset. After a wrong file nothing is sent at all. The reader of networks gets every single
+  wrong bit of a small file, and 672 wrong words under a right checksum.
+
+The comparison with Rust needs its tree (`FW`, default: the repository this folder lies in; nothing of it is changed), the folders of three networks
+(`NETS`), cargo with a nightly toolchain, llvm-mc, gcc, zstd and ffmpeg. `CARGO` is how cargo is called, `JOBS` how many
+programs run at the same time (6). All it makes stays in `tmp/`; the 20 pictures are patterns that ffmpeg draws.
+
+    compare/reference.sh     once for each state of the Rust tree: its tools, the firmware, the networks
+    compare/compare.sh       everything below; about 5 to 7 minutes with JOBS=8
+
+Give both a limit of memory, `systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 compare/compare.sh`: a tool that takes all
+there is stops the whole machine. Every single run has a limit of 8 GB of its own.
+
+* Encoder: every value of every field of every form, then the test programs and 1000 random numbers, 2 270 230 lines from each side, the
+  same. `link` and `stream` on `usbmon.o` and `leon.o` of both layouts: the same files.
+* `run`, `lab`, `look` and `raw` against a stand-in for the stick, preloaded into both tools (`compare/stand-in`, made from the two models of the
+  chip in the Rust tree; the exact one runs whole networks): the same traffic, text and exit code, and the reset as the last request, 372 runs with each tool.
+  With the stick in its boot ROM, running our firmware or the stock one, with broken chips, USB errors and spoiled replies, when the
+  stick stops answering or stays away after the reset, and with the `top` build. The end of a run too:
+  a USB error or silence at every request of the halting, and `--stay-powered`.
+* `look` (`compare/look.sh`): a small network for persons with 12 sizes of pictures as files and from standard input, SqueezeNet with 6
+  sizes as files and 6 others from standard input, films, `save=` (the same arguments for ffmpeg and the same files), and what may be wrong
+  with files, streams, folders and ffmpeg. Pictures that come late, in drops or never. A network with random weights that finds a lot, its
+  boxes at all edges and its names full of signs. Answers that are no numbers.
+* `look` at the corners: the small network of the tests with shares 0.6, 0.35, 0.9 and 0.1, pictures from 1 x 1 to 1921 x 1081 as files and
+  from standard input, a film, `save=`, silence and USB errors in the middle of the looks, shares that are none; the network with a lot of
+  boxes, also one that takes only the middle of a picture. `raw` with such networks.
+* `lab`: one session for each of 45 lines as nobody should write them, lines of the greatest length and one more, a line without an end, lines
+  that come late or never. `raw`: 40 random pictures, one cut off, none, late ones, and a program that waits for each answer before it
+  sends the next picture. Standard input that does not wait, is closed, for writing only or a folder.
+* Files that are too long, have no end or come through a pipe; images that no boot ROM loads; objects with a section larger than the chip.
+* Its parts alone, the same bits from both: 200 sizes of pictures from 1 x 1 to 2000 x 1500, each fitted in three ways; 1000 made-up
+  answers, also with numbers that are none; 3000 networks with odd facts in their text; the corners of 2000 pictures; 3000 times up to 29 boxes from several looks put together; 5000 streams of pictures with faults; 2520 network
+  files with one other word. 500 damaged network files go through both whole tools: the same ones are refused, with the same words.
+
+`compare/compare.sh stick 3` does the same comparison on the real stick, three rounds with both tools in turn, with times. On 2026-12-30 both sent and printed the same.
+`compare/compare.sh speed` measures, see below.
+
+If the Rust tree changes: `compare/stand-in/src/lib.rs` and `compare/rust-*/src` use its crates.
+
+## What differs from the Rust tool
+
+* One program for both builds of the firmware: `--top` where Rust has a second one.
+* Options may stand anywhere; words that are too many are refused, and so is more than one letter after `--until`.
+* An operand that does not fit into its field is a failure with a message, not a panic.
+* Wording: instructions are printed as `IAU.ADD i5 i6 i7`, and the usage has other words.
+
+Limits, the same in both: files of 600 MB, 2 MB for a linked image and for each of its sections, 8 388 608 characters for a line of the
+lab with its end. The largest picture, 20000 x 20000, needs 1.2 GB.
+
+## Speed
+
+On the stick (`compare/compare.sh stick`, 2026-12-30), start to end: `run` 3.23 to 3.24 s, Rust 3.23 to 3.25 s; `look` 2.98 to 3.09 s, Rust 3.00 to 3.08 s. Nearly all of it is the stick starting and resetting.
+
+What the tools themselves need for `run`, with the answers of the stick taken from a recording (`STANDIN_REPLAY` of the stand-in, its own
+work included). Measured with the state of fa374c8, not again since. Three rounds of 21 full runs with each tool in turn, on a busy machine; smallest and largest median of the three:
+
+| | processor time | start to end |
+|---|---|---|
+| Blood | 18 to 24 ms + 45 to 68 ms in the kernel | 1.56 to 1.60 s |
+| Rust | 20 to 25 ms + 45 to 65 ms in the kernel | 1.57 to 1.60 s |
+
+1.5 s is a fixed wait after our firmware appears, so how long a run takes is up to the stick.
+
+What they need for a picture of 1920 x 1080 besides waiting for the stick: `compare/compare.sh speed 9`, nine rounds of 20 pictures from
+standard input, on a busy machine:
+
+| | smallest | median | largest |
+|---|---|---|---|
+| Blood | 16.2 ms | 16.6 ms | 19.6 ms |
+| Rust | 8.9 ms | 9.2 ms | 10.8 ms |
+
+The Rust tool reads the next picture in a second thread while the stick works; this one reads it afterwards. Nearly all of the time is
+reading the 6 MB of the picture and scaling it (`scaled` in `picture.blood`, 4 numbers at once). The product and the sum are rounded one
+after the other as in Rust: one instruction for both would give other bits.
+
+## Licence and sources
+
+Licence of this package: Apache-2.0, like the repository it belongs to (its `LICENSE`).
+
+The facts (encodings, registers, timing rules, stream format) are those of the Rust crates of this repository; spec sections 16 and 17 name
+where each came from: aiy-myriad (c) 2026 Dirk Eibach, nfcxx (c) 2026 take-cheeze and npunlock-work (c) 2026 lallolapalooza, all MIT. No
+file of these projects is in here. The reset request of the stock firmware is the one of our movidius-rust (Apache-2.0). The usbfs numbers
+are those of the Linux kernel's `usbdevice_fs.h`. The small network in `tests/rust` is our own, its weights are thought up by hand
+(`compare/rust-nets/src/tiny.rs`). The networks and pictures of the comparison are not in here. Blood and its standard library: MIT, (c)
+2026 Anomaly. Parts of that library are in the built tool: whoever passes on the binary adds Blood's `LICENSE` and
+`THIRD-PARTY-NOTICES.md`.

@@ -1,0 +1,12 @@
+namespace shave12
+
+test "numbers that are none get the words of the Rust tool" {
+    let odd = "invalid digit found in string"
+    for bad in ["g", "1_0", "-1", "+", "++1", "0X1", "1 "] { assert why(try parse_hex(bad)) == "$bad: $odd" }
+    for bad in ["", "0x", "0x0x"] { assert why(try parse_hex(bad)) == "$bad: cannot parse integer from empty string" }
+    for bad in ["100000000", "100000000g"] { assert why(try parse_hex(bad)) == "$bad: number too large to fit in target type" }
+    for bad in ["4294967296", "99999999999999999999999999"] { assert why(try parse_decimal(bad)) == "$bad: number too large to fit in target type" }
+    assert why(try parse_decimal("1f")) == "1f: $odd"
+    assert hex_bytes("00fF+1")? == [0, 255, 1] && hex_bytes("")?.is_empty()
+    for (bad, words) in [("001", "not hex bytes: 001"), ("éa", "not hex bytes: éa"), ("0g", "0g: $odd"), ("-1", "-1: $odd")] { assert why(try hex_bytes(bad)) == words }
+}

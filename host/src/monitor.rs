@@ -135,6 +135,17 @@ impl<L: Link> Monitor<L> {
         to_words(&reply).first().copied().ok_or(format!("reply of {} bytes instead of a word", reply.len()))
     }
 
+    /// 512 bytes there and back. The monitor resets the chip when it hears nothing for a while: about 14 seconds, which was not
+    /// measured. Whoever wants the stick to stay as it is between two pieces of work calls this every 5 seconds.
+    pub fn echo(&mut self) -> R<()> {
+        if self.link.model() {
+            return Ok(());
+        }
+        // no request begins with a byte from 0x80 on
+        let hello: Vec<u8> = (0..512).map(|i| (i * 7) as u8 | 0x80).collect();
+        if self.link.ask(&hello)? == hello { Ok(()) } else { Err("the monitor does not echo what we send".into()) }
+    }
+
     pub fn peek(&mut self, at: u32) -> R<u32> {
         self.word(&request(b'P', &[at]))
     }
@@ -199,6 +210,13 @@ impl<L: Link> Monitor<L> {
     pub fn bring_up(&mut self, n: u32, power: bool) -> R<u32> {
         self.load(PARAM, &[if power { POWER_KEY } else { 0 }])?;
         self.call(OP_BRING_UP, n)
+    }
+
+    /// Halt the SHAVEs, with `power` also switch them off: which of them were running or ready to, one bit each. The chip is as
+    /// quiet then as after its boot, and can be reset for another network.
+    pub fn shut_down(&mut self, power: bool) -> R<u32> {
+        self.call_with(&[if power { POWER_KEY } else { 0 }], OP_SHUT_DOWN, 0)?;
+        Ok(self.dump(RESULT, 1)?[0])
     }
 
     /// Write words into a SHAVE slice and read them back.
@@ -296,7 +314,13 @@ impl<L: Link> Monitor<L> {
         if code == E_TIMEOUT {
             let r = self.dump(RESULT, NET_HEAD)?;
             let open: Vec<String> = (0..SHAVES).filter(|n| r[1] >> n & 1 != 0).map(|n| n.to_string()).collect();
-            return Err(format!("the network did not stop in time after stop {}; still running: SHAVE {}", r[0], open.join(", ")));
+            let mut places = String::new();
+            for n in 0..SHAVES {
+                let (pc, reason, i) = (self.peek(shave(n) + sreg::PC)?, self.peek(shave(n) + sreg::HALT_REASON)?, self.regs(n)?);
+                let i: Vec<String> = i.iter().map(|v| format!("{v:x}")).collect();
+                places += &format!("\n  SHAVE {n}: {:#x} behind its first program, reason {reason:#x}, i0 to i31: {}", pc.wrapping_sub(p.code[n as usize]), i.join(" "));
+            }
+            return Err(format!("the network did not stop in time after stop {}; still running: SHAVE {}{places}", r[0], open.join(", ")));
         }
         if code != OK {
             return Err(format!("running the network: {}", name(code)));
@@ -377,6 +401,7 @@ pub fn name(code: u32) -> String {
         E_ICACHE => "the instruction cache stays busy",
         E_REGFILE => "the register file does not hold a written value",
         E_TIMEOUT => "did not stop in time",
+        E_STILL_ON => "the power island still reports on after it was switched off",
         0xBAD0_BAD0 => "refused by the monitor",
         _ => return format!("unknown answer {code:#010x}"),
     };

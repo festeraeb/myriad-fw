@@ -88,6 +88,9 @@ pub const FAR: u32 = 0x8000_0000;
 pub const FAR_END: u32 = 0xA000_0000;
 pub const FAR_TABLES: u32 = 0x9000_0000;
 
+/// Largest 16-bit float. A factor that would be larger belongs to a layer whose output is cut off long before.
+const LARGEST_HALF: f32 = 65504.0;
+
 /// Memory handed out from one end to the other.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -160,6 +163,7 @@ fn cover(h: usize, w: usize, per: usize) -> Vec<Cover> {
     let least = (1..=per).find(|r| r * w % per == 0).unwrap_or(per);
     let most = (LIST_PIXELS / w / least).max(1);
     let rows = (1..=most).rev().map(|k| k * least).find(|r| h % r == 0).filter(|r| r * w * 2 >= LIST_PIXELS).unwrap_or(most * least);
+    let rows = rows.min(h);
     let pieces = h / rows;
     let mut c = vec![Cover { first: 0, rows, pieces }];
     if pieces * rows < h {
@@ -226,6 +230,8 @@ impl<'a> Writer<'a> {
         free.iter_mut().for_each(|f| f.0 = f.0.next_multiple_of(16));
         let mut order: Vec<(usize, usize, usize)> = self.sizes.iter().map(|(l, s)| (s.1, *l, s.0)).collect();
         order.sort_by_key(|&(bytes, layer, _)| (std::cmp::Reverse(bytes), layer));
+        // only a try in which all fit counts
+        let mut placed = HashMap::new();
         for (bytes, layer, blocks) in order {
             let bytes = bytes.next_multiple_of(16) as u32;
             let mut at = vec![];
@@ -237,8 +243,9 @@ impl<'a> Writer<'a> {
                 at.push(free[s].0);
                 free[s].0 += bytes;
             }
-            self.placed.insert(layer, at);
+            placed.insert(layer, at);
         }
+        self.placed = placed;
         Ok(free)
     }
 
@@ -375,7 +382,7 @@ impl<'a> Writer<'a> {
         for o in 0..outs {
             let f = |g: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * o + l < k.outs { g(8 * o + l) } else { 0.0 }).collect::<Vec<f32>>();
             put_halves(&mut constants, f(&|o| k.bias[o] * k.scale.0 / unit[o]));
-            put_halves(&mut constants, f(&|o| unit[o] * k.scale.1 / k.scale.0));
+            put_halves(&mut constants, f(&|o| (unit[o] * k.scale.1 / k.scale.0).min(LARGEST_HALF)));
         }
         let constants = self.table(constants, "bias and scale")?;
         let limits = self.limits(k.lo * k.scale.1, k.hi * k.scale.1, 1.0)?;
@@ -499,7 +506,7 @@ impl<'a> Writer<'a> {
             let lanes = |f: &dyn Fn(usize) -> f32| (0..8).map(|l| if 8 * b + l < k.outs { f(8 * b + l) } else { 0.0 }).collect::<Vec<f32>>();
             for (y, x) in (0..9).map(|n| (n / 3, n % 3)) {
                 let inside = y < win.kh && x < win.kw;
-                put_halves(&mut t, lanes(&|o| if inside { (k.at)(o, 0, y, x) * k.scale.1 / k.scale.0 } else { 0.0 }));
+                put_halves(&mut t, lanes(&|o| if inside { ((k.at)(o, 0, y, x) * k.scale.1 / k.scale.0).clamp(-LARGEST_HALF, LARGEST_HALF) } else { 0.0 }));
             }
             put_halves(&mut t, lanes(&|o| k.bias[o] * k.scale.1));
         }
@@ -516,7 +523,7 @@ impl<'a> Writer<'a> {
     /// Average over `h` x `w` pixels into one, times `factor`.
     pub fn mean(&mut self, src: &View, dst: &View, c: usize, h: usize, w: usize, factor: f32) -> R<()> {
         let far = f32::INFINITY;
-        let t = self.limits(-far, far, factor / (h * w) as f32)?;
+        let t = self.limits(-far, far, (factor / (h * w) as f32).min(LARGEST_HALF))?;
         let own = self.share(c.div_ceil(8), (8 * h * w) as u64).map(|(first, n)| [first, 0, 0, n]);
         self.record("mean", &[src.at, dst.at, src.pixel, src.row - w as u32 * src.pixel, w as u32, h as u32, t], own)
     }
@@ -857,7 +864,8 @@ pub(crate) mod tests {
             wr.mean(&src, &dst, c, h, w, 0.5).unwrap();
             let cycles = finish(wr, &mut m);
             for o in 0..c {
-                let sum = (0..h * w).fold(0, |s, p| f16::add(s, half(&m, src.at + (p / w) as u32 * src.row + (p % w) as u32 * src.pixel + 2 * o as u32)));
+                let row = |y: usize| (0..w).fold(0, |s, x| f16::add(s, half(&m, src.at + y as u32 * src.row + x as u32 * src.pixel + 2 * o as u32)));
+                let sum = (0..h).fold(0, |s, y| f16::add(s, row(y)));
                 let want = f16::mul(sum, f16::from_f32(0.5 / (h * w) as f32));
                 assert_eq!(f16::to_f64(half(&m, dst.at + 2 * o as u32)), f16::to_f64(want), "{c} {h} {w} channel {o}");
             }
@@ -878,7 +886,7 @@ pub(crate) mod tests {
 
     #[test]
     fn covers_are_complete() {
-        for (h, w) in [(1, 1), (13, 13), (28, 28), (48, 48), (55, 55), (111, 111), (96, 96), (3, 1000)] {
+        for (h, w) in [(1, 1), (13, 13), (28, 28), (48, 48), (55, 55), (111, 111), (96, 96), (3, 1000), (1, 257)] {
             for per in [1, 4] {
                 let mut next = 0;
                 for c in cover(h, w, per) {

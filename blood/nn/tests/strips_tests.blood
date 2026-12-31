@@ -1,0 +1,153 @@
+/// Rows of strips worked out by hand, and the search for them.
+namespace strips
+
+/// Three convolutions one behind the other over 16 rows of 16 pixels.
+fn chain() -> net.Net {
+    let n = compile.picture(8, 16, 16)
+    let a = compile.conv(mut n, 0, 32, compile.window(3, 1, 1))
+    let b = compile.conv(mut n, a, 32, compile.window(3, 1, 1))
+    let _ = compile.conv(mut n, b, 8, compile.window(3, 1, 1))
+    n
+}
+
+test "rows a strip needs" {
+    let win = plan.Windows { kh: 3, kw: 3, sh: 1, sw: 1, top: -1, left: -1 }
+    let s = compile.Step { layer: 0, src: 0, from: 0, dst: 1, to: (0, 0), row: 0, out: net.Shape { c: 8, h: 8, w: 8 }, win }
+    // the window reaches one row further on both sides, but not over the edge
+    assert rows_needed(s, Rows { from: 0, to: 4 }, 8) == Rows { from: 0, to: 5 }
+    assert rows_needed(s, Rows { from: 4, to: 8 }, 8) == Rows { from: 3, to: 8 }
+    s.win = plan.Windows { sh: 2, ..win }
+    assert rows_needed(s, Rows { from: 2, to: 4 }, 8) == Rows { from: 3, to: 8 }
+    // windows that see the border below or above and nothing else: one row beside it
+    s.win = plan.Windows { kh: 1, sh: 1, top: 0, ..win }
+    assert rows_needed(s, Rows { from: 9, to: 10 }, 8) == Rows { from: 7, to: 8 }
+    s.win = plan.Windows { kh: 1, sh: 1, top: -3, ..win }
+    assert rows_needed(s, Rows { from: 0, to: 2 }, 8) == Rows { from: 0, to: 1 }
+}
+
+test "strips cover the output once, and their windows begin at the right rows" {
+    let n = compile.picture(8, 8, 8)
+    let a = compile.conv(mut n, 0, 8, compile.window(3, 1, 1))
+    let _ = compile.conv(mut n, a, 8, compile.window(3, 1, 1))
+    let (stores, steps) = compile.lower(n)?
+    cut(mut stores, mut steps, 0, 1, 2)?
+    // the second strip computes rows 4 to 7, for that rows 3 to 7 of the tensor between, for that rows 2 to 7 of the picture
+    assert ["${t.name}: ${t.shape.h}" for t in stores] == ["picture: 8", "tensor 0: 8", "tensor 1: 8", "tensor 0 0: 5", "tensor 0 1: 5"]
+    let found: Vec<[i64; 6]> = [[s.src.to_i64(), s.dst.to_i64(), s.to.1.to_i64(), s.row.to_i64(), s.out.h.to_i64(), s.win.top] for s in steps]
+    let right: Vec<[i64; 6]> = [[0, 3, 0, 0, 5, -1], [3, 2, 0, 0, 4, -1], [0, 4, 0, 3, 5, 2], [4, 2, 4, 4, 4, 0]]
+    assert found == right
+}
+
+test "strips that cannot be" {
+    let n = chain()
+    // a second reader of the first tensor, behind the strips
+    let _ = compile.conv(mut n, 1, 8, compile.window(1, 1, 0))
+    let (stores, steps) = compile.lower(n)?
+    assert (try cut(mut stores, mut steps, 0, 1, 0)) is .Err(t) && t.text == "layers in 0 strips"
+    assert (try cut(mut stores, mut steps, 0, 1, 17)) is .Err(t) && t.text == "a strip without rows"
+    let words = "a tensor inside the strips is read behind them, or a part of it is computed before or behind them"
+    assert (try cut(mut stores, mut steps, 0, 2, 2)) is .Err(t) && t.text == words
+    // tensor 2 holds what layers 0 and 1 compute, one part before the strips or behind them
+    let n = compile.picture(8, 16, 16)
+    let a = compile.conv(mut n, 0, 8, compile.window(1, 1, 0))
+    let b = compile.conv(mut n, 0, 8, compile.window(1, 1, 0))
+    let _ = compile.conv(mut n, compile.join(mut n, [a, b], 16), 8, compile.window(1, 1, 0))
+    let (stores, steps) = compile.lower(n)?
+    assert (try cut(mut stores, mut steps, 1, 2, 2)) is .Err(t) && t.text == words
+    steps.swap(1, 2)
+    assert (try cut(mut stores, mut steps, 0, 1, 2)) is .Err(t) && t.text == words
+}
+
+test "less room is taken from the front" {
+    let s = Space.new([(0, 100), (200, 300)], 120)
+    assert s.rooms == [(220, 300)] && s.all == 80 && s.piece == 80
+    let s = Space.new([(0, 100), (200, 300)], 30)
+    assert s.rooms == [(30, 100), (200, 300)] && s.all == 170 && s.piece == 100
+}
+
+test "as few strips as fit" {
+    let n = chain()
+    let (stores, steps) = compile.arrange(n, compile.all(n, 1.0), compile.Options {})?
+    let why = ""
+    let found: Vec<u64> = []
+    for size in [32000u64, 28000, 24000, 20000, 16000] {
+        let space = Space.new([(0, size)], 0)
+        let (cost, g) = fewest(n, stores, steps, 0, 2, space, mut why) ?? fail text.Trouble { text: why }
+        assert try_group(n, stores, steps, g, space)? == cost
+        assert (try try_group(n, stores, steps, Group { strips: g.strips - 1, ..g }, space)) is .Err(_)
+        found.push(g.strips)
+    }
+    // the last is one strip for every row
+    assert found == [2, 3, 4, 6, 16]
+    assert fewest(n, stores, steps, 0, 2, Space.new([(0, 12000)], 0), mut why).is_none()
+    assert why == "layer0 to layer2: 12096 bytes of tensors, 12000 bytes of memory, 12000 of them in one piece"
+}
+
+test "the groups cover every step once, and less memory costs more cycles" {
+    let n = chain()
+    let (stores, steps) = compile.arrange(n, compile.all(n, 1.0), compile.Options {})?
+    let before: u64 = 0
+    for size in [100000u64, 36000, 28000, 24000] {
+        let space = Space.new([(0, size)], 0)
+        let (next, all): (u64, u64) = (0, 0)
+        for g in groups(n, stores, steps, space)? {
+            assert g.from == next
+            next = g.to + 1
+            all += try_group(n, stores, steps, g, space)?
+        }
+        assert next == steps.len() && all > before
+        before = all
+    }
+}
+
+/// The strips and the tensors in bytes that the compiler chooses with so much memory for tensors.
+fn chosen(n: net.Net, room: u64) -> Vec<str> fails { text.Trouble } {
+    let i = compile.compile(n, compile.all(n, 1.0), compile.Options { room })?
+    ["$k $v" for (k, v) in i.notes if k == "strips" || k == "bytes"]
+}
+
+test "strips only where they are needed, bytes only where they save a twentieth" {
+    let n = compile.picture(8, 32, 32)
+    let a = compile.conv(mut n, 0, 32, compile.window(1, 1, 0))
+    let b = compile.pool(mut n, a, compile.window(2, 1, 0))
+    let _ = compile.conv(mut n, b, 8, compile.window(3, 1, 0))
+    assert chosen(n, 180_000)?.is_empty()
+    // two strips compute one row twice and start twice more: 3 of 100 cycles
+    assert chosen(n, 130_000)? == ["strips layer0 to layer1: 2"]
+    assert chosen(n, 100_000)? == ["bytes tensor 1"]
+    assert chosen(n, 60_000)? == ["strips layer0 to layer1: 4", "bytes tensor 1"]
+    assert (try chosen(n, 20_000)) is .Err(t) && t.text.starts_with("the network does not fit: no strips help, layer0 to layer2: ")
+}
+
+test "of equally good tensors the first is kept in bytes" {
+    let n = compile.picture(8, 32, 32)
+    let a = compile.conv(mut n, 0, 32, compile.window(1, 1, 0))
+    let b = compile.pool(mut n, a, compile.window(2, 2, 0))
+    let c = compile.pool(mut n, a, compile.window(2, 2, 0))
+    let _ = compile.conv(mut n, b, 8, compile.window(1, 1, 0))
+    let _ = compile.conv(mut n, c, 8, compile.window(1, 1, 0))
+    // while the second pool runs, 64 KB of input and twice 16 KB have to be there, with bytes twice 8 or once
+    assert chosen(n, 94_000)? == ["bytes tensor 1"]
+    assert chosen(n, 86_000)? == ["bytes tensor 1", "bytes tensor 2"]
+}
+
+test "of equally good strips the first are kept" {
+    let n = compile.picture(8, 32, 32)
+    // 96 channels are 12 vectors, so that nothing is lost when the work is divided by 12
+    let a = compile.conv(mut n, 0, 96, compile.window(1, 1, 0))
+    let b = compile.conv(mut n, a, 96, compile.window(1, 1, 0))
+    let _ = compile.conv(mut n, b, 8, compile.window(1, 1, 0))
+    // two tensors of 192 KB: either of them in halves, no row twice, both the same work
+    assert chosen(n, 330_000)? == ["strips layer1 to layer2: 2"]
+}
+
+test "at most 48 strips" {
+    let n = compile.picture(8, 96, 16)
+    let a = compile.conv(mut n, 0, 32, compile.window(1, 1, 0))
+    let _ = compile.conv(mut n, a, 8, compile.window(1, 1, 0))
+    let (stores, steps) = compile.arrange(n, compile.all(n, 1.0), compile.Options {})?
+    let why = ""
+    // 2 rows in each strip need 38 960 bytes; one row would need less, but that would be 96 strips
+    assert fewest(n, stores, steps, 0, 1, Space.new([(0, 39_000)], 0), mut why) is .Some((_, g)) && g.strips == 48
+    assert fewest(n, stores, steps, 0, 1, Space.new([(0, 38_500)], 0), mut why).is_none()
+}

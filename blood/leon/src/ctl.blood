@@ -100,6 +100,9 @@ pub const OP_NET: u32 = 10
 pub const NET_HEAD: u32 = 2
 /// Most stops of one call.
 pub const NET_STOPS: u32 = 250
+/// Before the chip is reset for another network: halt all SHAVEs; with PARAM[0] = POWER_KEY also take their clocks and their
+/// power. RESULT = SHAVEs that could be halted, one bit each.
+pub const OP_SHUT_DOWN: u32 = 11
 
 pub const HELLO: u32 = 0x5348_5631
 /// The host passes this only when it was started with --power-on.
@@ -123,6 +126,8 @@ pub const E_ICACHE: u32 = 0xE005
 /// The register file of the SHAVE does not hold what was written.
 pub const E_REGFILE: u32 = 0xE006
 pub const E_TIMEOUT: u32 = 0xE007
+/// The island still reports "on" after it was switched off.
+pub const E_STILL_ON: u32 = 0xE008
 
 priv const POLLS: u32 = 20_000
 /// His 64 and 400 loop waits ran with the boot ROM's caches off, about 6.3 million loops per second (docs/HISTORY.md of
@@ -210,6 +215,50 @@ pub fn bring_up(n: u32, key: u32) -> u32 needs { Bus } {
 priv fn holds(at: u32, v: u32) -> bool needs { Bus } {
     Bus.wr(at, v)
     Bus.rd(at) == v
+}
+
+/// Halt every SHAVE that has power, a clock and no reset; the others are left alone, they might not answer the bus at all.
+/// With the key each of them then goes through `bring_up` backwards. That order is ours: nobody has measured one.
+priv fn shut_down(key: u32) -> u32 needs { Bus } {
+    let on = Bus.rd(PWR + 0x2C)
+    let isolated = Bus.rd(PWR + 0x20)
+    let clocks = Bus.rd(SCK + 0x48)
+    let free = Bus.rd(SCK + 0x50)
+    let clock = Bus.rd(CPR)
+    let group = clock & Bus.rd(CPR + 0x10) & CPR_UPA != 0
+    let up: u32 = 0
+    for n in 0..SHAVES {
+        let bit: u32 = 1 << n
+        if group && on & ~isolated & island(n) != 0 && clocks & free & bit != 0 {
+            up |= bit
+            Bus.wr(shave(n) + S_CTRL, CTRL_HALT)
+        }
+    }
+    Bus.wr(RESULT, up)
+    Bus.delay_us(SETTLE_US)
+    for n in 0..SHAVES {
+        // what it still fetches has to arrive before its clock goes
+        if up & (1 << n) != 0 && !poll(shave(n) + S_ICACHE_BUSY, 1, false) { return E_ICACHE }
+    }
+    if key != POWER_KEY { return OK }
+    for n in 0..SHAVES {
+        let bit: u32 = 1 << n
+        if up & bit != 0 {
+            let isl = island(n)
+            Bus.wr(SCK + 0x58, bit)
+            Bus.delay_us(SETTLE_US)
+            Bus.wr(PWR + 0x20, Bus.rd(PWR + 0x20) | isl)
+            Bus.delay_us(SETTLE_US)
+            Bus.wr(SCK + 0x50, Bus.rd(SCK + 0x50) & ~bit)
+            Bus.delay_us(SETTLE_US)
+            Bus.wr(PWR + 0x24, Bus.rd(PWR + 0x24) & ~isl)
+            Bus.delay_us(SWITCH_US)
+            Bus.wr(PWR + 0x28, Bus.rd(PWR + 0x28) & ~isl)
+            Bus.delay_us(SWITCH_US)
+            if !poll(PWR + 0x2C, isl, false) { return E_STILL_ON }
+        }
+    }
+    OK
 }
 
 @derive(Copy)
@@ -463,6 +512,7 @@ pub fn dispatch(op: u32, arg: u32) -> u32 needs { Bus } {
         }
         OP_RUN => run(arg),
         OP_NET => net(arg),
+        OP_SHUT_DOWN => shut_down(Bus.rd(PARAM)),
         _ => E_OP,
     }
 }

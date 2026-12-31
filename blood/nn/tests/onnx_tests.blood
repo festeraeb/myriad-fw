@@ -1,0 +1,11 @@
+/// The reader of ONNX files, with a file written out by hand.
+namespace onnx_tests
+
+test "a small file, field by field" {
+    // field 7 (graph), in it a node "Relu" from x to y, an input x of 1, "n", 4 and an output y
+    let g = onnx.read(b"\x08\x07\x3a\x2d\x0a\x0c\x0a\x01x\x12\x01y\x22\x04Relu\x5a\x18\x0a\x01x\x12\x13\x0a\x11\x08\x01\x12\x0d\x0a\x02\x08\x01\x0a\x03\x12\x01n\x0a\x02\x08\x04\x62\x03\x0a\x01y")?
+    assert g.nodes.len() == 1 && g.nodes[0].op == "Relu" && g.nodes[0].inputs[0] == "x"
+    assert g.inputs[0].0 == "x"
+    assert g.inputs[0].1 == [1, 1, 4]
+    assert g.outputs[0] == "y"
+}

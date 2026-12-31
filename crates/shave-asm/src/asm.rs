@@ -13,7 +13,8 @@ use crate::isa::{encode, isa, Kind, Op, Unit};
 use std::collections::HashMap;
 
 /// Conditions by number.
-pub const CONDITIONS: [&str; 6] = ["eq", "neq", "lt", "lte", "gt", "gte"];
+/// By their number: 1 for equal, 2 for greater, 4 for less, added up (measured on the stick). Number 0 is never true.
+pub const CONDITIONS: [&str; 7] = ["never", "eq", "gt", "gte", "lt", "lte", "neq"];
 /// Cycles that are still executed after a branch.
 pub const BRANCH_DELAY: u64 = 6;
 /// The core fetches 16 bytes per cycle: a longer packet would stall.

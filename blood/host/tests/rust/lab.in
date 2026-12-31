@@ -1,0 +1,17 @@
+# every command of the lab once
+i 5 1234
+i 6 0x10
+
+v 3 000102030405060708090a0b0c0d0e0f
+m 2000 1122334455667788
+w 2000 4
+x add c6c09403
+p 70002000 2
+r 1180 4
+s 3
+c 200
+f 3000 8 47fd0050
+o 701ea000 deadbeef
+p 701ea000 1
+x again c6c09403
+x store c2064c0900
