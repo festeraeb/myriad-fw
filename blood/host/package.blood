@@ -1,6 +1,6 @@
 Package {
     name: "shave12"
     entry: "shave12.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Scheduler]
     ffi: Ffi { symbols: ["ioctl", "memset", "expf"] }
 }

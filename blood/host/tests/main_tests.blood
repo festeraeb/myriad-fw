@@ -13,7 +13,7 @@ fn put_files(log: [Exchange]) needs { std.sys.Fs } fails { std.sys.IoError } {
 fn stages(until: str) -> Work { .Stages { power: true, until: until.clone() } }
 
 test "a whole run sends and prints what the Rust tool does, however the kernel cuts the requests" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         let text = std.sys.Fs.read_text("tests/rust/run.txt")?
         for most in [16384u64, 1000, 7] {
@@ -46,7 +46,7 @@ test "an error on the USB side ends the run with its words, and the stick still 
         (Fault { at: 60, error: 71 }, "stage a failed: USB endpoint 0x81: Protocol error (os error 71)"),
         (Fault { at: 1001, error: 84 }, "stage b failed: USB endpoint 0x01: Invalid or incomplete multibyte or wide character (os error 84)"),
     ]
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         for (fault, words) in faults {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
@@ -74,7 +74,7 @@ STAGE a  FAIL  USB endpoint 0x01: No such device (os error 19)
 AFTER THE RESET: no 03e7:2150 on the USB bus after 0 s. Unplug the stick and plug it in again.
 "
     let found = "stick in its boot ROM: /dev/bus/usb/001/007\n"
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         let third_clock = transfer_with(log, command('P', [0x10F0_0010]))
         let faults = [
@@ -94,7 +94,7 @@ AFTER THE RESET: no 03e7:2150 on the USB bus after 0 s. Unplug the stick and plu
 
 /// The first request was taken for the rest of a stream that another program had begun.
 test "a stick that does not listen is asked again" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         for deaf in [1u64, 3] {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
@@ -119,7 +119,7 @@ test "a stick that does not listen is asked again" {
 }
 
 test "a stick that runs a firmware already is asked to reset itself first" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         for id in [STOCK, OURS] {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
@@ -135,7 +135,7 @@ test "a stick that runs a firmware already is asked to reset itself first" {
 }
 
 test "without a stick, or with a wrong file, nothing is sent" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
             put_files(log)?
@@ -159,7 +159,7 @@ test "without a stick, or with a wrong file, nothing is sent" {
 }
 
 test "a LEON program that does not answer is not used" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         let list: Vec<Exchange> = [
             log[0].clone(), log[1].clone(), said('L', [LOW.payload, 0, 0, 1, 5], [8]),
@@ -177,7 +177,7 @@ test "a LEON program that does not answer is not used" {
 }
 
 test "an echo with one wrong bit is no echo" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
         log[1].reply[300] = log[1].reply[300] ^ 1
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
@@ -203,9 +203,9 @@ fn answer(args: [str]) -> str needs { World } {
 
 /// The recording is that of the other build, so the first load already goes to an unexpected address.
 test "--top takes the addresses of the other build" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let log = whole_log("run")?
-        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, NoCounter } {
             put_files(log)?
             provide { Plugged(log, ROM, Fault {}) } {
                 assert answer(["--top", "run", STREAM, PAYLOAD]) != ""
@@ -223,7 +223,7 @@ test "a word on the command line that is no text is shown" {
 }
 
 test "wrong arguments get the usage text" {
-    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test, Libm } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test, Libm, NoCounter } {
         provide { Plugged([], ROM, Fault {}) } {
             for line in [
                 "", "run", "run a", "run a b c", "run a b --until", "run a b --until f", "run a b --until ab", "run a b --fast", "lab a", "lab a b c",
@@ -235,7 +235,7 @@ test "wrong arguments get the usage text" {
 }
 
 test "link and stream write their files" {
-    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test, Libm } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test, Libm, NoCounter } {
         provide { Plugged([], ROM, Fault {}) } {
             std.sys.Fs.write("f.o", sample(12, 1))?
             assert answer(["link", "f.o", "0x1000", ".text.entry", "f.bin"]) == ""

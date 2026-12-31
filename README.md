@@ -42,7 +42,7 @@ A program that runs wild on the cores can hang the stick. Then only unplugging h
 | `crates/shave-nn` | the compiler: ONNX file in, one image for the chip out |
 | `kernels/`, `isa/` | the programs of the SHAVEs as text, and the table of instructions they use |
 | `host/` | program and library for the computer: boot, USB, tests, `look` |
-| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. [The LEON program](blood/leon/README.md), [the host tool](blood/host/README.md) and [the compiler](blood/nn/README.md): they do the same as the Rust ones, and all three run on the stick (2026-12-30: digits, person or not) |
+| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. [The LEON program](blood/leon/README.md), [the host tool](blood/host/README.md) and [the compiler](blood/nn/README.md): they do the same as the Rust ones, and all three run on the stick. The host tool is also a small web service for the networks of a folder (2026-12-31) |
 | `docs/` | [networks](docs/NETWORKS.md), [the whole record with every measurement](docs/USB_BRINGUP_SPEC.md), [earlier steps](docs/HISTORY.md) |
 
 ## Credits

@@ -5,7 +5,8 @@ The host tool of myriad-fw (in Rust: `host/`, `crates/shave-asm`, and of `crates
 stick over USB, runs the test stages of the 12 SHAVE cores and lets a network look at pictures and films. Same commands, same traffic to
 the stick. No packages, only the standard library.
 
-It has `link`, `stream`, `withmemory`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30). Not here: the compiler for
+It has `link`, `stream`, `withmemory`, `run`, `lab`, `look` and `raw` as they are in the Rust tool of this repository (compared with 897d774, 2026-12-30), and
+`serve`, the service of [movidius-rust](https://github.com/festeraeb/movidius-rust) for networks on our firmware. Not here: the compiler for
 networks, `net`, `trial`, `fuzz`, `speed` and `manners`, and what runs in a model of the chip (`model`, `socket`).
 
 **It runs on the stick** (2026-12-30): the stages, `look` and `raw`, also together with the LEON program and the compiler in Blood. 1000 digits: 984 right, the same answers as all in Rust, byte for byte.
@@ -26,6 +27,7 @@ The tool wants a processor with AVX2. `BLOOD_CPU=generic ./build.sh` makes one t
     out/shave12 lab STREAM PAYLOAD [--power-on] [--stay-powered] [--top]     pieces of machine code from standard input
     out/shave12 look STREAM PAYLOAD NETWORK [FILE..] [fps=N] [save=FOLDER] [--power-on] [--stay-powered] [--top]     what a network sees
     out/shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--stay-powered] [--top] < PICTURES > ANSWERS     the same as plain numbers
+    out/shave12 serve STREAM PAYLOAD FOLDER [home=NAME] [bind=ADDRESS:PORT] [--power-on] [--top]     a service for programs, see below
 
 `STREAM` is `out/usbmon.mvcmd` and `PAYLOAD` is `out/leon.bin` of the firmware build; for the two files in `out/top`, made by
 `tools/build.sh top`, add `--top`. `--power-on` allows switching on the power islands of the SHAVEs. At the end
@@ -50,6 +52,30 @@ boxes; anything else is refused before anything is sent. `raw` does not look at 
 together. For each of them all numbers of the answer go to standard output at once, as 32-bit floats, low byte first, in the order channel,
 row, column. So a program may send one picture, wait for its answer, and then send the next.
 
+### The service
+
+`serve` listens on 127.0.0.1:8185, or where `bind=` says, and lets programs use every network (`NAME.shvn`) of FOLDER over HTTP. Anyone who
+reaches the port may use it: there is no password.
+
+    curl --data-binary @photo.jpg "127.0.0.1:8185/v1/infer?graph=digits"
+    {"input":0,"call_ms":0.770,"loaded_graph":true,"found":[{"name":"7","score":0.998},..]}
+
+| Request | What |
+|---|---|
+| `POST /v1/infer?graph=NAME` | one picture: PPM, or jpeg or png (these need `ffmpeg`) |
+| `POST /v1/stream?graph=NAME` | many on one connection, each with its length in front (u32, low byte first), or with `format=ppm` one PPM after the other; every answer comes at once |
+| `GET /v1/models` | the networks of the folder |
+| `GET /health`, `/status`, `/v1/status` | how the stick is, and where |
+
+Requests and answers are those of `movidius-rust daemon`. That one also runs Intel's firmware for `.graph` files, products and single
+convolutions, and passes work on to other machines; this one does neither.
+
+* The network that was used last stays on the stick; another one takes 2 to 3 s. With `home=NAME` one is there from the start.
+* One stream has the stick at a time. Another waits up to 30 s (`wait=SECONDS`, at most 600) and then gets 503, as does everyone when more than six wait.
+* A client that sends nothing for 30 s is cut off. A picture may have 64 MB.
+* A stick that stops answering gets a reset and is started again; the one request gets a 503. So is one that a killed service left with our firmware in it.
+* Take a firmware built with `ABS_POLLS=0`: the other one hands the stick back after 3.5 minutes of waiting.
+
 At the end of `run`, `lab`, `look` and `raw`, after a failure too, the LEON program halts the SHAVEs while the monitor still listens, and
 the tool says how many. A failure of that is one of the run, if the run had none of its own. Then the chip gets a reset, again every 2 s
 if need be, and the tool waits until the stick is back in its boot ROM (03e7:2150). Whether it came back stands in the last line, it does not change the exit code (the same in the Rust tool). There is no reset
@@ -73,6 +99,7 @@ Connection timed out`): unplug it and plug it in again.
 | `src/lab.blood` | the lab: a table of its commands, and what each does |
 | `src/look.blood` | the command `look`: loading the network, pictures through ffmpeg, the lines, drawing |
 | `src/raw.blood` | the command `raw` |
+| `src/serve.blood`, `src/http.blood` | the command `serve`; the part of HTTP it needs |
 | `src/network.blood` | the file of a network, and how a picture and an answer lie in memory |
 | `src/picture.blood` | PPM, and fitting a picture into the size the network wants |
 | `src/found.blood` | from the numbers of a network to names, scores and boxes |
@@ -133,6 +160,10 @@ there is stops the whole machine. Every single run has a limit of 8 GB of its ow
 * Its parts alone, the same bits from both: 200 sizes of pictures from 1 x 1 to 2000 x 1500, each fitted in three ways; 1000 made-up
   answers, also with numbers that are none; 3000 networks with odd facts in their text; the corners of 2000 pictures; 3000 times up to 29 boxes from several looks put together; 5000 streams of pictures with faults; 2520 network
   files with one other word. 500 damaged network files go through both whole tools: the same ones are refused, with the same words.
+
+`compare/service.py RUST BLOOD FOLDER` sends the same requests to both services: pictures as PPM, png and jpeg (in all eight directions a camera may be held), whole, in chunks, in
+drops and late, and 11 requests that are wrong. On 2026-12-31 all 32 answers were the same, but for the last digit of a score with one jpeg, which has another decoder. On the stick
+both gave the same number of right answers for 838 labelled pictures and five networks.
 
 `compare/compare.sh stick 3` does the same comparison on the real stick, three rounds with both tools in turn, with times. On 2026-12-30 both sent and printed the same.
 `compare/compare.sh speed` measures, see below.

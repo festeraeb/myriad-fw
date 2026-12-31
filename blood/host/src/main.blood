@@ -11,11 +11,13 @@ const USAGE: str = "usage: shave12 link OBJECT ADDRESS ENTRY_SECTION IMAGE    ob
                                                           pictures from standard input); fps=N: so many of a film per second
        shave12 raw STREAM PAYLOAD NETWORK [--power-on] [--top] < PICTURES > ANSWERS
                                                           the same as plain numbers, for other programs
+       shave12 serve STREAM PAYLOAD FOLDER [home=NAME] [bind=ADDRESS:PORT] [--power-on] [--top]
+                                                          the networks of a folder as a service for programs (HTTP, 127.0.0.1:8185)
   --power-on  allows switching on the power islands of the SHAVEs     --top  for the firmware of `tools/build.sh top`
   --stay-powered  only halts the SHAVEs at the end; without it they are switched off too, so the next network finds a quiet chip
   the lab, one command a line:"
 
-bundle World = { Kernel, Libm, Source, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+bundle World = { Kernel, Libm, Source, Counter, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process }
 
 /// Wrong arguments: the usage text is the answer.
 @derive(Copy)
@@ -33,10 +35,11 @@ fn arguments(words: [std.bytes.Bytes]) -> Vec<str> fails { BadName } {
     out
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, Usbfs, Linux, Libm, Input } {
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, Usbfs, Linux, Libm, Input, NoCounter } {
         try {
-            act(arguments(std.os.args_bytes())?)?
+            let words = arguments(std.os.args_bytes())?
+            if !words.is_empty() && words[0] == "serve" { provide { std.tasks.PoolTasks } { serve(words.view_of()[1..])? } } else { act(words)? }
             0
         } catch {
             BadName { text } => { std.sys.Stdio.eprintln("shave12: $text is not UTF-8: give the file another name"); 64 }
@@ -117,10 +120,10 @@ fn write_file(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails {
 }
 
 /// What to do once our firmware answers.
-enum Work { Stages { power: bool, until: str }, Lab { power: bool }, Look { job: Look, power: bool }, Raw { net: Network, power: bool } }
+enum Work { Stages { power: bool, until: str }, Lab { power: bool }, Look { job: Look, power: bool }, Raw { net: Network, power: bool }, Serve { net: Served, power: bool } }
 
 /// How far it is. The standard output of `look` and `raw` is for programs.
-fn tell(work: Work, line: str) needs { std.sys.Stdio } { if work is .Look { .. } || work is .Raw { .. } { say_aside(line) } else { say(line) } }
+fn tell(work: Work, line: str) needs { std.sys.Stdio } { if work is .Look { .. } || work is .Raw { .. } || work is .Serve { .. } { say_aside(line) } else { say(line) } }
 
 /// Opens a stick, sends one thing, closes it.
 fn send_once(path: str, data: [u8]) needs { Kernel, std.sys.Fs, std.sys.Clock } fails { Trouble } {
@@ -204,7 +207,7 @@ fn on_the_stick(stream_file: str, payload_file: str, layout: Layout, power_off: 
     result?
 }
 
-fn talk(payload: [u32], power_off: bool, work: Work) needs { Eyes } fails { Trouble } {
+fn talk(payload: [u32], power_off: bool, work: Work) needs { Eyes, Counter } fails { Trouble } {
     echo()?
     install(payload)?
     tell(work, "LEON program loaded and answering\n")
@@ -214,6 +217,7 @@ fn talk(payload: [u32], power_off: bool, work: Work) needs { Eyes } fails { Trou
             .Lab { power } => run_lab(power)?
             .Look { job, power } => job.run(power)?
             .Raw { net, power } => run_raw(net, power)?
+            .Serve { net, power } => net.serve(power)?
         }
     }
     // the reset that follows is to find a quiet chip

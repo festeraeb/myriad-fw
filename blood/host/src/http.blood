@@ -1,0 +1,188 @@
+/// What of HTTP the service needs: the head of a request, its body as it comes in, and answers.
+namespace shave12
+
+/// So long a client may send nothing, or take no answer, until its connection is closed.
+const IDLE: u64 = 30_000_000_000
+const MAX_HEAD: u64 = 16_384
+/// Largest picture, as a file and as pixels.
+const MAX_PICTURE: u64 = 64 << 20
+
+/// The first lines of a request.
+pub struct Head {
+    pub method: str
+    pub path: str
+    pub query: str
+    /// In small letters.
+    pub kind: str
+    pub length: u64
+    pub chunked: bool
+    pub expects: bool
+}
+
+/// A value from the query, such as `graph=digits`.
+pub fn Head.asked(h: Head, name: str) -> Option<str> {
+    for part in h.query.split("&") {
+        match in_two(part, "=") {
+            .Some((k, v)) if k == name => return .Some(v.clone())
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Where the head ends in what has come so far: behind the first empty line.
+pub fn head_end(b: [u8]) -> Option<u64> {
+    let line: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        if i == line || (i == line + 1 && b[line] == '\r') { return .Some(i + 1) }
+        line = i + 1
+    }
+    .None
+}
+
+pub fn Head.of(bytes: [u8]) -> Head fails { Trouble } {
+    let lines = std.text.from_utf8_lossy(bytes).split("\n")
+    let first = split_words(lines[0].trim())
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { fail Trouble { text: "this is not an HTTP request" } }
+    let (path, query) = in_two(first[1], "?") ?? (first[1].clone(), "")
+    let h = Head { method: first[0].clone(), path: path, query: query, kind: "", length: 0, chunked: false, expects: false }
+    for l in lines.view_of()[1..] {
+        let .Some((k, v)) = in_two(l, ":") else { continue }
+        let value = std.text.ascii_lower_str(v.trim())
+        match std.text.ascii_lower_str(k.trim()) {
+            "content-length" => { h.length = std.num.parse_u64(value) catch { _ => fail Trouble { text: "Content-Length is no number" } } }
+            "content-type" => { h.kind = value }
+            "transfer-encoding" => { h.chunked = value.contains("chunked") }
+            "expect" => { h.expects = value == "100-continue" }
+            _ => {}
+        }
+    }
+    h
+}
+
+/// A connection. In the tests a list of pieces stands in its place.
+pub service Wire {
+    /// Puts the next bytes behind those of `into` and says how many, 0 at the end. It fails when none come for `IDLE`.
+    fn more(mut into: std.bytes.Bytes) -> u64 fails { Trouble }
+    fn write(bytes: [u8]) fails { Trouble }
+}
+
+pub layer Socket(fd: view std.os.Fd): Wire needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    fn more(mut into: std.bytes.Bytes) -> u64 fails { Trouble } {
+        std.sys.read_fd_within(fd.borrow().raw_fd(), "the client", mut into, IDLE, false) catch {
+            e => fail Trouble { text: if e.kind is .TimedOut { "nothing came for ${IDLE / 1_000_000_000} s" } else { io_text(e) } }
+        }
+    }
+    fn write(bytes: [u8]) fails { Trouble } {
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(bytes)
+        let at: u64 = 0
+        let begin = std.sys.Clock.now()
+        while at < all.len() {
+            let n: u64 = std.sys.Net.send_from(fd, all, at) catch {
+                e => {
+                    if !(e.kind is .WouldBlock) { fail Trouble { text: io_text(e) } }
+                    if std.sys.Clock.now() - begin > IDLE { fail Trouble { text: "the client takes no answer" } }
+                    pause(2)
+                    0
+                }
+            }
+            at += n
+        }
+    }
+}
+
+/// The body of a request: plain with its length, or in chunks.
+pub struct Body {
+    /// What came with the head or behind a chunk.
+    priv bytes: std.bytes.Bytes
+    /// Left of the body, or of this chunk.
+    priv left: u64
+    priv chunked: bool
+    priv first: bool
+    priv done: bool
+}
+
+pub fn Body.of(h: Head, rest: [u8]) -> Body {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(rest)
+    Body { bytes: b, left: if h.chunked { 0 } else { h.length }, chunked: h.chunked, first: true, done: !h.chunked && h.length == 0 }
+}
+
+/// A line of the chunked form, without its end.
+fn Body.line(mut b: Body) -> str needs { Wire } fails { Trouble } {
+    loop {
+        let all = b.bytes.view_range(0, b.bytes.len())
+        for i in 0..std.num.min(all.len(), 80) {
+            if all[i] != '\n' { continue }
+            let text = std.text.from_utf8_lossy(all[..i]).trim()
+            b.bytes.consume(i + 1)
+            return text
+        }
+        if all.len() >= 80 { fail Trouble { text: "bad chunk size" } }
+        if Wire.more(mut b.bytes)? == 0 { fail Trouble { text: "the body is cut off" } }
+    }
+}
+
+/// The next bytes of the body behind those of `into`; how many, 0 at the end.
+pub fn Body.more(mut b: Body, mut into: std.bytes.Bytes) -> u64 needs { Wire } fails { Trouble } {
+    if b.done { return 0 }
+    if b.left == 0 {
+        // the size of the next chunk; the line before it ends the last one
+        if !b.first && b.line()? != "" { fail Trouble { text: "bad chunk size" } }
+        b.first = false
+        let size = b.line()?
+        let digits = if in_two(size, ";") is .Some((d, _)) { d.trim() } else { size.clone() }
+        if digits.len() > 12 { fail Trouble { text: "bad chunk size" } }
+        b.left = std.num.parse_u64_radix(digits, 16) catch { _ => fail Trouble { text: "bad chunk size" } }
+        if b.left == 0 {
+            b.done = true
+            return 0
+        }
+    }
+    if b.bytes.is_empty() && Wire.more(mut b.bytes)? == 0 { fail Trouble { text: "the body is cut off" } }
+    let n = std.num.min(b.left, b.bytes.len())
+    into.push_bytes(b.bytes.view_range(0, n))
+    b.bytes.consume(n)
+    b.left -= n
+    if b.left == 0 && !b.chunked { b.done = true }
+    n
+}
+
+/// Exactly `n` bytes, or nothing when the body ends right before them.
+pub fn Body.block(mut b: Body, mut store: std.bytes.Bytes, n: u64) -> Option<Vec<u8>> needs { Wire } fails { Trouble } {
+    if n > MAX_PICTURE { fail Trouble { text: "a block of $n bytes is over the $MAX_PICTURE byte limit" } }
+    while store.len() < n {
+        if b.more(mut store)? == 0 {
+            if store.is_empty() { return .None }
+            fail Trouble { text: "the body ended ${store.len()} bytes into a block of $n" }
+        }
+    }
+    let out = store.view_range(0, n).to_vec()
+    store.consume(n)
+    .Some(out)
+}
+
+pub fn reply(code: u16, body: str) needs { Wire } fails { Trouble } {
+    let why = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Service Unavailable" }
+    Wire.write("HTTP/1.1 $code $why\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+pub fn error_json(kind: str, text: str) -> str { "{\"error\":{\"message\":${json(text)},\"type\":${json(kind)}}}" }
+
+/// The answer of a stream: one chunk for each result.
+pub struct Answers { pub started: bool }
+
+pub fn Answers.line(mut o: Answers, text: str) needs { Wire } fails { Trouble } {
+    let head = if o.started { "" } else { "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" }
+    o.started = true
+    Wire.write("$head${std.text.fmt_hex_u64(text.len() + 1, 1)}\r\n$text\n\r\n")?
+}
+
+/// Why a stream stops: as a status while nothing was sent, else as its last line.
+pub fn Answers.fail(mut o: Answers, text: str) needs { Wire } fails { Trouble } {
+    if o.started { o.line(error_json("stream_stopped", text))? }
+    else if text.starts_with("stick: ") { reply(503, error_json("device_error", text))? }
+    else { reply(400, error_json("invalid_request", text))? }
+}

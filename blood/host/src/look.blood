@@ -64,10 +64,7 @@ pub fn colours(net: Network) fails { Trouble } {
 /// From the words behind PAYLOAD: the network, then files, `fps=N` and `save=FOLDER` in any order.
 pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Trouble } {
     if words.is_empty() { fail Trouble { text: "which network?" } }
-    let net = read_network(words[0])?
-    colours(net)?
-    let parts = parts_of(net)?
-    let job = Look { parts: parts, reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
+    let job = Look.of(move read_network(words[0])?)?
     for w in words[1..] {
         match in_two(w, "=") {
             .Some(("fps", n)) if is_rate(n) => { job.fps = .Some(w.clone()) }
@@ -79,6 +76,13 @@ pub fn Look.new(words: [str]) -> Look needs { std.sys.Fs, Source } fails { Troub
         }
     }
     job
+}
+
+/// Only the network, and pictures from somewhere else.
+pub fn Look.of(move net: Network) -> Look fails { Trouble } {
+    colours(net)?
+    let parts = parts_of(net)?
+    Look { parts: parts, reader: Reader.new(net)?, fit: Fit.of(net)?, net: net, files: [], fps: .None, save: .None }
 }
 
 /// From the network's text: `parts 0.6`. Only a network with boxes can say it.

@@ -31,7 +31,7 @@ fn look_answer(net: str, more: str) -> str needs { World } {
 fn was_reset() -> bool needs { std.sys.Fs } { find_usb(ROM).is_some() && find_usb(OURS) == .None }
 
 test "a whole look sends and prints what the Rust tool does, however the kernel cuts the requests" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let (lines, words) = (std.sys.Fs.read_text("tests/rust/look.out.txt")?, std.sys.Fs.read_text("tests/rust/look.err.txt")?)
         for most in [16384u64, 1000, 7] {
@@ -50,7 +50,7 @@ test "a whole look sends and prints what the Rust tool does, however the kernel 
 
 /// The same network with the line `parts 0.6`: every picture and its four corners, 15 looks.
 test "a whole look at the pictures and their corners is that of the Rust tool" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene_of("parts", "parts.shvn")?
         let (lines, words) = (std.sys.Fs.read_text("tests/rust/parts.out.txt")?, std.sys.Fs.read_text("tests/rust/parts.err.txt")?)
         provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed } {
@@ -77,7 +77,7 @@ test "a whole look at the pictures and their corners is that of the Rust tool" {
 }
 
 test "what is wrong with the network or the words is said before anything is sent" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let one_bit = s.net.clone()
         one_bit[5000] = one_bit[5000] ^ 8
@@ -107,7 +107,7 @@ test "what is wrong with the network or the words is said before anything is sen
 
 /// The transfers of the first stream begin behind the exchanges before it, two for each.
 test "an error on the USB side ends a look with its words, and the stick still gets its reset" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let first: u64 = 0
         while s.log[first].request[0] != 'S' { first += 1 }
@@ -134,7 +134,7 @@ test "an error on the USB side ends a look with its words, and the stick still g
 
 /// The first word of the first part comes back with one wrong bit.
 test "a network that reads back differently is not run" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let k: u64 = 0
         while s.log[k].request[0] != 'G' { k += 1 }
@@ -151,7 +151,7 @@ test "a network that reads back differently is not run" {
 }
 
 test "a stream that breaks off keeps the lines before it, and the stick gets its reset" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let lines = std.sys.Fs.read_text("tests/rust/look.out.txt")?
         let first = lines.lines()[0].clone()
@@ -191,7 +191,7 @@ fn with_echoes(log: [Exchange], at: u64, n: u64) -> Vec<Exchange> {
 }
 
 test "while a picture is late the stick hears from us every 2 seconds" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let lines = std.sys.Fs.read_text("tests/rust/look.out.txt")?
         let at = before_pictures(s.log)
@@ -229,7 +229,7 @@ test "while a picture is late the stick hears from us every 2 seconds" {
 
 /// The recorded run once more, with the pictures fitted as `look` did it: the answers are those of the stick.
 test "raw gives the numbers of the network, picture by picture" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let net = Network.from_bytes(s.net)?
         let bytes: Vec<u8> = []
@@ -270,7 +270,7 @@ test "raw gives the numbers of the network, picture by picture" {
 }
 
 test "an answer that is no number is a failure" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         let k = before_pictures(s.log)
         while s.log[k].request[0] != 'G' { k += 1 }
@@ -291,7 +291,7 @@ test "an answer that is no number is a failure" {
 
 /// The process service of the tests starts nothing.
 test "without ffmpeg there is no picture from a file, and the stick gets its reset" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let s = scene()?
         for more in ["yard.jpg", "save=kept"] {
             provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, Fed, std.sys.Process.Test } {

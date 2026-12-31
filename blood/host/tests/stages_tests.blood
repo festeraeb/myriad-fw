@@ -50,7 +50,7 @@ fn loaded(list: [Exchange]) -> Vec<u32> {
 }
 
 test "stages a to d send what the Rust tool sends and print what it prints" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let list = recorded("run")?
         let text = std.sys.Fs.read_text("tests/rust/run.txt")?
         provide { Replay(list), Fed, std.sys.Stdio.Capture, std.sys.Clock.Test } {
@@ -63,7 +63,7 @@ test "stages a to d send what the Rust tool sends and print what it prints" {
 }
 
 test "the lab sends what the Rust tool sends and prints what it prints" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let list = recorded("lab")?
         let text = std.sys.Fs.read_text("tests/rust/lab.txt")?
         let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
@@ -79,7 +79,7 @@ test "the lab sends what the Rust tool sends and prints what it prints" {
 
 /// The registers after `IAU.ADD i5 i6 i7` come back with i5 one too high.
 test "a wrong answer of the chip is a NO, and the run fails" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let list = recorded("run")?
         let k: u64 = 0
         while list[k].request != command('C', [LOW.payload, OP_GET_REGS, 0]) { k += 1 }
@@ -159,7 +159,7 @@ test "every step of the stages can say no" {
         (Change { op: OP_RUN, arg: 1, nth: 202, after: 2 + 5, word: 3, value: 0 },
             "d failed: all 12 started together write their own index and the right sum: SHAVE 5, round 3: [00000005, 0c74c59a, d07e0003, 00000000]"),
     ]
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let whole = recorded("run")?
         for (one, words) in cases {
             let list = whole.clone()
@@ -179,7 +179,7 @@ fn put_reset(mut list: Vec<Exchange>, at: u64, n: u32, power: u32) fails { std.N
 
 /// NOP 1 is the fifth probe. The SHAVE is reset without the key for the power, and the run goes on with NOP 2.
 test "a probe that does not stop in time is a NO" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let whole = recorded("run")?
         let list = whole.clone()
         let k = change(mut list, Change { op: OP_RUN, arg: 1, nth: 5, value: LATE })
@@ -196,7 +196,7 @@ test "a probe that does not stop in time is a NO" {
 }
 
 test "the lab says when code does not stop, and resets the SHAVE" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let whole = recorded("lab")?
         let list = whole.clone()
         let k = change(mut list, Change { op: OP_RUN, arg: 1, value: LATE })
@@ -213,7 +213,7 @@ test "the lab says when code does not stop, and resets the SHAVE" {
 
 /// The recording ends with the echo, the parameter, the halt and its answer: a map of the SHAVEs that were halted.
 test "at the end the SHAVEs are halted and switched off, with --stay-powered only halted" {
-    provide { std.sys.Host, Libm } {
+    provide { std.sys.Host, Libm, NoCounter } {
         let whole = recorded("lab")?
         let lines = std.sys.Fs.read_text("tests/rust/lab.in")?
         let n = whole.len()

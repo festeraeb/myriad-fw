@@ -1,0 +1,130 @@
+/// The service: what comes over a connection, and what is asked of the stick.
+namespace shave12
+
+fn wires(pieces: [str]) -> std.sync.Shared<std.sync.Mutex<(Vec<str>, str)>> { std.sync.Shared.new_mutex(([p.clone() for p in pieces], "")) }
+
+/// Test hook: what was answered.
+service Heard { fn heard() -> str }
+
+/// A client that sends these pieces.
+layer Client(pieces: Vec<str>): Wire, Heard {
+    let state: std.sync.Shared<std.sync.Mutex<(Vec<str>, str)>> = wires(pieces)
+
+    fn more(mut into: std.bytes.Bytes) -> u64 fails { Trouble } {
+        state.with_mutex { mut s =>
+            if s.0.is_empty() { return 0 }
+            let n = s.0[0].len()
+            into.push_bytes(s.0[0])
+            s.0.drop_front(1)
+            n
+        }
+    }
+    fn write(bytes: [u8]) fails { Trouble } { state.with_mutex { mut s => s.1.push(std.text.from_utf8_lossy(bytes)) } }
+    fn heard() -> str { state.with_mutex { mut s => s.1.clone() } }
+}
+
+fn request(text: str) -> Head fails { Trouble } { Head.of(text)? }
+
+/// All of a body.
+fn whole_body(h: Head, rest: str) -> str needs { Wire } fails { Trouble } {
+    let b = Body.of(h, rest)
+    let all = std.bytes.Bytes.new()
+    while b.more(mut all)? > 0 {}
+    std.text.from_utf8_lossy(all.view_range(0, all.len()))
+}
+
+test "a head is read, with any spelling of its names" {
+    assert head_end("GET / HTTP/1.1\r\nA: b\r\n\r\nrest") == .Some(24)
+    assert head_end("GET / HTTP/1.1\nA: b\n\nrest") == .Some(21)
+    assert head_end("GET / HTTP/1.1\r\nA: b\r\n") == .None
+    let h = request("POST /v1/stream?graph=a&wait=3 HTTP/1.1\r\ncontent-LENGTH: 12\r\nExpect: 100-Continue\r\nTransfer-Encoding: Chunked\r\nContent-Type: Image/PNG\r\n\r\n")?
+    assert h.method == "POST" && h.path == "/v1/stream" && h.length == 12 && h.chunked && h.expects && h.kind == "image/png"
+    assert h.asked("graph") == .Some("a") && h.asked("wait") == .Some("3") && h.asked("gr") == .None
+    assert why(try request("hello\r\n\r\n")) == "this is not an HTTP request"
+    assert why(try request("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n")) == "Content-Length is no number"
+}
+
+test "a body is the same whole, in pieces and in chunks" {
+    let plain = request("POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\n")?
+    let chunks = request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    provide { Client(["ht and more"]) } { assert whole_body(plain, "wave heig")? == "wave height" }
+    provide { Client(["ve\r\n7;x=1\r", "\n height\r\n0\r\n\r\n"]) } { assert whole_body(chunks, "4\r\nwa")? == "wave height" }
+    for (rest, words) in [("zz\r\nabc", "bad chunk size"), ("3\r\nabcd\r\n", "bad chunk size"), ("fffffffffffffffff\r\n", "bad chunk size"), ("9\r\nabc", "the body is cut off"), ("3\r\nabc", "the body is cut off")] {
+        provide { Client([]) } { assert why(try whole_body(chunks, rest)) == words }
+    }
+    provide { Client([]) } { assert why(try whole_body(plain, "wave")) == "the body is cut off" }
+}
+
+test "a failure is a status before the first line and a line after it" {
+    provide { Client([]) } {
+        let o = Answers { started: false }
+        o.fail("stick: gone")?
+        assert Heard.heard().starts_with("HTTP/1.1 503 ")
+    }
+    provide { Client([]) } {
+        let o = Answers { started: false }
+        o.line("{}")?
+        o.fail("stick: gone")?
+        assert Heard.heard().ends_with("\r\n\r\n3\r\n{}\n\r\n3c\r\n{\"error\":{\"message\":\"stick: gone\",\"type\":\"stream_stopped\"}}\n\r\n")
+    }
+}
+
+/// A look at one picture, asked for by one task and done by the one with the stick. The traffic is that of the recorded look.
+test "the stick gets the requests of a look, and a picture for another network ends its turn" {
+    provide { std.sys.Host, Libm, std.tasks.PoolTasks } {
+        let s = scene()?
+        let lines = std.sys.Fs.read_text("tests/rust/look.out.txt")?
+        provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, Fed, OneStick } {
+            put_files(s.log)?
+            std.sys.Fs.make_dir_all("nets")?
+            std.sys.Fs.write("nets/tiny.shvn", s.net)?
+            std.sys.Fs.write("nets/notes.txt", s.net)?
+            assert networks("nets") == ["tiny"]
+            assert why(try network_called("nets", "../usbmon")) == "no graph '../usbmon' here; there are: tiny"
+            let net = network_called("nets", "tiny.shvn")?
+            provide { Plugged(s.log, ROM, Fault {}) } {
+                scope {
+                    let theirs = net.clone()
+                    let asking = fork {
+                        let film = Film.new()
+                        let given = false
+                        let out: Vec<str> = []
+                        let first: Option<Served> = .Some(theirs.clone())
+                        assert Counter.enter(0) && Counter.taken() && !Counter.enter(0)
+                        while (try film.next({ mut into =>
+                            if given { return 0 }
+                            given = true
+                            into.push_bytes(s.pictures)
+                            s.pictures.len()
+                        })) is .Ok(true) {
+                            match Counter.ask(Ask { key: theirs.key.clone(), net: first.take(), film: film }) {
+                                .Ok(x) => {
+                                    let Sight { film: back, list, loaded, .. } = x
+                                    film = back
+                                    assert loaded == out.is_empty()
+                                    out.push(list)
+                                }
+                                .Err(e) => {
+                                    film = Film.new()
+                                    out.push(e)
+                                }
+                            }
+                        }
+                        Counter.leave()
+                        // for a network that is not on the stick
+                        if Counter.ask(Ask { key: "other", net: .None, film: Film.new() }) is .Err(e) { out.push(e) }
+                        out
+                    }
+                    let run = try on_the_stick(STREAM, PAYLOAD, LOW, true, .Serve { net: net, power: true })
+                    let other = Counter.next(0).is_some()
+                    Counter.answer(.Err("not here"))
+                    let out = std.tasks.Task.join_ok(move asking)
+                    assert why(run) == "no failure" && Told.verdict() == "" && other
+                    let want = [in_two(l, "\"found\":") for l in lines.trim().split("\n")]
+                    assert out.len() == want.len() + 1 && out[want.len()] == "not here"
+                    for k in 0..want.len() { assert want[k] is .Some((_, w)) && w == "${out[k]}}" }
+                }
+            }
+        }
+    }
+}

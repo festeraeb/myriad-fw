@@ -1,0 +1,453 @@
+/// `shave12 serve`: the networks of a folder as a service. Programs send pictures over HTTP and get one line of JSON for each,
+/// as from the `daemon` of movidius-rust (its docs/SERVICE.md), of which this is the part for our own firmware.
+///
+/// One task has the stick and does nothing else: what it is asked comes over a channel, and in between it keeps the stick awake.
+/// Some others have a connection each; the one whose turn it is sends pictures to the first.
+namespace shave12
+
+/// A network of the folder, ready to look. `key` tells it from every other, also from a newer file with its name.
+pub struct Served { key: str, look: Look }
+
+/// One picture for the network `key`. `net` comes with the first picture of a stream.
+struct Ask { key: str, net: Option<Served>, film: Film }
+
+/// What was seen; `film` goes back to who reads the next picture with it. `loaded`: the network had to be brought to the stick.
+struct Sight { film: Film, list: str, ms: f64, loaded: bool }
+
+/// What the stick is doing, for those who ask.
+@derive(Copy, Eq)
+enum Doing { Nothing, Starting, Ready }
+
+struct Notice { doing: Doing, trouble: Option<str> }
+
+/// Between the task with the stick and those with a connection.
+pub service Counter {
+    /// Is it my turn, before so many nanoseconds are over? Then `leave` at the end.
+    fn enter(most: u64) -> bool
+    fn leave()
+    /// Somebody has the stick.
+    fn taken() -> bool
+    fn ask(move a: Ask) -> Result<Sight, str>
+    /// The next picture, waiting at most so many nanoseconds.
+    fn next(most: u64) -> Option<Ask>
+    /// This one is for another network: it comes again as the next.
+    fn put_back(move a: Ask)
+    fn answer(move a: Result<Sight, str>)
+    fn note(doing: Doing, trouble: Option<str>)
+    fn noted() -> (Doing, Option<str>)
+}
+
+/// For all commands but `serve`.
+layer NoCounter: Counter {
+    fn enter(_most: u64) -> bool { false }
+    fn leave() {}
+    fn taken() -> bool { false }
+    fn ask(move _a: Ask) -> Result<Sight, str> { .Err("no service") }
+    fn next(_most: u64) -> Option<Ask> { .None }
+    fn put_back(move _a: Ask) {}
+    fn answer(move _a: Result<Sight, str>) {}
+    fn note(_doing: Doing, _trouble: Option<str>) {}
+    fn noted() -> (Doing, Option<str>) { (.Nothing, .None) }
+}
+
+/// So many may wait for the stick at the same time; the next one is told at once that it is busy.
+const MOST_WAITING: u64 = 6
+const CONNECTIONS: u64 = 12
+
+fn asks() -> std.sync.Channel<Ask> { std.sync.Channel.new(1) }
+fn answers() -> std.sync.Channel<Result<Sight, str>> { std.sync.Channel.new(1) }
+fn no_ask() -> std.sync.Mutex<Option<Ask>> { std.sync.Mutex.new(Option.None) }
+fn no_note() -> std.sync.Mutex<Notice> { std.sync.Mutex.new(Notice { doing: .Starting, trouble: .None }) }
+fn one() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
+fn seats() -> std.sync.Semaphore { std.sync.Semaphore.new(MOST_WAITING) }
+fn end_asks(move c: std.sync.Channel<Ask>) { std.sync.Channel.release(move c) }
+fn end_answers(move c: std.sync.Channel<Result<Sight, str>>) { std.sync.Channel.release(move c) }
+
+layer OneStick: Counter {
+    let questions: std.sync.Channel<Ask> = asks()
+    defer end_asks(move questions)
+    let results: std.sync.Channel<Result<Sight, str>> = answers()
+    defer end_answers(move results)
+    let back: std.sync.Mutex<Option<Ask>> = no_ask()
+    let state: std.sync.Mutex<Notice> = no_note()
+    let turn: std.sync.Semaphore = one()
+    let waiting: std.sync.Semaphore = seats()
+
+    fn enter(most: u64) -> bool {
+        if turn.try_acquire(1) { return true }
+        waiting.try_with_permit(1) { turn.acquire_timeout(1, std.time.Duration { ns: most.to_i64() }) } ?? false
+    }
+    fn leave() { turn.release(1) }
+    fn taken() -> bool { turn.available_permits() == 0 }
+    fn ask(move a: Ask) -> Result<Sight, str> {
+        let _ = questions.send(move a)
+        results.recv() catch { _ => Result.Err("the service ends") }
+    }
+    fn next(most: u64) -> Option<Ask> {
+        let held = back.with { mut b => b.take() }
+        if held.is_some() { return held }
+        match questions.recv_timeout(most) { .Ok(a) => .Some(a), .Err(_) => .None }
+    }
+    fn put_back(move a: Ask) { back.with { mut b => b = .Some(a) } }
+    fn answer(move a: Result<Sight, str>) { let _ = results.send(move a) }
+    fn note(doing: Doing, trouble: Option<str>) { state.with { mut n => n = Notice { doing: doing, trouble: trouble.clone() } } }
+    fn noted() -> (Doing, Option<str>) { state.with { mut n => (n.doing, n.trouble.clone()) } }
+}
+
+struct Plan { stream: str, payload: str, folder: str, home: Option<str>, bind: str, layout: Layout, power: bool }
+
+fn plan(args: [str]) -> Plan fails { Usage } {
+    let p = Plan { stream: "", payload: "", folder: "", home: .None, bind: "127.0.0.1:8185", layout: LOW, power: false }
+    let words: Vec<str> = []
+    for a in args {
+        match (a, in_two(a, "=")) {
+            ("--power-on", _) => { p.power = true }
+            ("--top", _) => { p.layout = TOP }
+            (_, .Some(("home", n))) => { p.home = .Some(n.clone()) }
+            (_, .Some(("bind", n))) => { p.bind = n.clone() }
+            _ => {
+                if a.starts_with("-") { fail Usage {} }
+                words.push(a.clone())
+            }
+        }
+    }
+    if words.len() != 3 { fail Usage {} }
+    p.stream = words[0].clone()
+    p.payload = words[1].clone()
+    p.folder = words[2].clone()
+    p
+}
+
+/// Ending of the network files.
+const ENDING: str = ".shvn"
+
+/// The networks in the folder by name.
+fn networks(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(files) = try std.sys.Fs.list(folder) else { return [] }
+    let out: Vec<str> = []
+    for f in files {
+        if f.name.len() <= ENDING.len() || !f.name.ends_with(ENDING) { continue }
+        let plain: str = f.name[..f.name.len() - ENDING.len()].clone()
+        out.push(plain)
+    }
+    out.sort()
+    out
+}
+
+/// Only names that the folder shows: no path of a client reaches the file system.
+fn network_called(folder: str, name: str) -> Served needs { std.sys.Fs, Source } fails { Trouble } {
+    let have = networks(folder)
+    let plain = if name.ends_with(ENDING) { name[..name.len() - ENDING.len()].clone() } else { name.clone() }
+    for n in have {
+        if n != plain { continue }
+        let bytes = read_file(in_the(folder, "$n$ENDING"))?
+        let net = Network.from_bytes(bytes) catch { e => fail Trouble { text: "$n: ${e.text}" } }
+        return Served { key: "$n ${bytes.len()} ${std.hash.crc32(bytes[..bytes.len() - 4])}", look: Look.of(move net)? }
+    }
+    fail Trouble { text: "no graph '$name' here; there are: ${std.text.join(have, ", ")}" }
+}
+
+fn in_the(folder: str, file: str) -> str { if folder.ends_with("/") { "$folder$file" } else { "$folder/$file" } }
+
+/// The whole service; it ends only when it cannot begin.
+fn serve(args: [str]) needs { std.tasks.Tasks, Kernel, Libm, Source, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net } fails { Trouble, Usage } {
+    let p = plan(args)?
+    let home: Option<Served> = if p.home is .Some(n) { .Some(network_called(p.folder, n)?) } else { .None }
+    let address = std.sys.SocketAddr.parse(p.bind) catch { _ => fail Trouble { text: "${p.bind} is not an address with its port, such as 127.0.0.1:8185" } }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {}) catch { e => fail Trouble { text: "cannot listen on ${p.bind}: ${io_text(e)}" } }
+    say_aside("service on http://${p.bind}, networks: ${std.text.join(networks(p.folder), ", ")}")
+    provide { OneStick } {
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..CONNECTIONS { all.push(fork { attend(listener, p) }) }
+            keep_stick(p, home)
+            std.Vec.drain_with(move all) { move t => std.tasks.Task.cancel(move t) }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// First and longest pause after a failure with nobody waiting.
+const SOON: u64 = 5_000_000_000
+const LATER: u64 = 300_000_000_000
+
+/// The task with the stick. Never ends.
+fn keep_stick(p: Plan, home: Option<Served>) needs { World } {
+    // the network that is on the stick, or goes there next
+    let now: Option<Served> = .None
+    let wait = SOON
+    while true {
+        match Counter.next(0) {
+            .Some(a) => {
+                if a.net is .Some(n) { now = .Some(n.clone()) }
+                Counter.put_back(a)
+            }
+            .None => {
+                if home is .Some(h) && (find_usb(ROM).is_some() || find_usb(OURS).is_some() || find_usb(STOCK).is_some()) { now = .Some(h.clone()) } else {
+                    Counter.note(.Nothing, .None)
+                    if Counter.next(SOON) is .Some(a) { Counter.put_back(a) }
+                    continue
+                }
+            }
+        }
+        let .Some(net) = now else { continue }
+        Counter.note(.Starting, Counter.noted().1)
+        let done = try on_the_stick(p.stream, p.payload, p.layout, true, .Serve { net: net.clone(), power: p.power })
+        if done is .Err(e) {
+            say_aside("the stick: ${e.text}")
+            Counter.note(.Nothing, .Some(e.text.clone()))
+            if Counter.next(0) is .Some(_) { Counter.answer(.Err("stick: ${e.text}")) } else {
+                if Counter.next(wait) is .Some(a) { Counter.put_back(a) }
+                wait = std.num.min(2 * wait, LATER)
+            }
+        } else { wait = SOON }
+    }
+}
+
+/// With the network on the stick: every picture that comes for it, until one is for another.
+fn Served.serve(s: Served, power: bool) needs { Eyes, Counter } fails { Trouble } {
+    load_network(s.look.net, power)?
+    say_aside("on the stick: ${s.key}")
+    Counter.note(.Ready, .None)
+    let loaded = true
+    loop {
+        let .Some(a) = Counter.next(SILENCE) else {
+            echo()?
+            continue
+        }
+        if a.key != s.key {
+            Counter.put_back(a)
+            return
+        }
+        let r = try s.look.see(a.film)
+        match r {
+            .Ok((found, ms)) => {
+                let Ask { film, .. } = a
+                Counter.answer(.Ok(Sight { film: film, list: s.look.reader.list(found), ms: ms, loaded: loaded }))
+                loaded = false
+            }
+            .Err(e) => {
+                Counter.note(.Nothing, .Some(e.text.clone()))
+                Counter.answer(.Err("stick: ${e.text}"))
+                fail e
+            }
+        }
+    }
+}
+
+/// One connection after the other. Never ends.
+fn attend(listener: std.os.Fd, p: Plan) needs { Counter, Source, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            _ => {
+                pause(50)
+                continue
+            }
+        }
+        provide { Socket(fd) } {
+            let r = try client(p)
+            if r is .Err(e) { say_aside("a client: ${e.text}") }
+        }
+        // what the client still sends is read for a moment: closing at once could overtake our answer
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let rest = std.bytes.Bytes.new()
+        while rest.len() < 1 << 20 {
+            let n: u64 = std.sys.read_fd_within(fd.borrow().raw_fd(), "the client", mut rest, 500_000_000, false) catch { _ => 0 }
+            if n == 0 { break }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn client(p: Plan) needs { Counter, Wire, Source, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    let bytes = std.bytes.Bytes.new()
+    let begin = std.sys.Clock.now()
+    let end: u64 = 0
+    while end == 0 {
+        if head_end(bytes.view_range(0, bytes.len())) is .Some(n) {
+            end = n
+            break
+        }
+        if bytes.len() > MAX_HEAD { return reply(400, error_json("invalid_request", "the request head is longer than $MAX_HEAD bytes"))? }
+        if std.sys.Clock.now() - begin > IDLE { fail Trouble { text: "the request takes too long" } }
+        // a connection that only looks whether somebody listens
+        if Wire.more(mut bytes)? == 0 { return }
+    }
+    let h = Head.of(bytes.view_range(0, end)) catch { e => return reply(400, error_json("invalid_request", e.text))? }
+    match (h.method, h.path) {
+        ("POST" | "PUT", "/v1/infer" | "/v1/stream") => {
+            if h.expects { Wire.write("HTTP/1.1 100 Continue\r\n\r\n")? }
+            let out = Answers { started: false }
+            let body = Body.of(h, bytes.view_range(end, bytes.len()))
+            let r = try see_all(p, h, mut body, mut out)
+            if r is .Err(e) { out.fail(e.text)? }
+            if out.started { Wire.write("0\r\n\r\n")? }
+        }
+        _ => {
+            let (code, text) = simple(p, h)
+            reply(code, text)?
+        }
+    }
+}
+
+/// Where the next picture of a stream comes from.
+struct Album { ppm: bool, single: bool, over: bool, store: std.bytes.Bytes }
+
+/// The next picture into `film`; false when there is none.
+fn Album.next(mut a: Album, mut body: Body, mut film: Film) -> bool needs { Wire, std.sys.Process } fails { Trouble } {
+    if a.ppm {
+        let come: u64 = 0
+        return film.next({ mut into =>
+            if come > MAX_PICTURE { fail Trouble { text: "the picture is over the ${MAX_PICTURE >> 20} MB limit" } }
+            let n = body.more(mut into)?
+            come += n
+            n
+        })?
+    }
+    if a.over { return false }
+    let file: Vec<u8> = []
+    if a.single {
+        a.over = true
+        while body.more(mut a.store)? > 0 {
+            if a.store.len() > MAX_PICTURE { fail Trouble { text: "the picture is over the ${MAX_PICTURE >> 20} MB limit" } }
+        }
+        if a.store.is_empty() { return false }
+        file = a.store.view_range(0, a.store.len()).to_vec()
+    } else {
+        let .Some(l) = body.block(mut a.store, 4)? else { return false }
+        let .Some(f) = body.block(mut a.store, std.bytes.load_u32_le(l, 0).to_u64())? else { fail Trouble { text: "the body ended before a picture" } }
+        file = f
+    }
+    film = unpack(file)?
+    true
+}
+
+/// Most pixels of a picture file: 512 MB unpacked, as in the Rust service.
+const MOST_PIXELS: u64 = 178_956_970
+
+/// The bytes of a picture file. PPM is read here, jpeg and png by ffmpeg, which is told what it is: left to itself it would also
+/// take lists of other files and addresses.
+fn unpack(file: [u8]) -> Film needs { std.sys.Process } fails { Trouble } {
+    let kind = if std.bytes.starts_with(file, b"\x89PNG\r\n") { "png_pipe" } else if std.bytes.starts_with(file, b"\xff\xd8\xff") { "jpeg_pipe" } else { "" }
+    let ppm = std.bytes.Bytes.new()
+    if kind == "" {
+        if !std.bytes.starts_with(file, b"P6") { fail Trouble { text: "decode image: this is no jpeg, png or PPM" } }
+        ppm.push_bytes(file)
+    } else {
+        let words: Vec<str> = ["-v", "quiet", "-protocol_whitelist", "pipe", "-max_pixels", "$MOST_PIXELS", "-f", kind.clone(), "-i", "pipe:0",
+            "-frames:v", "1", "-f", "image2pipe", "-pix_fmt", "rgb24", "-c:v", "ppm", "pipe:1"]
+        let child = ffmpeg(move words, .Pipe, .Capture)?
+        // it stops reading when it has its picture
+        let _ = try child.write_all(file)
+        child.close_stdin()
+        let whole = try {
+            while true {
+                if child.read_stdout_within(mut ppm, 20_000_000_000)? == 0 { break }
+            }
+        }
+        if whole is .Err(e) {
+            child.abort()
+            fail Trouble { text: "decode image: ${io_text(e)}" }
+        }
+        let end = child.wait() catch { e => fail Trouble { text: "ffmpeg: ${io_text(e)}" } }
+        if !(end is .Code(0)) || ppm.is_empty() { fail Trouble { text: "decode image: the file is damaged or too large" } }
+    }
+    let film = Film.new()
+    let given = false
+    let there = film.next({ mut into =>
+        if given { return 0 }
+        given = true
+        into.push_bytes(ppm.view_range(0, ppm.len()))
+        ppm.len()
+    })?
+    if !there { fail Trouble { text: "an empty picture" } }
+    film
+}
+
+/// Picture after picture for one network.
+fn see_all(p: Plan, h: Head, mut body: Body, mut out: Answers) needs { Counter, Wire, Source, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let .Some(name) = h.asked("graph") else { fail Trouble { text: "say graph=NAME" } }
+    let format = h.asked("format") ?? (if h.kind.contains("portable-pixmap") { "ppm" } else { "image" })
+    if format != "ppm" && format != "image" { fail Trouble { text: "unknown format '$format': a network on our own firmware takes image or ppm" } }
+    if h.asked("out") == .Some("f32") { fail Trouble { text: "a network on our own firmware answers with names and boxes; leave out=f32 away" } }
+    let net = network_called(p.folder, name)?
+    let key = net.key.clone()
+    let first: Option<Served> = .Some(net)
+    let album = Album { ppm: format == "ppm", single: h.path == "/v1/infer", over: false, store: std.bytes.Bytes.new() }
+    let film = Film.new()
+    if !album.next(mut body, mut film)? { fail Trouble { text: "the body holds no picture" } }
+    let seconds = std.num.min(std.num.parse_u64(h.asked("wait") ?? "") ?? IDLE / 1_000_000_000, 600)
+    if !Counter.enter(seconds * 1_000_000_000) { fail Trouble { text: "stick: busy with another stream for $seconds s" } }
+    defer Counter.leave()
+    let i: u64 = 0
+    loop {
+        match Counter.ask(Ask { key: key.clone(), net: first.take(), film: film }) {
+            .Ok(s) => {
+                let Sight { film: back, list, ms, loaded } = s
+                film = back
+                out.line("{\"input\":$i,\"call_ms\":${fixed(ms, 3)},\"loaded_graph\":$loaded,\"found\":$list}")?
+            }
+            .Err(text) => fail Trouble { text: text }
+        }
+        i += 1
+        if !album.next(mut body, mut film)? { return }
+    }
+}
+
+const CHIP: str = "Myriad 2 (MA2450 / NCS1)"
+
+/// The first stick on this machine: its number, what it runs, where it is.
+fn sticks() -> Vec<(Id, str, str, str)> needs { std.sys.Fs } {
+    let .Ok(devices) = try std.sys.Fs.list("/sys/bus/usb/devices") else { return [] }
+    let out: Vec<(Id, str, str, str)> = []
+    for e in devices {
+        let dir = "/sys/bus/usb/devices/${e.name}"
+        for (id, state) in [(ROM, "Unbooted"), (STOCK, "Booted"), (OURS, "Own")] {
+            if sysfs_number(dir, "idVendor", 16) != .Some(id.vendor) || sysfs_number(dir, "idProduct", 16) != .Some(id.product) { continue }
+            if in_two(e.name, "-") is .Some((bus, port)) { out.push((id, state.clone(), bus.clone(), port.clone())) }
+        }
+    }
+    out
+}
+
+fn node() -> str needs { std.sys.Fs } {
+    let name: str = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "unknown" }
+    json(name.trim())
+}
+
+/// Everything that needs no stick.
+fn simple(p: Plan, h: Head) -> (u16, str) needs { Counter, std.sys.Fs } {
+    if h.method != "GET" { return (404, error_json("not_found", "no such endpoint; see blood/host/README.md")) }
+    let (doing, trouble) = Counter.noted()
+    match h.path {
+        "/health" => {
+            let all = sticks()
+            if all.is_empty() { return (503, "{\"status\":\"not_found\",\"node\":${node()},\"error\":\"no stick here\"}") }
+            let (id, state, _, _) = all[0]
+            let error = if trouble is .Some(t) { json(t) } else { "null" }
+            let (code, status): (u16, str) = match (doing, state) {
+                (.Starting, _) => (200, "busy")
+                (.Ready, "Own") => (200, if Counter.taken() { "busy" } else { "healthy" })
+                // another program works with it, or left it behind
+                (_, "Own") => (503, "not_ours")
+                _ => if trouble.is_some() { (503, "boot_failed") } else { (200, "standby") }
+            }
+            let usb = match state { "Own" => "own_firmware", "Booted" => "booted", _ => "unbooted" }
+            (code, "{\"status\":\"$status\",\"node\":${node()},\"device\":\"$CHIP\",\"usb\":\"$usb\",\"pid\":\"0x${std.text.fmt_hex_u64(id.product.to_u64(), 4)}\",\"error\":$error}")
+        }
+        "/status" => {
+            let list = ["{\"generation\":\"$CHIP\",\"vid\":\"0x${std.text.fmt_hex_u64(s.0.vendor.to_u64(), 4)}\",\"pid\":\"0x${std.text.fmt_hex_u64(s.0.product.to_u64(), 4)}\",\"state\":\"${s.1}\",\"bus\":${s.2},\"port\":${json(s.3)}}" for s in sticks()]
+            (200, "{\"devices\":[${std.text.join(list, ",")}],\"node\":${node()}}")
+        }
+        "/v1/status" => match doing {
+            .Ready => (200, if Counter.taken() { "{\"status\":\"busy\",\"detail\":\"a stream holds the stick\"}" } else { "{\"status\":\"ok\",\"protocol\":\"own_firmware\",\"graph_loaded\":true,\"model\":false}" })
+            .Starting => (200, "{\"status\":\"busy\",\"detail\":\"the stick starts\"}")
+            .Nothing => (503, "{\"status\":\"error\",\"error\":${json(trouble ?? "nothing is loaded")}}")
+        }
+        "/v1/models" => {
+            let list = ["{\"id\":${json(n)},\"object\":\"model\",\"type\":\"vision_graph\",\"generates_text\":false,\"firmware\":\"own\"}" for n in networks(p.folder)]
+            (200, "{\"object\":\"list\",\"data\":[${std.text.join(list, ",")}]}")
+        }
+        _ => (404, error_json("not_found", "no such endpoint; see blood/host/README.md"))
+    }
+}
