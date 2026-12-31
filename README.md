@@ -16,7 +16,7 @@ One exception, only if you ask for it: to use the stick's 512 MB, you give the b
 
 - In the model the three networks give the class ONNX Runtime gives, on all but 7 of 2,038 test pictures (weights in 8 bits).
 - The model runs the firmware images as they are built, instruction by instruction. It does not know how long the memory lets the cores wait.
-- What the chip still has to confirm: `docs/USB_BRINGUP_SPEC.md`, section 18.4.
+- What the chip has shown, rule by rule: `docs/USB_BRINGUP_SPEC.md`, section 18.4.
 
 Licence: Apache-2.0 (`LICENSE`). A host program for Intel's own firmware is a separate project: [movidius-rust](https://github.com/festeraeb/movidius-rust).
 
@@ -42,7 +42,7 @@ A program that runs wild on the cores can hang the stick. Then only unplugging h
 | `crates/shave-nn` | the compiler: ONNX file in, one image for the chip out |
 | `kernels/`, `isa/` | the programs of the SHAVEs as text, and the table of instructions they use |
 | `host/` | program and library for the computer: boot, USB, tests, `look` |
-| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. [The LEON program](blood/leon/README.md), [the host tool](blood/host/README.md) and [the compiler](blood/nn/README.md): they do the same as the Rust ones in our model of the chip, none ran on the stick yet |
+| `blood/` | the same once more in the language [Blood](https://github.com/anomalyco/blood), to choose from. [The LEON program](blood/leon/README.md), [the host tool](blood/host/README.md) and [the compiler](blood/nn/README.md): they do the same as the Rust ones, and all three run on the stick (2026-12-30: digits, person or not) |
 | `docs/` | [networks](docs/NETWORKS.md), [the whole record with every measurement](docs/USB_BRINGUP_SPEC.md), [earlier steps](docs/HISTORY.md) |
 
 ## Credits
